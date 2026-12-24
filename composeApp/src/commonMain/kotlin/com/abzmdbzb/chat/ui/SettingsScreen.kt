@@ -20,7 +20,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -93,9 +96,13 @@ fun SettingsScreen(controller: AppController) {
     PlatformBackHandler(enabled = true) { controller.settingsOpen = false }
 
     if (!isDesktopPlatformUi()) {
-        Column(Modifier.fillMaxSize().background(colors.background)) {
+        Column(
+            Modifier.fillMaxSize().background(colors.background)
+                .navigationBarsPadding().imePadding()
+        ) {
             Row(
                 Modifier.fillMaxWidth().background(colors.surfaceContainerLowest)
+                    .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

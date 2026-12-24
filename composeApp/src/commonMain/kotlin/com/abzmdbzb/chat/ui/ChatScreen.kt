@@ -347,7 +347,10 @@ private fun SidebarContent(
     val activeConvId = controller.store.activeId
     val touchMode = onClose != null
 
-    Column(Modifier.fillMaxHeight()) {
+    Column(
+        Modifier.fillMaxHeight()
+            .then(if (touchMode) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)
+    ) {
         Row(
             Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
