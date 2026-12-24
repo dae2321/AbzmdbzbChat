@@ -148,6 +148,8 @@ data class AppSettings(
     val gatewayUrl: String = "http://127.0.0.1:8787",
     /** 远程网关访问令牌（服务端未设置令牌时留空） */
     val gatewayToken: String = "",
+    /** 始终允许免确认的工具名（可在智能体菜单中清除） */
+    val alwaysAllowTools: List<String> = emptyList(),
 )
 
 @Serializable

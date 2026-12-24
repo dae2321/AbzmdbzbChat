@@ -45,6 +45,10 @@ data class ChatMessage(
     /** 工具返回的内联图片（base64 PNG），仅在本次 Agent 运行的内存消息中保留，不写入对话历史 */
     @Transient
     val imagesBase64: List<String> = emptyList(),
+    /** 工具执行产生的文件改动（diff 展示与撤销用） */
+    val fileChanges: List<FileChange> = emptyList(),
+    /** 工具执行耗时（毫秒） */
+    val toolDurationMs: Long = 0L,
 )
 
 @Serializable
@@ -61,6 +65,10 @@ data class Conversation(
     val archived: Boolean = false,
     /** 绑定的智能体 ID；为空时使用当前默认智能体 */
     val agentId: String = "",
+    /** 当前执行计划（由 update_plan 工具更新） */
+    val plan: List<PlanStep> = emptyList(),
+    /** 本对话内已允许免确认执行的工具名 */
+    val approvedTools: List<String> = emptyList(),
 )
 
 @Serializable

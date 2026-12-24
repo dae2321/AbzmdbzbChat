@@ -49,6 +49,9 @@ private class FakeAgentSession(private val approve: Boolean = true) : AgentSessi
     val approvals = mutableListOf<String>()
     val lastContent = mutableListOf<Pair<String, String>>()
     val toolResults = mutableListOf<Pair<String, Boolean>>()
+    val planUpdates = mutableListOf<List<com.abzmdbzb.chat.model.PlanStep>>()
+    var compactedCalls = 0
+    var decisionOverride: com.abzmdbzb.chat.model.ApprovalDecision? = null
 
     override suspend fun onAssistantStart(model: String): String {
         val id = "a${seq++}"
@@ -63,8 +66,14 @@ private class FakeAgentSession(private val approve: Boolean = true) : AgentSessi
         doneCalls.add(toolCalls)
         lastContent.add(messageId to content)
     }
-    override suspend fun onToolResult(call: ToolCallItem, argsJson: String, result: String, ok: Boolean, durationMs: Long): ChatMessage {
-        val msg = ChatMessage(id = "t${seq++}", role = Role.TOOL, content = result, toolCallId = call.id, toolName = call.name, toolArgs = argsJson, toolOk = ok)
+    override suspend fun onToolResult(
+        call: ToolCallItem, argsJson: String, result: String, ok: Boolean, durationMs: Long,
+        fileChanges: List<com.abzmdbzb.chat.model.FileChange>,
+    ): ChatMessage {
+        val msg = ChatMessage(
+            id = "t${seq++}", role = Role.TOOL, content = result, toolCallId = call.id,
+            toolName = call.name, toolArgs = argsJson, toolOk = ok, fileChanges = fileChanges,
+        )
         toolMessages.add(msg)
         toolResults.add(result to ok)
         return msg
@@ -72,6 +81,16 @@ private class FakeAgentSession(private val approve: Boolean = true) : AgentSessi
     override suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean {
         approvals.add(tool.name)
         return approve
+    }
+    override suspend fun requestApprovalDecision(tool: ToolDef, args: JsonObject): com.abzmdbzb.chat.model.ApprovalDecision {
+        approvals.add(tool.name)
+        return decisionOverride ?: if (approve) com.abzmdbzb.chat.model.ApprovalDecision.ALLOW_ONCE else com.abzmdbzb.chat.model.ApprovalDecision.REJECT
+    }
+    override suspend fun onPlanUpdate(steps: List<com.abzmdbzb.chat.model.PlanStep>) {
+        planUpdates.add(steps)
+    }
+    override suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {
+        compactedCalls++
     }
 }
 
@@ -346,6 +365,112 @@ class AgentRuntimeTest {
         // 序列化对话历史时不应包含内联图片字段
         val serialized = Json.encodeToString(ChatMessage.serializer(), session.toolMessages[0])
         assertFalse(serialized.contains("imagesBase64"), serialized)
+    }
+
+    @Test
+    fun updatePlanToolUpdatesPlanWithoutRunningHandler() = runTest {
+        val planArgs = """{"steps":[{"title":"阅读代码","status":"completed"},{"title":"修改实现","status":"in_progress"},{"title":"运行测试","status":"pending"}]}"""
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(openAiToolCallChunk("call_plan", "update_plan", planArgs, finish = "tool_calls"), "data: [DONE]"),
+                openAiTextChunks("计划已执行"),
+            )
+        )
+        val registry = ToolRegistry()
+        registry.register(com.abzmdbzb.chat.core.tools.BuiltinTools.updatePlan)
+        val session = FakeAgentSession()
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "帮我完成这个任务")),
+            registry.list(), session,
+        )
+        assertTrue(result.success, result.error)
+        assertEquals(1, session.planUpdates.size)
+        val steps = session.planUpdates.single()
+        assertEquals(3, steps.size)
+        assertEquals(com.abzmdbzb.chat.model.PlanStepStatus.COMPLETED, steps[0].status)
+        assertEquals(com.abzmdbzb.chat.model.PlanStepStatus.IN_PROGRESS, steps[1].status)
+        assertTrue(session.toolResults.single().second)
+        assertTrue(session.toolResults.single().first.contains("计划已更新"))
+        assertTrue(transport.requests[0].body!!.contains("计划规则"), transport.requests[0].body!!)
+    }
+
+    @Test
+    fun longHistoryIsCompactedBeforeModelRequest() = runTest {
+        val oldMessages = buildList {
+            repeat(12) { i ->
+                add(ChatMessage(role = Role.USER, content = "OLD_MESSAGE_${i}_" + "前".repeat(600)))
+                add(ChatMessage(role = Role.ASSISTANT, content = "旧回复_${i}_" + "答".repeat(600)))
+            }
+            add(ChatMessage(role = Role.USER, content = "当前问题"))
+        }
+        val transport = ScriptedTransport(listOf(openAiTextChunks("好的")))
+        val registry = ToolRegistry()
+        val session = FakeAgentSession()
+        val runtime = AgentRuntime(GatewayEngine(transport), registry, contextBudgetChars = 2000)
+        val result = runtime.run(testConfig(), "test-model", oldMessages, emptyList(), session)
+        assertTrue(result.success, result.error)
+        assertTrue(result.compacted)
+        assertEquals(1, session.compactedCalls)
+        val body = transport.requests[0].body!!
+        assertTrue(body.contains("早期对话上下文已自动压缩"), body.take(500))
+        assertTrue(body.contains("当前问题"), body.take(500))
+        assertFalse(body.contains("OLD_MESSAGE_0"), "最早消息应被省略")
+        assertTrue(body.length < 12000, "压缩后请求应显著变小，实际 ${body.length}")
+    }
+
+    @Test
+    fun approvalDecisionAllowsToolExecution() = runTest {
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(openAiToolCallChunk("call_3", "echo", """{"text":"conv"}""", finish = "tool_calls"), "data: [DONE]"),
+                openAiTextChunks("done"),
+            )
+        )
+        val registry = ToolRegistry()
+        val calls = echoTool(registry, requiresApproval = true)
+        val session = FakeAgentSession(approve = false)
+        session.decisionOverride = com.abzmdbzb.chat.model.ApprovalDecision.ALLOW_CONVERSATION
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "执行")),
+            registry.list(), session,
+        )
+        assertTrue(result.success, result.error)
+        assertEquals(1, calls.size)
+        assertEquals(listOf("echo"), session.approvals)
+        assertEquals("tool-output:conv", session.toolResults.single().first)
+    }
+
+    @Test
+    fun multipleReadOnlyToolCallsPreserveResultOrder() = runTest {
+        val argA = escape("""{"text":"A"}""")
+        val argB = escape("""{"text":"B"}""")
+        val callA = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_a","type":"function","function":{"name":"echo","arguments":"$argA"}}]},"finish_reason":null}]}"""
+        val callB = """data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c_b","type":"function","function":{"name":"echo","arguments":"$argB"}}]},"finish_reason":"tool_calls"}]}"""
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(callA, callB, "data: [DONE]"),
+                openAiTextChunks("完成两个"),
+            )
+        )
+        val registry = ToolRegistry()
+        echoTool(registry)
+        val session = FakeAgentSession()
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "并行执行")),
+            registry.list(), session,
+        )
+        assertTrue(result.success, result.error)
+        assertEquals(2, session.toolResults.size)
+        assertEquals("tool-output:A", session.toolResults[0].first)
+        assertEquals("tool-output:B", session.toolResults[1].first)
+        val secondBody = transport.requests[1].body!!
+        assertTrue(secondBody.contains("tool-output:A") && secondBody.contains("tool-output:B"), secondBody.take(500))
     }
 
     @Test

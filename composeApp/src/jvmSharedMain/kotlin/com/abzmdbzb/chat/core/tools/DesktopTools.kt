@@ -1,6 +1,7 @@
 package com.abzmdbzb.chat.core.tools
 
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
+import com.abzmdbzb.chat.core.terminal.PersistentTerminalSession
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
@@ -21,15 +22,19 @@ actual fun platformToolDefs(workspaceDir: () -> String): List<ToolDef> = Desktop
 object DesktopTools {
     private const val MAX_TOOL_OUTPUT = 20_000
 
-    fun build(workspaceDir: () -> String): List<ToolDef> = listOf(
-        listDir(workspaceDir),
-        readFile(workspaceDir),
-        writeFile(workspaceDir),
-        replaceInFile(workspaceDir),
-        runCommand(workspaceDir),
-        webFetch(),
-        SkillTools.loadSkillDef(workspaceDir),
-    ) + BrowserTools.defs() + ComputerTools.defs()
+    fun build(workspaceDir: () -> String): List<ToolDef> {
+        val terminalSession = PersistentTerminalSession()
+        return listOf(
+            listDir(workspaceDir),
+            readFile(workspaceDir),
+            writeFile(workspaceDir),
+            replaceInFile(workspaceDir),
+            runCommand(workspaceDir),
+            terminalRun(workspaceDir, terminalSession),
+            webFetch(),
+            SkillTools.loadSkillDef(workspaceDir),
+        ) + BrowserTools.defs() + ComputerTools.defs()
+    }
 
     private fun baseDir(workspaceDir: () -> String): File =
         File(workspaceDir().ifBlank { defaultWorkspaceDir() }).absoluteFile
@@ -169,15 +174,19 @@ object DesktopTools {
             }
         },
         requiresApproval = true,
-        handler = { args ->
+        richHandler = { args ->
             val base = baseDir(workspaceDir)
             val rawPath = arg(args, "path") ?: throw IllegalArgumentException("缺少参数 path")
             val content = arg(args, "content") ?: throw IllegalArgumentException("缺少参数 content")
             val file = resolve(rawPath, base)
             if (file.isDirectory) throw IllegalArgumentException("目标是目录，无法写入：${file.absolutePath}")
+            val before = if (file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrNull() else null
             file.parentFile?.mkdirs()
             file.writeText(content, Charsets.UTF_8)
-            "已写入 ${display(file, base)}（${content.length} 字符，${file.length()} 字节）"
+            ToolOutput(
+                text = "已写入 ${display(file, base)}（${content.length} 字符，${file.length()} 字节）",
+                fileChanges = listOf(FileDiff.create(display(file, base), file.absolutePath, before, content)),
+            )
         },
     )
 
@@ -207,7 +216,7 @@ object DesktopTools {
             }
         },
         requiresApproval = true,
-        handler = { args ->
+        richHandler = { args ->
             val base = baseDir(workspaceDir)
             val rawPath = arg(args, "path") ?: throw IllegalArgumentException("缺少参数 path")
             val oldText = arg(args, "old_text") ?: throw IllegalArgumentException("缺少参数 old_text")
@@ -224,8 +233,12 @@ object DesktopTools {
                 index = text.indexOf(oldText, index + oldText.length)
             }
             if (count == 0) throw IllegalArgumentException("文件中未找到要替换的文本（需要精确匹配，含空格与换行）")
-            file.writeText(text.replace(oldText, newText), Charsets.UTF_8)
-            "已在 ${display(file, base)} 中替换 $count 处"
+            val replaced = text.replace(oldText, newText)
+            file.writeText(replaced, Charsets.UTF_8)
+            ToolOutput(
+                text = "已在 ${display(file, base)} 中替换 $count 处",
+                fileChanges = listOf(FileDiff.create(display(file, base), file.absolutePath, text, replaced)),
+            )
         },
     )
 
@@ -300,6 +313,39 @@ object DesktopTools {
                 append("\n工作目录: ").append(cwd.absolutePath)
                 append("\n").append(body)
             }
+        },
+    )
+
+    private fun terminalRun(workspaceDir: () -> String, session: PersistentTerminalSession) = ToolDef(
+        name = "terminal_run",
+        description = "在客户端内置的持久终端中执行命令（与顶栏「终端」面板同类的本机 shell），会保留 cd、环境变量、已启动进程等会话状态，适合连续构建、测试与脚本操作。执行前需要用户确认。",
+        parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("command") {
+                    put("type", "string")
+                    put("description", "要执行的完整命令，例如 npm test 或 git status")
+                }
+                putJsonObject("working_dir") {
+                    put("type", "string")
+                    put("description", "可选，终端会话的工作目录；切换目录会重建终端，默认当前工作区")
+                }
+                putJsonObject("timeout_sec") {
+                    put("type", "integer")
+                    put("description", "超时秒数，默认 60，最大 300")
+                }
+            }
+            putJsonArray("required") { add(JsonPrimitive("command")) }
+        },
+        requiresApproval = true,
+        handler = { args ->
+            val base = baseDir(workspaceDir)
+            val command = arg(args, "command")?.trim().orEmpty()
+            if (command.isEmpty()) throw IllegalArgumentException("缺少参数 command")
+            val cwd = resolve(arg(args, "working_dir") ?: ".", base)
+            if (!cwd.isDirectory) throw IllegalArgumentException("工作目录不存在：${cwd.absolutePath}")
+            val timeoutSec = (argInt(args, "timeout_sec") ?: 60).coerceIn(1, 300)
+            session.run(command, cwd.absolutePath, timeoutSec)
         },
     )
 

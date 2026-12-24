@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -84,13 +85,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.abzmdbzb.chat.AppController
+import com.abzmdbzb.chat.ActiveToolRun
 import com.abzmdbzb.chat.GatewayConnectionState
 import com.abzmdbzb.chat.PendingToolApproval
 import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.WorkspaceConfig
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
+import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
+import com.abzmdbzb.chat.model.FileChange
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.ui.theme.AppColors
 
@@ -104,7 +108,7 @@ fun ChatScreen(controller: AppController) {
         MobileChatLayout(controller, conv)
     }
     controller.pendingApproval?.let { approval ->
-        ToolApprovalDialog(approval) { allow -> controller.resolveApproval(allow) }
+        ToolApprovalDialog(approval) { decision -> controller.resolveApproval(decision) }
     }
 }
 
@@ -113,13 +117,37 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
     val colors = MaterialTheme.colorScheme
     var draft by remember(conv.id) { mutableStateOf("") }
     var terminalOpen by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxSize().background(colors.background)) {
+    var paletteOpen by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    var renaming by remember(conv.id) { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxSize().background(colors.background).onPreviewKeyEvent { e ->
+            if (e.type == KeyEventType.KeyDown && e.isCtrlPressed) {
+                when (e.key) {
+                    Key.K -> {
+                        paletteOpen = !paletteOpen
+                        true
+                    }
+                    Key.N -> {
+                        controller.newConversation()
+                        true
+                    }
+                    else -> false
+                }
+            } else false
+        }
+    ) {
         Box(Modifier.width(288.dp).fillMaxHeight().background(colors.surfaceContainerLow)) {
             SidebarContent(controller)
         }
         Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
         Column(Modifier.weight(1f).fillMaxHeight().background(colors.background)) {
-            DesktopTopBar(controller, conv, terminalOpen) { terminalOpen = !terminalOpen }
+            DesktopTopBar(
+                controller, conv, terminalOpen,
+                onToggleTerminal = { terminalOpen = !terminalOpen },
+                onRename = { renaming = true },
+                onOpenModels = { showModelPicker = true },
+            )
             NoticeBar(controller.notice) { controller.notice = null }
             MessageList(controller, conv, Modifier.weight(1f), onSuggestion = { draft = it })
             AnimatedVisibility(
@@ -135,8 +163,45 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
                     )
                 }
             }
+            if (controller.activeTools.isNotEmpty()) {
+                ActiveToolBar(controller.activeTools)
+            }
+            if (conv.plan.isNotEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
+                    PlanPanel(conv.plan, Modifier.widthIn(max = 820.dp).fillMaxWidth())
+                }
+            }
             DesktopComposer(controller, controller.generatingConversationId == conv.id, draft, { draft = it })
         }
+    }
+    if (showModelPicker) ModelPickerDialog(controller) { showModelPicker = false }
+    if (renaming) {
+        TextInputDialog(
+            title = "重命名对话",
+            initial = conv.title,
+            placeholder = "对话名称",
+            confirmLabel = "保存",
+            onDismiss = { renaming = false },
+            onConfirm = { name ->
+                controller.renameConversation(conv.id, name)
+                renaming = false
+            },
+        )
+    }
+    if (paletteOpen) {
+        CommandPalette(
+            controller = controller,
+            onDismiss = { paletteOpen = false },
+            onRename = {
+                paletteOpen = false
+                renaming = true
+            },
+            onOpenModels = {
+                paletteOpen = false
+                showModelPicker = true
+            },
+            onToggleTerminal = { terminalOpen = !terminalOpen },
+        )
     }
 }
 
@@ -150,6 +215,12 @@ private fun MobileChatLayout(controller: AppController, conv: Conversation) {
             MobileTopBar(controller, conv, onMenu = { drawerOpen = true })
             NoticeBar(controller.notice) { controller.notice = null }
             MessageList(controller, conv, Modifier.weight(1f))
+            if (controller.activeTools.isNotEmpty()) {
+                ActiveToolBar(controller.activeTools)
+            }
+            if (conv.plan.isNotEmpty()) {
+                PlanPanel(conv.plan, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
+            }
             MobileComposer(controller, controller.generatingConversationId == conv.id)
         }
         if (drawerOpen) {
@@ -185,6 +256,35 @@ private fun NoticeBar(notice: String?, onDismiss: () -> Unit) {
             IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
                 Icon(AppIcons.Close, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
             }
+        }
+    }
+}
+
+/** 工具执行中的实时进度条：显示当前正在运行的工具（并行时显示多个）与参数摘要。 */
+@Composable
+private fun ActiveToolBar(tools: List<ActiveToolRun>) {
+    val colors = MaterialTheme.colorScheme
+    if (tools.isEmpty()) return
+    Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.widthIn(max = 820.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                .background(colors.surfaceContainerLow)
+                .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TypingDots(alpha = 0.85f)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (tools.size == 1) "正在执行 ${tools[0].toolName}" else "正在并行执行 ${tools.size} 个工具",
+                fontSize = 12.sp, color = colors.onSurface, fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                tools.joinToString("  ") { it.args.removePrefix("{").removeSuffix("}").take(70) },
+                fontSize = 10.5.sp, color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+            )
         }
     }
 }
@@ -608,10 +708,10 @@ private fun DesktopTopBar(
     conv: Conversation,
     terminalOpen: Boolean,
     onToggleTerminal: () -> Unit,
+    onRename: () -> Unit,
+    onOpenModels: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    var showPicker by remember { mutableStateOf(false) }
-    var renaming by remember(conv.id) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().padding(start = 28.dp, end = 18.dp, top = 14.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -620,7 +720,7 @@ private fun DesktopTopBar(
             Text(
                 conv.title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { renaming = true },
+                modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { onRename() },
             )
             Spacer(Modifier.height(3.dp))
             val wsName = controller.activeWorkspace().name
@@ -642,7 +742,7 @@ private fun DesktopTopBar(
         }
         ToolbarAction("终端", active = terminalOpen, onClick = onToggleTerminal)
         Spacer(Modifier.width(2.dp))
-        ToolbarControl(expanded = showPicker, onClick = { showPicker = true }) {
+        ToolbarControl(expanded = false, onClick = onOpenModels) {
             Text(
                 controller.selectedModel.ifBlank { "未选择模型" },
                 fontSize = 12.5.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -671,20 +771,6 @@ private fun DesktopTopBar(
                 Icon(AppIcons.Refresh, "重新生成", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
         }
-    }
-    if (showPicker) ModelPickerDialog(controller) { showPicker = false }
-    if (renaming) {
-        TextInputDialog(
-            title = "重命名对话",
-            initial = conv.title,
-            placeholder = "对话名称",
-            confirmLabel = "保存",
-            onDismiss = { renaming = false },
-            onConfirm = { name ->
-                controller.renameConversation(conv.id, name)
-                renaming = false
-            },
-        )
     }
 }
 
@@ -830,6 +916,24 @@ private fun AgentControl(controller: AppController) {
                     controller.settingsTab = "agents"
                 },
             )
+            if (conv.approvedTools.isNotEmpty()) {
+                DropdownMenuItem(
+                    text = { Text("清除本对话允许的工具（${conv.approvedTools.size}）", fontSize = 12.5.sp) },
+                    onClick = {
+                        menu = false
+                        controller.clearConversationApprovedTools(conv.id)
+                    },
+                )
+            }
+            if (settings.alwaysAllowTools.isNotEmpty()) {
+                DropdownMenuItem(
+                    text = { Text("清除始终允许的工具（${settings.alwaysAllowTools.size}）", fontSize = 12.5.sp) },
+                    onClick = {
+                        menu = false
+                        controller.clearAlwaysAllowedTools()
+                    },
+                )
+            }
             Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
             DropdownMenuItem(text = { Text(if (settings.agentEnabled) "切换为普通对话" else "启用 Agent 模式", fontSize = 13.sp) },
                 onClick = {
@@ -866,7 +970,7 @@ private fun MessageList(
     LaunchedEffect(conv.id, conv.messages.size, last?.content?.length, last?.reasoning?.length) {
         if (conv.messages.isNotEmpty()) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            if (lastVisible >= conv.messages.size - 2) {
+            if (lastVisible >= conv.messages.size - 3) {
                 listState.scrollToItem(conv.messages.size - 1)
             }
         }
@@ -1011,7 +1115,7 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
             }
         }
         Role.ASSISTANT -> AssistantMessage(controller, conv, msg)
-        Role.TOOL -> ToolMessageCard(msg)
+        Role.TOOL -> ToolMessageCard(controller, conv, msg)
         else -> Unit
     }
 }
@@ -1033,18 +1137,41 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
                 TypingDots()
             }
             if (msg.toolCalls.isNotEmpty()) {
+                val answeredIds = conv.messages.filter { it.role == Role.TOOL }.map { it.toolCallId }.toSet()
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     msg.toolCalls.forEach { tc ->
+                        val done = tc.id in answeredIds
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.width(2.dp).height(12.dp).clip(RoundedCornerShape(1.dp)).background(colors.outline))
+                            Box(
+                                Modifier.width(2.dp).height(12.dp).clip(RoundedCornerShape(1.dp))
+                                    .background(if (done) colors.outline else colors.primary.copy(alpha = 0.7f))
+                            )
                             Spacer(Modifier.width(8.dp))
-                            Text(tc.name, fontSize = 11.sp, color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace)
+                            Text(
+                                tc.name, fontSize = 11.sp,
+                                color = if (done) colors.onSurfaceVariant else colors.onSurface,
+                                fontWeight = if (done) FontWeight.Normal else FontWeight.Medium,
+                                fontFamily = FontFamily.Monospace,
+                            )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 tc.arguments.take(90), fontSize = 10.5.sp,
                                 color = colors.onSurfaceVariant.copy(alpha = 0.6f),
                                 fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
+                            if (tc.name != "update_plan") {
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    when {
+                                        done -> "已完成"
+                                        generating && isLast -> "执行中"
+                                        else -> "未执行"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = if (done) colors.onSurfaceVariant.copy(alpha = 0.75f) else colors.primary,
+                                )
+                            }
                         }
                     }
                 }
@@ -1086,20 +1213,35 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
 }
 
 @Composable
-private fun ToolMessageCard(msg: ChatMessage) {
+private fun ToolMessageCard(controller: AppController, conv: Conversation, msg: ChatMessage) {
     val colors = MaterialTheme.colorScheme
     val okColor = if (msg.toolOk) AppColors.Emerald else colors.error
     var expanded by remember(msg.id) { mutableStateOf(false) }
+    var showDiffs by remember(msg.id) { mutableStateOf(false) }
+    val durationText = when {
+        msg.toolDurationMs <= 0L -> ""
+        msg.toolDurationMs < 1000L -> "${msg.toolDurationMs}ms"
+        else -> "${msg.toolDurationMs / 1000}.${(msg.toolDurationMs % 1000) / 100}s"
+    }
     Column(
         Modifier.fillMaxWidth().padding(start = 40.dp).clip(RoundedCornerShape(14.dp))
             .background(colors.surfaceContainerLow).border(1.dp, colors.outlineVariant, RoundedCornerShape(14.dp))
-            .clickable { expanded = !expanded }.padding(horizontal = 13.dp, vertical = 10.dp),
+            .padding(horizontal = 13.dp, vertical = 10.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(if (msg.toolOk) AppIcons.Check else AppIcons.Close, null, Modifier.size(14.dp), tint = okColor)
             Spacer(Modifier.width(7.dp))
-            Text("${msg.toolName.ifBlank { "工具" }} · ${if (msg.toolOk) "执行成功" else "执行失败"}",
-                fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+            Text(
+                "${msg.toolName.ifBlank { "工具" }} · ${if (msg.toolOk) "执行成功" else "执行失败"}",
+                fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
+            )
+            if (durationText.isNotBlank()) {
+                Spacer(Modifier.width(7.dp))
+                Text(durationText, fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.75f), fontFamily = FontFamily.Monospace)
+            }
             Spacer(Modifier.weight(1f))
             Text(
                 if (msg.toolArgs.isNotBlank()) msg.toolArgs.take(60) else "",
@@ -1112,10 +1254,56 @@ private fun ToolMessageCard(msg: ChatMessage) {
             Text(
                 if (expanded) msg.content else msg.content.take(260),
                 fontSize = 11.5.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace,
+                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
             )
             if (msg.content.length > 260) {
-                Text(if (expanded) "收起" else "展开全部 (${msg.content.length} 字)", fontSize = 10.5.sp, color = colors.primary,
-                    modifier = Modifier.padding(top = 4.dp))
+                Text(
+                    if (expanded) "收起" else "展开全部 (${msg.content.length} 字)",
+                    fontSize = 10.5.sp, color = colors.primary,
+                    modifier = Modifier.padding(top = 4.dp).clip(RoundedCornerShape(4.dp)).clickable { expanded = !expanded },
+                )
+            }
+        }
+        if (msg.fileChanges.isNotEmpty()) {
+            Spacer(Modifier.height(9.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.75f)))
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("改动 ${msg.fileChanges.size} 个文件", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (showDiffs) "收起 diff" else "查看 diff",
+                    fontSize = 10.5.sp, color = colors.primary,
+                    modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { showDiffs = !showDiffs }.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            msg.fileChanges.forEach { change ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            change.path, fontSize = 11.5.sp, color = colors.onSurface, fontFamily = FontFamily.Monospace,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        ChangeStats(change)
+                        Spacer(Modifier.width(8.dp))
+                        if (change.undone) {
+                            Text("已撤销", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+                        } else {
+                            Text(
+                                "撤销",
+                                fontSize = 10.5.sp, color = colors.error,
+                                modifier = Modifier.clip(RoundedCornerShape(4.dp))
+                                    .clickable { controller.rollbackMessageChanges(conv.id, msg.id) }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    AnimatedVisibility(visible = showDiffs, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+                        DiffBlock(change, Modifier.fillMaxWidth().padding(top = 5.dp), maxHeight = 240.dp)
+                    }
+                }
             }
         }
     }
@@ -1242,7 +1430,7 @@ private fun ComposerField(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.weight(1f))
             if (desktop) {
-                Text("Enter 发送 · Shift+Enter 换行", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.6f))
+                Text("Ctrl+K 指令 · Ctrl+N 新对话 · Enter 发送 · Shift+Enter 换行", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.6f))
                 Spacer(Modifier.width(10.dp))
             }
             Box(
@@ -1427,26 +1615,74 @@ private fun ConfirmDialog(
 }
 
 @Composable
-private fun ToolApprovalDialog(approval: PendingToolApproval, onDecision: (Boolean) -> Unit) {
-    AlertDialog(
-        onDismissRequest = { onDecision(false) },
-        title = { Text("允许执行工具调用？", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("工具：${approval.toolName}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                if (approval.description.isNotBlank()) Text(approval.description, fontSize = 12.sp, lineHeight = 18.sp)
-                Text(
-                    approval.args, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, lineHeight = 17.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(10.dp),
-                )
-                Text("只读模式外，每次写入、命令执行与浏览器交互都会先征求确认。", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun ToolApprovalDialog(approval: PendingToolApproval, onDecision: (ApprovalDecision) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Dialog(onDismissRequest = { onDecision(ApprovalDecision.REJECT) }) {
+        Column(
+            Modifier.widthIn(max = 560.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                .background(colors.surface).border(1.dp, colors.outlineVariant, RoundedCornerShape(20.dp))
+                .padding(20.dp),
+        ) {
+            Text("允许执行工具调用？", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("工具", fontSize = 11.5.sp, color = colors.onSurfaceVariant)
+                Spacer(Modifier.width(8.dp))
+                Text(approval.toolName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, fontFamily = FontFamily.Monospace)
             }
-        },
-        confirmButton = { TextButton(onClick = { onDecision(true) }) { Text("允许执行") } },
-        dismissButton = { TextButton(onClick = { onDecision(false) }) { Text("拒绝", color = MaterialTheme.colorScheme.error) } },
-    )
+            if (approval.description.isNotBlank()) {
+                Spacer(Modifier.height(5.dp))
+                Text(approval.description, fontSize = 12.sp, lineHeight = 18.sp, color = colors.onSurfaceVariant)
+            }
+            Spacer(Modifier.height(11.dp))
+            val preview = approval.diffPreview
+            if (preview != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(preview.path, fontSize = 12.sp, color = colors.onSurface, fontFamily = FontFamily.Monospace,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    ChangeStats(preview)
+                }
+                Spacer(Modifier.height(6.dp))
+                DiffBlock(preview, Modifier.fillMaxWidth(), maxHeight = 240.dp)
+            } else {
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 170.dp).clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceContainerHigh).verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        approval.args, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, lineHeight = 17.sp,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "选择「本对话允许」或「始终允许」后，后续该工具不再弹窗，可在智能体菜单中清除授权。",
+                fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f),
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = { onDecision(ApprovalDecision.REJECT) }) {
+                    Text("拒绝", fontSize = 12.5.sp, color = colors.error)
+                }
+                TextButton(onClick = { onDecision(ApprovalDecision.ALLOW_ONCE) }) {
+                    Text("本次允许", fontSize = 12.5.sp, color = colors.onSurfaceVariant)
+                }
+                TextButton(onClick = { onDecision(ApprovalDecision.ALLOW_CONVERSATION) }) {
+                    Text("本对话允许", fontSize = 12.5.sp, color = colors.primary)
+                }
+                TextButton(onClick = { onDecision(ApprovalDecision.ALLOW_ALWAYS) }) {
+                    Text("始终允许", fontSize = 12.5.sp, color = colors.primary, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    }
 }
 
 fun relativeTime(ms: Long): String {

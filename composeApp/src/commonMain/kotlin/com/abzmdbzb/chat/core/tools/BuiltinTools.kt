@@ -41,7 +41,44 @@ object BuiltinTools {
         },
     )
 
-    val all: List<ToolDef> = listOf(currentTime, calculator)
+    val updatePlan = ToolDef(
+        name = "update_plan",
+        description = "更新当前任务的执行计划（任务清单）。适合需要 3 步以上、读改文件或运行命令的复杂任务：先列出步骤，执行中把当前步骤标记为 in_progress，完成后标记为 completed；同一时间只应有一个步骤处于 in_progress。简单问答不要调用。",
+        parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("steps") {
+                    put("type", "array")
+                    put("description", "完整的最新计划步骤列表（不是增量）")
+                    putJsonObject("items") {
+                        put("type", "object")
+                        putJsonObject("properties") {
+                            putJsonObject("title") {
+                                put("type", "string")
+                                put("description", "简短步骤描述，例如「定位登录接口并阅读相关代码」")
+                            }
+                            putJsonObject("status") {
+                                put("type", "string")
+                                put("enum", kotlinx.serialization.json.buildJsonArray {
+                                    add(JsonPrimitive("pending"))
+                                    add(JsonPrimitive("in_progress"))
+                                    add(JsonPrimitive("completed"))
+                                })
+                            }
+                        }
+                        put("required", kotlinx.serialization.json.buildJsonArray {
+                            add(JsonPrimitive("title"))
+                            add(JsonPrimitive("status"))
+                        })
+                    }
+                }
+            }
+            put("required", kotlinx.serialization.json.buildJsonArray { add(JsonPrimitive("steps")) })
+        },
+        handler = { _ -> "计划已更新" },
+    )
+
+    val all: List<ToolDef> = listOf(currentTime, calculator, updatePlan)
 }
 
 /** 极简安全四则运算求值器（递归下降，不使用脚本引擎）。 */

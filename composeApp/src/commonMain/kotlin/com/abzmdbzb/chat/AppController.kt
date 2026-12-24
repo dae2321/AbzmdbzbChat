@@ -44,9 +44,14 @@ import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.ToolDef
+import com.abzmdbzb.chat.core.tools.previewFileChange
+import com.abzmdbzb.chat.core.tools.restoreFileChange
+import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.ConversationStoreData
+import com.abzmdbzb.chat.model.FileChange
+import com.abzmdbzb.chat.model.PlanStep
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
 import com.abzmdbzb.chat.model.UsageInfo
@@ -73,7 +78,16 @@ data class PendingToolApproval(
     val toolName: String,
     val description: String,
     val args: String,
-    val deferred: CompletableDeferred<Boolean>,
+    val diffPreview: FileChange? = null,
+    val deferred: CompletableDeferred<ApprovalDecision>,
+)
+
+/** 正在执行的工具（界面用于显示实时进度）。 */
+data class ActiveToolRun(
+    val callId: String,
+    val toolName: String,
+    val args: String,
+    val startedAt: Long,
 )
 
 enum class GatewayConnectionState { CHECKING, ONLINE, OFFLINE }
@@ -122,6 +136,8 @@ class AppController(private val scope: CoroutineScope) {
     var ticker by mutableStateOf(0)
         private set
     var pendingApproval by mutableStateOf<PendingToolApproval?>(null)
+        private set
+    var activeTools by mutableStateOf<List<ActiveToolRun>>(emptyList())
         private set
     private var chatJob: Job? = null
 
@@ -176,10 +192,49 @@ class AppController(private val scope: CoroutineScope) {
 
     fun effectiveWorkspaceDir(): String = AgentWorkspace.root.ifBlank { defaultWorkspaceDir() }
 
-    fun resolveApproval(allow: Boolean) {
+    fun resolveApproval(decision: ApprovalDecision) {
         val pending = pendingApproval ?: return
         pendingApproval = null
-        pending.deferred.complete(allow)
+        pending.deferred.complete(decision)
+    }
+
+    fun clearAlwaysAllowedTools() {
+        val list = config.settings.alwaysAllowTools
+        if (list.isEmpty()) return
+        updateSettings(config.settings.copy(alwaysAllowTools = emptyList()))
+        notice = "已清除始终允许的工具（${list.size} 个）"
+    }
+
+    fun clearConversationApprovedTools(convId: String = activeConversation().id) {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+        if (conv.approvedTools.isEmpty()) return
+        val updated = conv.copy(approvedTools = emptyList())
+        store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+        conversationStore.save(store)
+        notice = "已清除本对话允许的工具（${conv.approvedTools.size} 个）"
+    }
+
+    /** 撤销某条工具消息产生的全部文件改动；文件在改动后又被修改时拒绝覆盖并提示。 */
+    fun rollbackMessageChanges(convId: String, msgId: String) {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+        val msg = conv.messages.firstOrNull { it.id == msgId } ?: return
+        if (msg.fileChanges.none { !it.undone }) return
+        val workspace = workspaceFor(conv).path.ifBlank { effectiveWorkspaceDir() }
+        val failures = mutableListOf<String>()
+        val undonePaths = mutableListOf<String>()
+        val updatedChanges = msg.fileChanges.map { change ->
+            if (change.undone) change
+            else restoreFileChange(change, workspace).fold(
+                onSuccess = { undonePaths.add(change.path); change.copy(undone = true) },
+                onFailure = { e -> failures.add(e.message ?: "撤销 ${change.path} 失败"); change },
+            )
+        }
+        updateMessage(convId, msgId, persist = true) { it.copy(fileChanges = updatedChanges) }
+        notice = when {
+            failures.isNotEmpty() -> "撤销失败：${failures.joinToString("；")}"
+            undonePaths.isNotEmpty() -> "已撤销改动：${undonePaths.joinToString("、")}"
+            else -> null
+        }
     }
 
     fun updateSettings(settings: AppSettings) {
@@ -525,6 +580,7 @@ fun archivedConversations(): List<Conversation> =
 
     fun newConversation(workspaceId: String = activeWorkspaceId()) {
         if (generatingMessageId != null) stopGeneration()
+        notice = null
         val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
         val agent = activeAgent()
         val c = Conversation(
@@ -563,6 +619,7 @@ fun archivedConversations(): List<Conversation> =
         val conv = store.conversations.firstOrNull { it.id == id } ?: return
         if (id == store.activeId) return
         if (generatingMessageId != null) stopGeneration()
+        notice = null
         syncActiveWorkspaceWithConversation(conv)
         store = store.copy(activeId = id)
         conversationStore.save(store)
@@ -662,10 +719,12 @@ fun archivedConversations(): List<Conversation> =
         val agentTools = if (accessMode == AgentAccessMode.READ_ONLY) allAgentTools.filter { it.readOnly } else allAgentTools
         val useAgent = agentTools.isNotEmpty()
 
-        // 供模型使用的历史：去掉空白占位助手消息，保留之前的工具调用与工具结果
-        val history = (conv.messages + userMsg).filterNot {
-            it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
-        }
+        // 供模型使用的历史：去掉空白占位助手消息，并补全上次中断遗留的未完成工具调用，保证历史完整
+        val history = sanitizeHistoryForModel(
+            (conv.messages + userMsg).filterNot {
+                it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+            }
+        )
 
         if (useAgent) {
             val updated = conv.copy(messages = conv.messages + userMsg, updatedAt = nowMillis(), model = model, title = title, agentId = agent.id)
@@ -691,6 +750,7 @@ fun archivedConversations(): List<Conversation> =
                     finalizeStopped(updated.id)
                 } finally {
                     pendingApproval = null
+                    activeTools = emptyList()
                     generatingMessageId = null
                     generatingConversationId = null
                     conversationStore.save(store)
@@ -763,8 +823,47 @@ fun archivedConversations(): List<Conversation> =
     fun stopGeneration() {
         val pending = pendingApproval
         pendingApproval = null
-        pending?.deferred?.cancel()
+        activeTools = emptyList()
+        pending?.deferred?.complete(ApprovalDecision.REJECT)
         chatJob?.cancel()
+    }
+
+    /** 补全被中断的工具调用：助手声明了 tool_calls 但缺少对应 tool 结果时，补一条“未执行”结果，避免下一轮请求被协议拒绝。 */
+    private fun sanitizeHistoryForModel(messages: List<ChatMessage>): List<ChatMessage> {
+        val out = ArrayList<ChatMessage>(messages.size)
+        var i = 0
+        while (i < messages.size) {
+            val m = messages[i]
+            out.add(m)
+            if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                val following = mutableListOf<ChatMessage>()
+                var j = i + 1
+                while (j < messages.size && messages[j].role == Role.TOOL) {
+                    following.add(messages[j])
+                    j++
+                }
+                out.addAll(following)
+                val answered = following.map { it.toolCallId }.toSet()
+                for (c in m.toolCalls) {
+                    if (c.id !in answered) {
+                        out.add(
+                            ChatMessage(
+                                role = Role.TOOL,
+                                content = "上次运行在此工具执行前中断，该工具未执行。",
+                                toolCallId = c.id,
+                                toolName = c.name,
+                                toolArgs = "{}",
+                                toolOk = false,
+                            )
+                        )
+                    }
+                }
+                i = j
+            } else {
+                i++
+            }
+        }
+        return out
     }
 
     /** 停止/出错后收尾：给未执行的工具调用补一条结果消息，保证后续对话的历史完整。 */
@@ -806,7 +905,7 @@ fun archivedConversations(): List<Conversation> =
         if (persist) conversationStore.save(store)
     }
 
-    /** Agent 会话回调：把每一步助手输出、工具调用、工具结果落到当前会话里并驱动 UI。 */
+    /** Agent 会话回调：把每一步助手输出、工具调用、工具结果、计划与改动记录落到当前会话里并驱动 UI。 */
     private inner class ChatAgentSession(private val convId: String) : AgentSession {
         override suspend fun onAssistantStart(model: String): String {
             val msg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
@@ -841,13 +940,24 @@ fun archivedConversations(): List<Conversation> =
             }
         }
 
+        override suspend fun onToolStart(call: ToolCallItem, argsJson: String) {
+            activeTools = activeTools.filterNot { it.callId == call.id } + ActiveToolRun(
+                callId = call.id,
+                toolName = call.name,
+                args = argsJson,
+                startedAt = nowMillis(),
+            )
+        }
+
         override suspend fun onToolResult(
             call: ToolCallItem,
             argsJson: String,
             result: String,
             ok: Boolean,
             durationMs: Long,
+            fileChanges: List<FileChange>,
         ): ChatMessage {
+            activeTools = activeTools.filterNot { it.callId == call.id }
             val toolMsg = ChatMessage(
                 role = Role.TOOL,
                 content = result,
@@ -856,25 +966,72 @@ fun archivedConversations(): List<Conversation> =
                 toolArgs = argsJson,
                 toolOk = ok,
                 model = selectedModel,
+                fileChanges = fileChanges,
+                toolDurationMs = durationMs,
             )
             appendMessage(convId, toolMsg, persist = true)
             return toolMsg
         }
 
-        override suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean {
+        override suspend fun onPlanUpdate(steps: List<PlanStep>) {
+            val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+            val updated = conv.copy(plan = steps, updatedAt = nowMillis())
+            store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+            conversationStore.save(store)
+        }
+
+        override suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {
+            notice = if (removedMessages > 0) {
+                "上下文较长，已自动压缩早期对话（省略 $removedMessages 条消息，约 ${beforeChars / 1000}k → ${afterChars / 1000}k 字符）"
+            } else {
+                "上下文较长，已自动裁剪早期工具输出（约 ${beforeChars / 1000}k → ${afterChars / 1000}k 字符）"
+            }
+        }
+
+        override suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean =
+            requestApprovalDecision(tool, args) != ApprovalDecision.REJECT
+
+        override suspend fun requestApprovalDecision(tool: ToolDef, args: JsonObject): ApprovalDecision {
+            // 始终允许 / 本对话已允许的工具直接放行
+            if (tool.name in config.settings.alwaysAllowTools) return ApprovalDecision.ALLOW_ONCE
+            val currentConv = store.conversations.firstOrNull { it.id == convId }
+            if (currentConv?.approvedTools?.contains(tool.name) == true) return ApprovalDecision.ALLOW_ONCE
+            val workspace = currentConv?.let { workspaceFor(it).path }.orEmpty().ifBlank { effectiveWorkspaceDir() }
+            val preview = previewFileChange(tool.name, args, workspace)
             val approval = PendingToolApproval(
                 id = newId("appr"),
                 toolName = tool.name,
                 description = tool.description,
                 args = args.toString(),
+                diffPreview = preview,
                 deferred = CompletableDeferred(),
             )
             pendingApproval = approval
-            return try {
+            val decision = try {
                 approval.deferred.await()
             } finally {
                 if (pendingApproval?.id == approval.id) pendingApproval = null
             }
+            when (decision) {
+                ApprovalDecision.ALLOW_CONVERSATION -> {
+                    val conv = store.conversations.firstOrNull { it.id == convId }
+                    if (conv != null && tool.name !in conv.approvedTools) {
+                        val updated = conv.copy(approvedTools = conv.approvedTools + tool.name)
+                        store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+                        conversationStore.save(store)
+                    }
+                    notice = "本对话已允许 ${tool.name} 免确认执行（可在智能体菜单中清除）"
+                }
+                ApprovalDecision.ALLOW_ALWAYS -> {
+                    val list = config.settings.alwaysAllowTools
+                    if (tool.name !in list) {
+                        updateSettings(config.settings.copy(alwaysAllowTools = list + tool.name))
+                    }
+                    notice = "已始终允许 ${tool.name} 免确认执行（可在智能体菜单中清除）"
+                }
+                else -> Unit
+            }
+            return decision
         }
     }
 
@@ -885,7 +1042,7 @@ fun archivedConversations(): List<Conversation> =
         if (lastUserIdx < 0) return
         val userText = conv.messages[lastUserIdx].content
         val kept = conv.messages.take(lastUserIdx)
-        val trimmedConv = conv.copy(messages = kept, updatedAt = nowMillis())
+        val trimmedConv = conv.copy(messages = kept, plan = emptyList(), updatedAt = nowMillis())
         store = store.copy(conversations = store.conversations.map { if (it.id == conv.id) trimmedConv else it })
         sendMessage(userText)
     }

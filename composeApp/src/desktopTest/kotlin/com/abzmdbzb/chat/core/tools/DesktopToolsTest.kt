@@ -28,14 +28,16 @@ class DesktopToolsTest {
         root.deleteRecursively()
     }
 
-    private fun run(name: String, args: JsonObject = buildJsonObject {}): String =
-        tools.getValue(name).handler(args)
+    private fun run(name: String, args: JsonObject = buildJsonObject {}): String {
+        val tool = tools.getValue(name)
+        return tool.richHandler?.invoke(args)?.text ?: tool.handler(args)
+    }
 
     @Test
     fun registersDesktopToolsWithApprovalFlags() {
         assertEquals(
             setOf(
-                "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch", "load_skill",
+                "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "terminal_run", "web_fetch", "load_skill",
                 "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_eval",
                 "browser_scroll", "browser_screenshot", "browser_close",
                 "computer_screenshot", "computer_windows", "computer_scroll", "computer_clipboard_get",
@@ -47,6 +49,8 @@ class DesktopToolsTest {
         assertTrue(tools.getValue("write_file").requiresApproval)
         assertTrue(tools.getValue("replace_in_file").requiresApproval)
         assertTrue(tools.getValue("run_command").requiresApproval)
+        assertTrue(tools.getValue("terminal_run").requiresApproval)
+        assertFalse(tools.getValue("terminal_run").readOnly)
         assertFalse(tools.getValue("read_file").requiresApproval)
         assertFalse(tools.getValue("list_dir").requiresApproval)
         assertFalse(tools.getValue("web_fetch").requiresApproval)
