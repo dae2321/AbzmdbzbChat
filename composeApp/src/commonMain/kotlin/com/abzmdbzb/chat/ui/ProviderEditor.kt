@@ -42,7 +42,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.abzmdbzb.chat.AppController
 import com.abzmdbzb.chat.core.engine.KeyTestResult
 import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.PROVIDER_PRESETS
@@ -55,7 +54,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ProviderEditorDialog(
     initial: ProviderConfig?,
-    controller: AppController,
+    controller: ProviderEditorHost,
     onDismiss: () -> Unit,
     onSave: (ProviderConfig) -> Unit,
 ) {

@@ -38,8 +38,9 @@ class EngineService(val engine: GatewayEngine)
 // 内置核心插件（网关 / 模型 / 工具链路）
 // ---------------------------------------------------------------------------
 
-fun builtinCorePlugins(): List<Plugin> = listOf(
-    FunctionPlugin(
+fun builtinCorePlugins(includeGateway: Boolean = true): List<Plugin> {
+    val plugins = ArrayList<Plugin>()
+    plugins += FunctionPlugin(
         name = "core.storage",
         provides = listOf("storage"),
     ) { ctx, _ ->
@@ -51,54 +52,50 @@ fun builtinCorePlugins(): List<Plugin> = listOf(
                 catalog = ModelCatalog(),
             ),
         )
-    },
-
-    FunctionPlugin(
+    }
+    plugins += FunctionPlugin(
         name = "core.http",
         provides = listOf("http"),
     ) { ctx, _ ->
         ctx.provide("http", HttpService(createHttpTransport()))
-    },
-
-    FunctionPlugin(
+    }
+    plugins += FunctionPlugin(
         name = "core.scheduler",
         provides = listOf("scheduler"),
     ) { ctx, _ ->
         ctx.provide("scheduler", SchedulerService(SurgeScheduler()))
-    },
-
-    FunctionPlugin(
+    }
+    plugins += FunctionPlugin(
         name = "core.models",
         provides = listOf("models"),
     ) { ctx, _ ->
         // 协议适配器：OpenAI / Anthropic / Gemini / Ollama
         ctx.provide("models", ModelsService(DefaultProtocolAdapter))
-    },
-
-    FunctionPlugin(
-        name = "core.gateway",
-        inject = listOf("http", "scheduler", "models"),
-        provides = listOf("engine"),
-    ) { ctx, _ ->
-        val http = ctx.require<HttpService>("http")
-        val scheduler = ctx.require<SchedulerService>("scheduler")
-        val models = ctx.require<ModelsService>("models")
-        val engine = GatewayEngine(
-            transport = http.transport,
-            scheduler = scheduler.scheduler,
-            protocols = models.adapter,
-        )
-        ctx.provide("engine", EngineService(engine))
-    },
-
-    FunctionPlugin(
+    }
+    if (includeGateway) {
+        plugins += FunctionPlugin(
+            name = "core.gateway",
+            inject = listOf("http", "scheduler", "models"),
+            provides = listOf("engine"),
+        ) { ctx, _ ->
+            val http = ctx.require<HttpService>("http")
+            val scheduler = ctx.require<SchedulerService>("scheduler")
+            val models = ctx.require<ModelsService>("models")
+            val engine = GatewayEngine(
+                transport = http.transport,
+                scheduler = scheduler.scheduler,
+                protocols = models.adapter,
+            )
+            ctx.provide("engine", EngineService(engine))
+        }
+    }
+    plugins += FunctionPlugin(
         name = "core.tools",
         provides = listOf("tools"),
     ) { ctx, _ ->
         ctx.provide("tools", ToolRegistry())
-    },
-
-    FunctionPlugin(
+    }
+    plugins += FunctionPlugin(
         name = "tools.builtin",
         inject = listOf("tools"),
     ) { ctx, _ ->
@@ -108,5 +105,6 @@ fun builtinCorePlugins(): List<Plugin> = listOf(
             val dispose = registry.register(tool)
             ctx.onDispose("tool:${tool.name}") { dispose() }
         }
-    },
-)
+    }
+    return plugins
+}

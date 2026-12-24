@@ -8,7 +8,7 @@ import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.agent.AgentRuntime
 import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.agent.InstructionsLoader
-import com.abzmdbzb.chat.core.engine.GatewayEngine
+import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.mcp.McpRuntime
 import com.abzmdbzb.chat.core.mcp.createMcpRuntime
 import com.abzmdbzb.chat.core.model.AgentAccessMode
@@ -28,6 +28,9 @@ import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
 import com.abzmdbzb.chat.core.model.UpstreamImportSummary
 import com.abzmdbzb.chat.core.model.newId
+import com.abzmdbzb.chat.core.remote.RemoteHealth
+import com.abzmdbzb.chat.core.remote.RemoteGatewayClient
+import com.abzmdbzb.chat.core.remote.RemoteModelInfo
 import com.abzmdbzb.chat.core.net.createHttpTransport
 import com.abzmdbzb.chat.core.plugin.PluginManager
 import com.abzmdbzb.chat.core.plugin.builtinCorePlugins
@@ -70,24 +73,35 @@ data class PendingToolApproval(
     val deferred: CompletableDeferred<Boolean>,
 )
 
+enum class GatewayConnectionState { CHECKING, ONLINE, OFFLINE }
+
 /**
  * 全局状态控制器：配置、会话、生成任务。所有状态写操作都在 Compose 主线程协程里执行。
- * 底层能力全部来自 Cordis 微内核插件（PluginManager），这里只通过服务名软读取。
+ * 底层能力来自 Cordis 微内核插件；对话统一通过远程网关 API 完成（不再内置网关引擎）。
  */
 class AppController(private val scope: CoroutineScope) {
-    val pluginManager = PluginManager(builtinCorePlugins() + builtinUiPlugins())
+    val pluginManager = PluginManager(builtinCorePlugins(includeGateway = false) + builtinUiPlugins())
 
     private val fallbackConfigStore by lazy { ConfigStore() }
     private val fallbackConversationStore by lazy { ConversationStore() }
     private val fallbackCatalog = ModelCatalog()
-    private val fallbackEngine by lazy { GatewayEngine(createHttpTransport()) }
+    private val remoteGateway = RemoteGatewayClient(createHttpTransport())
 
     private val configStore get() = pluginManager.storage?.configStore ?: fallbackConfigStore
     private val conversationStore get() = pluginManager.storage?.conversationStore ?: fallbackConversationStore
     val catalog: ModelCatalog get() = pluginManager.storage?.catalog ?: fallbackCatalog
 
-    /** 当前生效的网关引擎；core.gateway 插件未启用时退回空引擎（仅用于后台展示，聊天会提示启用） */
-    val engine: GatewayEngine get() = pluginManager.engineService?.engine ?: fallbackEngine
+    var gatewayState by mutableStateOf(GatewayConnectionState.CHECKING)
+        private set
+    var gatewayHealth by mutableStateOf<RemoteHealth?>(null)
+        private set
+    var gatewayError by mutableStateOf<String?>(null)
+        private set
+    var remoteModels by mutableStateOf<List<RemoteModelInfo>>(emptyList())
+        private set
+    var gatewayRefreshing by mutableStateOf(false)
+        private set
+    private var gatewayRefreshJob: Job? = null
 
     var config by mutableStateOf(loadConfig())
         private set
@@ -95,9 +109,8 @@ class AppController(private val scope: CoroutineScope) {
         private set
     var selectedModel by mutableStateOf(config.defaultModel)
         private set
-    var adminOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
-    var settingsTab by mutableStateOf("general")
+    var settingsTab by mutableStateOf("connection")
     var generatingConversationId by mutableStateOf<String?>(null)
         private set
     var generatingMessageId by mutableStateOf<String?>(null)
@@ -326,14 +339,66 @@ class AppController(private val scope: CoroutineScope) {
         }
     }
 
-    fun availableModels(): List<Pair<String, String>> {
-        val result = ArrayList<Pair<String, String>>()
-        for (p in config.providers.filter { it.enabled }) {
-            for (m in engine.providerModels(p, catalog)) {
-                if (result.none { it.first == m }) result.add(m to p.name)
+    fun availableModels(): List<Pair<String, String>> =
+        remoteModels.map { it.id to it.provider.ifBlank { "远程网关" } }
+
+    /** 远程网关健康检查 + 拉取模型列表；网络请求在后台线程执行，不阻塞界面。 */
+    fun refreshGateway() {
+        gatewayRefreshJob?.cancel()
+        val settings = config.settings
+        val url = settings.gatewayUrl
+        val token = settings.gatewayToken
+        gatewayRefreshing = true
+        gatewayState = GatewayConnectionState.CHECKING
+        gatewayError = null
+        gatewayRefreshJob = scope.launch {
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    val h = remoteGateway.health(url, token)
+                    if (h.isFailure) return@withContext Result.failure<Pair<RemoteHealth, List<RemoteModelInfo>>>(h.exceptionOrNull() ?: IllegalStateException("连接失败"))
+                    val m = remoteGateway.listModels(url, token)
+                    if (m.isFailure) return@withContext Result.failure<Pair<RemoteHealth, List<RemoteModelInfo>>>(m.exceptionOrNull() ?: IllegalStateException("获取模型失败"))
+                    Result.success(h.getOrThrow() to m.getOrThrow().models)
+                }
+                result.onSuccess { (health, models) ->
+                    gatewayHealth = health
+                    remoteModels = models
+                    gatewayState = GatewayConnectionState.ONLINE
+                    gatewayError = null
+                    val ids = models.map { it.id }
+                    if (ids.isNotEmpty() && (selectedModel.isBlank() || selectedModel !in ids)) {
+                        val next = config.defaultModel.takeIf { it in ids } ?: ids.first()
+                        selectedModel = next
+                    }
+                }.onFailure { t ->
+                    gatewayState = GatewayConnectionState.OFFLINE
+                    gatewayError = t.message ?: "连接失败"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                gatewayState = GatewayConnectionState.OFFLINE
+                gatewayError = t.message ?: "连接失败"
+            } finally {
+                gatewayRefreshing = false
+                ticker++
             }
         }
-        return result
+    }
+
+    /** 设置页测试连接（不保存配置）。 */
+    fun testGatewayConnection(url: String, token: String, onResult: (Result<RemoteHealth>) -> Unit) {
+        scope.launch {
+            val res = withContext(Dispatchers.Default) { remoteGateway.health(url, token) }
+            onResult(res)
+        }
+    }
+
+    /** 保存远程网关地址与访问令牌并立即重连。 */
+    fun saveGatewayConnection(url: String, token: String) {
+        val cleanUrl = url.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        updateSettings(config.settings.copy(gatewayUrl = cleanUrl, gatewayToken = token.trim()))
+        refreshGateway()
     }
 
     fun saveProvider(provider: ProviderConfig) {
@@ -462,21 +527,14 @@ class AppController(private val scope: CoroutineScope) {
     fun sendMessage(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() || generatingMessageId != null) return
-        val engineService = pluginManager.engineService
-        if (engineService == null) {
-            notice = "「core.gateway」插件未启用，请到网关后台 → 插件启用"
-            return
-        }
         val cfg = config
-        val model = selectedModel.trim()
-        val usableKeys = cfg.providers.filter { it.enabled }
-            .sumOf { p -> p.keys.count { it.enabled && it.apiKey.isNotBlank() } }
-        if (usableKeys == 0) {
-            notice = "请先到「网关后台」添加渠道和 API Key"
+        if (gatewayState == GatewayConnectionState.OFFLINE) {
+            notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」配置服务端地址"}"
             return
         }
+        val model = selectedModel.trim()
         if (model.isEmpty()) {
-            notice = "请先选择模型"
+            notice = if (remoteModels.isEmpty()) "网关暂无可用模型：请先在服务端配置渠道与密钥" else "请先选择模型"
             return
         }
         val available = availableModels().map { it.first }
@@ -485,6 +543,7 @@ class AppController(private val scope: CoroutineScope) {
             notice = validation.message
             return
         }
+        val backend: ChatBackend = remoteGateway
 
         val conv = activeConversation()
         val userMsg = ChatMessage(role = Role.USER, content = text)
@@ -513,7 +572,7 @@ class AppController(private val scope: CoroutineScope) {
             chatJob = scope.launch {
                 val session = ChatAgentSession(updated.id)
                 try {
-                    val runtime = AgentRuntime(engineService.engine, toolRegistry!!)
+                    val runtime = AgentRuntime(backend, toolRegistry!!)
                     val skills = if (isDesktopPlatform) {
                         SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
                     } else emptyList()
@@ -554,7 +613,7 @@ class AppController(private val scope: CoroutineScope) {
 
         chatJob = scope.launch {
             try {
-                val result = engineService.engine.chat(
+                val result = backend.chat(
                     config = cfg,
                     model = model,
                     messages = placeholderHistory,
@@ -862,6 +921,8 @@ class AppController(private val scope: CoroutineScope) {
 
     /** 应用退出时关闭 MCP 子进程与连接。 */
     fun shutdown() {
+        gatewayRefreshJob?.cancel()
+        chatJob?.cancel()
         mcpRefreshJob?.cancel()
         mcpGeneration++
         runCatching { mcpRuntime.shutdown() }
@@ -881,12 +942,10 @@ class AppController(private val scope: CoroutineScope) {
         syncActiveWorkspaceWithConversation(activeConversation())
         syncWorkspace(config)
         refreshMcpServers()
+        refreshGateway()
         // 内核状态变化（插件启停/重载/配置更新/服务上下线）时刷新界面
         pluginManager.onChanged = {
             ticker++
-            if (adminOpen && rootPages().none { it.id == "admin" }) {
-                adminOpen = false
-            }
             if (settingsOpen && rootPages().none { it.id == "settings" }) {
                 settingsOpen = false
             }

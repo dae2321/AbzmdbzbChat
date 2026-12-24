@@ -46,9 +46,24 @@ class PluginManagerTest {
             assertEquals(expectedTools, tools)
 
             val pages = (manager.kernel.root.get("ui.pages") as PageRegistry).rootPages.map { it.id }
-            assertEquals(listOf("chat", "admin", "settings"), pages)
+            assertEquals(listOf("chat", "settings"), pages)
             val adminTabs = (manager.kernel.root.get("ui.pages") as PageRegistry).adminTabs.map { it.id }
             assertEquals(emptyList(), adminTabs)
+        } finally {
+            deleteFile(path)
+        }
+    }
+
+    @Test
+    fun clientCorePluginsExcludeBuiltinGateway() {
+        val (store, path) = tempStore()
+        try {
+            val manager = PluginManager(builtinCorePlugins(includeGateway = false) + builtinUiPlugins(), store)
+            assertEquals(null, manager.stateOf("core.gateway"))
+            assertTrue("engine" !in manager.serviceNames())
+            val pages = (manager.kernel.root.get("ui.pages") as PageRegistry).rootPages.map { it.id }
+            assertEquals(listOf("chat", "settings"), pages)
+            assertEquals(FiberState.ACTIVE, manager.stateOf("core.tools"))
         } finally {
             deleteFile(path)
         }

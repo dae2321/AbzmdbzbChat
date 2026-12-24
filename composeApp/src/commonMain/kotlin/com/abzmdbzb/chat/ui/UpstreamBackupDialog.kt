@@ -38,13 +38,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.abzmdbzb.chat.AppController
 import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
 import com.abzmdbzb.chat.core.store.nowMillis
 
 @Composable
-fun UpstreamBackupDialog(controller: AppController, onDismiss: () -> Unit) {
+fun UpstreamBackupDialog(controller: UpstreamConfigHost, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val json = remember { controller.exportUpstreamBackup() }
     val providers = controller.config.providers
@@ -120,7 +119,7 @@ fun UpstreamBackupDialog(controller: AppController, onDismiss: () -> Unit) {
 }
 
 @Composable
-fun UpstreamImportDialog(controller: AppController, onDismiss: () -> Unit) {
+fun UpstreamImportDialog(controller: UpstreamConfigHost, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     var text by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf(UpstreamImportMode.MERGE) }

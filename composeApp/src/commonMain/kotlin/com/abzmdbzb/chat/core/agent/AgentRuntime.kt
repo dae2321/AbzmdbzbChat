@@ -1,6 +1,6 @@
 package com.abzmdbzb.chat.core.agent
 
-import com.abzmdbzb.chat.core.engine.GatewayEngine
+import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.protocol.ChatDelta
@@ -58,7 +58,7 @@ interface AgentSession {
  * 3. 继续下一轮，直到模型给出最终回答或达到最大轮数。
  */
 class AgentRuntime(
-    private val engine: GatewayEngine,
+    private val engine: ChatBackend,
     private val registry: ToolRegistry,
     private val maxSteps: Int = MAX_STEPS,
 ) {

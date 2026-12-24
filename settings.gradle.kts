@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "AbzmdbzbChat"
 include(":composeApp")
+include(":gatewayServer")

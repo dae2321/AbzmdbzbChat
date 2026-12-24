@@ -5,6 +5,13 @@ import java.io.File
 actual val isDesktopPlatform: Boolean = true
 
 actual fun platformDataDir(): String {
+    val override = System.getProperty("abzmdbzb.dataDir")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("ABZMDBZB_DATA_DIR")?.takeIf { it.isNotBlank() }
+    if (override != null) {
+        val custom = File(override)
+        custom.mkdirs()
+        return custom.absolutePath
+    }
     val dir = File(System.getProperty("user.home"), ".abzmdbzb-chat")
     dir.mkdirs()
     return dir.absolutePath

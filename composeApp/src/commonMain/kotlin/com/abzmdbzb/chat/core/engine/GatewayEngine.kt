@@ -60,7 +60,7 @@ class GatewayEngine(
     val scheduler: SurgeScheduler = SurgeScheduler(),
     val resumeRegistry: ResumeBufferRegistry = ResumeBufferRegistry(),
     private val protocols: ProtocolAdapter = DefaultProtocolAdapter,
-) {
+) : ChatBackend {
     private val mutex = Mutex()
 
     fun allKeyRefs(config: GatewayConfig): List<KeyRef> =
@@ -125,14 +125,14 @@ class GatewayEngine(
     /**
      * 发起一次对话：流式回调 [onDelta]，内部完成调度 / 多协议转换 / 失败冷却与换 key 重试 / 流式续传。
      */
-    suspend fun chat(
+    override suspend fun chat(
         config: GatewayConfig,
         model: String,
         messages: List<ChatMessage>,
-        systemPrompt: String = "",
-        temperature: Float? = null,
-        tools: List<ToolSpec> = emptyList(),
-        onDelta: suspend (ChatDelta) -> Unit = {},
+        systemPrompt: String,
+        temperature: Float?,
+        tools: List<ToolSpec>,
+        onDelta: suspend (ChatDelta) -> Unit,
     ): ChatResult = mutex.withLock {
         val started = nowMillis()
         val settings = config.settings

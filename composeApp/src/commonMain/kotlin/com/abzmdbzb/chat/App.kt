@@ -44,7 +44,6 @@ fun App() {
             // 页面由 ui.* 插件注册到 ui.pages 服务，这里只按注册表渲染
             val pages = remember(controller.ticker) { controller.rootPages() }
             val target = when {
-                controller.adminOpen && pages.any { it.id == "admin" } -> "admin"
                 controller.settingsOpen && pages.any { it.id == "settings" } -> "settings"
                 pages.any { it.id == "chat" } -> "chat"
                 pages.isNotEmpty() -> pages.first().id
@@ -75,7 +74,7 @@ private fun MissingPages(controller: AppController) {
         Text("页面插件未启用", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
         Spacer(Modifier.height(8.dp))
         Text(
-            "对话页与后台页都由 Cordis 插件（ui.chat / ui.admin）提供，当前 ui.pages 或页面插件处于停用状态。",
+            "对话页与设置页由 Cordis 插件（ui.chat / ui.admin.plugins）提供，当前 ui.pages 或页面插件处于停用状态。",
             fontSize = 12.5.sp,
             lineHeight = 19.sp,
             color = colors.onSurfaceVariant,
@@ -85,7 +84,7 @@ private fun MissingPages(controller: AppController) {
         Button(
             onClick = {
                 val m = controller.pluginManager
-                listOf("ui.pages", "ui.chat", "ui.admin", "ui.admin.plugins").forEach { id ->
+                listOf("ui.pages", "ui.chat", "ui.admin.plugins").forEach { id ->
                     m.setEnabled(id, true)
                 }
                 controller.tick()

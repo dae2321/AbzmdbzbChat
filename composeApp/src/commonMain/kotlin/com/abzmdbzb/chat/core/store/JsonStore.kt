@@ -20,7 +20,7 @@ class ConfigStore(private val dir: String = platformDataDir()) {
     }
 
     fun save(config: GatewayConfig) {
-        writeTextFile(path, storeJson.encodeToString(config))
+        runCatching { writeTextFile(path, storeJson.encodeToString(config)) }
     }
 }
 
@@ -34,6 +34,6 @@ class ConversationStore(private val dir: String = platformDataDir()) {
     }
 
     fun save(data: ConversationStoreData) {
-        writeTextFile(path, storeJson.encodeToString(data))
+        runCatching { writeTextFile(path, storeJson.encodeToString(data)) }
     }
 }

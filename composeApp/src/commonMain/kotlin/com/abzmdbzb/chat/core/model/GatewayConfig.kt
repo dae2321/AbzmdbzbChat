@@ -100,6 +100,10 @@ data class AppSettings(
     val workspaceDir: String = "",
     /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */
     val skillsDir: String = "",
+    /** 远程网关服务端地址（客户端只通过该 API 对话，不再内置网关） */
+    val gatewayUrl: String = "http://127.0.0.1:8787",
+    /** 远程网关访问令牌（服务端未设置令牌时留空） */
+    val gatewayToken: String = "",
 )
 
 @Serializable

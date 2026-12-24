@@ -21,6 +21,7 @@ kotlin {
     }
 
     sourceSets {
+        val commonMain by getting
         commonMain.dependencies {
             implementation(compose.runtime)
             implementation(compose.foundation)
@@ -29,20 +30,26 @@ kotlin {
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
         }
+        val jvmSharedMain by creating {
+            dependsOn(commonMain)
+        }
+        val commonTest by getting {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation(libs.kotlinx.coroutines.test)
+            }
+        }
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.okhttp)
         }
         val desktopMain by getting {
-            dependencies {
-                implementation(compose.desktop.currentOs)
-                implementation(libs.okhttp)
-            }
+            dependsOn(jvmSharedMain)
         }
-        commonTest.dependencies {
-            implementation(kotlin("test"))
-            implementation(libs.kotlinx.coroutines.test)
+        jvmSharedMain.dependencies {
+            implementation(compose.desktop.currentOs)
+            implementation(libs.okhttp)
         }
     }
 }
@@ -84,7 +91,7 @@ compose.desktop {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "AbzmdbzbAI"
             packageVersion = "1.0.0"
-            description = "Abzmdbzb AI — 多模型网关桌面客户端"
+            description = "Abzmdbzb AI — 远程网关多模型桌面客户端"
             vendor = "Abzmdbzb"
             windows {
                 menuGroup = "Abzmdbzb AI"
