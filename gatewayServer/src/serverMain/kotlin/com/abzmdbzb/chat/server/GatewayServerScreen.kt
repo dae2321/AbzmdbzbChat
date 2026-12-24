@@ -12,7 +12,6 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -89,7 +88,7 @@ fun GatewayServerScreen(
     onToggleTheme: (() -> Unit)? = null,
 ) {
     val initialTab = remember {
-        val allowed = setOf("overview", "providers", "keys", "models", "autoroute", "algorithms", "logs", "service")
+        val allowed = setOf("overview", "providers", "keys", "models", "algorithms", "logs", "service")
         System.getenv("ABZ_START_TAB")?.trim()?.lowercase()?.takeIf { it in allowed } ?: "overview"
     }
     var tab by remember { mutableStateOf(initialTab) }
@@ -125,7 +124,6 @@ fun GatewayServerScreen(
                         "providers" -> ServerProvidersTab(controller)
                         "keys" -> ServerKeysTab(controller)
                         "models" -> ServerModelStatusTab(controller)
-                        "autoroute" -> ServerAutoRouteTab(controller)
                         "algorithms" -> ServerAlgorithmsTab(controller)
                         "logs" -> ServerLogsTab(controller)
                         "service" -> ServerServiceTab(controller)
@@ -151,7 +149,6 @@ private val NAV_GROUPS: List<Pair<String?, List<NavEntry>>> = listOf(
     ),
     "模型" to listOf(
         NavEntry("models", "模型状态", AppIcons.Model),
-        NavEntry("autoroute", "Auto 路由", AppIcons.Auto),
     ),
     "调度与系统" to listOf(
         NavEntry("algorithms", "调度算法", AppIcons.Tune),
@@ -281,7 +278,6 @@ private fun ServerHeader(controller: ServerController, tab: String, darkTheme: B
         "providers" to ("上游渠道" to "管理 OpenAI 兼容 / Anthropic / Gemini / Ollama 上游与密钥"),
         "keys" to ("密钥池" to "查看每个密钥的健康分、RPM、冷却与隔离状态"),
         "models" to ("模型状态" to "来自旧网关数据库的模型快照、能力标注与历史请求统计"),
-        "autoroute" to ("Auto 路由" to "编辑 auto_route.json 的偏好顺序、兜底列表与竞速参数"),
         "algorithms" to ("调度算法" to "16 种密钥选择算法参与综合权重评分"),
         "logs" to ("运行日志" to "最近的调度、重试、续传与自愈记录"),
         "service" to ("服务设置" to "监听地址、访问令牌与网关默认参数"),
@@ -990,292 +986,6 @@ private fun LegacyModelRow(m: LegacyModelStatus) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Auto 路由（auto_route.json）
-// ---------------------------------------------------------------------------
-
-private val RACE_LABELS = mapOf(
-    "keys" to "并发竞速份数",
-    "hedge_seconds" to "对冲延迟（秒）",
-    "bottom_seconds" to "兜底竞速时长（秒）",
-    "bottom_min_seconds" to "兜底最短时长（秒）",
-    "min_main_candidates" to "主池最少候选",
-    "amd_main_slots" to "AMD 主位数量",
-    "strength_grace_seconds" to "强度宽限（秒）",
-    "strength_grace_max_seconds" to "强度最大宽限（秒）",
-    "slow_winner_grace_seconds" to "慢胜者宽限（秒）",
-    "weak_fast_margin" to "弱快优势阈值",
-    "stronger_slow_tolerance" to "更强慢速容忍",
-    "quality_grace" to "质量宽限",
-    "quality_grace_factor" to "质量宽限系数",
-    "quality_grace_slack" to "质量宽限余量",
-    "quality_grace_cap_seconds" to "质量宽限上限（秒）",
-    "quality_grace_gain_ratio" to "质量宽限增益比",
-    "quality_wait_ceiling_seconds" to "质量等待上限（秒）",
-    "fallback_takeover_grace_seconds" to "兜底接管宽限（秒）",
-)
-
-@Composable
-private fun ServerAutoRouteTab(controller: ServerController) {
-    val colors = MaterialTheme.colorScheme
-    val scope = rememberCoroutineScope()
-    val bridge = remember { controller.legacy }
-    var file by remember { mutableStateOf<AutoRouteFile?>(null) }
-    var loading by remember { mutableStateOf(true) }
-    var saving by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
-    var messageOk by remember { mutableStateOf<Boolean?>(null) }
-
-    var preferenceText by remember { mutableStateOf("") }
-    var flagshipText by remember { mutableStateOf("") }
-    var fallbackText by remember { mutableStateOf("") }
-    var fallbackRace by remember { mutableStateOf(false) }
-    var specifiedFallback by remember { mutableStateOf(false) }
-    val raceNumbers = remember { mutableStateMapOf<String, String>() }
-    val raceBools = remember { mutableStateMapOf<String, Boolean>() }
-
-    fun applyFile(f: AutoRouteFile) {
-        file = f
-        val d = f.data ?: return
-        preferenceText = d.preference.joinToString("\n")
-        flagshipText = d.flagshipModels.joinToString("\n")
-        fallbackText = d.fallbackModels.joinToString("\n")
-        fallbackRace = d.fallbackRace
-        specifiedFallback = d.specifiedModelFallback
-        raceNumbers.clear()
-        raceBools.clear()
-        d.raceFields.forEach { rf ->
-            if (rf.isBool) raceBools[rf.key] = rf.boolValue else raceNumbers[rf.key] = rf.numberText
-        }
-    }
-
-    fun reload() {
-        scope.launch {
-            loading = true
-            val f = withContext(Dispatchers.IO) { bridge.loadAutoRoute() }
-            applyFile(f)
-            loading = false
-        }
-    }
-
-    LaunchedEffect(Unit) { reload() }
-
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                file?.path?.takeIf { it.isNotBlank() } ?: "未找到 auto_route.json",
-                fontSize = 12.sp,
-                color = colors.onSurfaceVariant,
-                fontFamily = appMonoFont(),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            StudioButton("重新读取", { reload() }, compact = true, leadingIcon = AppIcons.Refresh, enabled = !saving)
-            Spacer(Modifier.width(8.dp))
-            StudioButton(
-                text = if (saving) "正在保存…" else "保存配置",
-                onClick = {
-                    val current = file
-                    val data = current?.data
-                    if (current == null || data == null) {
-                        message = "没有可保存的 auto_route.json"
-                        messageOk = false
-                        return@StudioButton
-                    }
-                    saving = true
-                    message = null
-                    scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            bridge.saveAutoRoute(
-                                originalRaw = data.raw,
-                                preference = parseModelLines(preferenceText),
-                                flagshipModels = parseModelLines(flagshipText),
-                                fallbackModels = parseModelLines(fallbackText),
-                                fallbackRace = fallbackRace,
-                                specifiedModelFallback = specifiedFallback,
-                                raceValues = raceNumbers.toMap(),
-                                raceBools = raceBools.toMap(),
-                            )
-                        }
-                        res.fold(
-                            onSuccess = { mtime ->
-                                message = "已保存（${formatClock(mtime)}）；旧网关运行时会自动热加载，原文件已备份为 auto_route.json.bak"
-                                messageOk = true
-                                withContext(Dispatchers.IO) { bridge.loadAutoRoute() }.let { applyFile(it) }
-                            },
-                            onFailure = {
-                                message = it.message ?: "保存失败"
-                                messageOk = false
-                            },
-                        )
-                        saving = false
-                    }
-                },
-                primary = true,
-                compact = true,
-                leadingIcon = AppIcons.Check,
-                enabled = !saving && file?.data != null,
-            )
-        }
-        message?.let { msg ->
-            Box(Modifier.padding(horizontal = 28.dp).padding(bottom = 10.dp)) {
-                StudioNotice(msg, ok = messageOk, modifier = Modifier.clickable { message = null })
-            }
-        }
-        when {
-            loading && file == null -> {
-                Box(Modifier.padding(horizontal = 28.dp)) {
-                    StudioPanel { Text("正在读取 auto_route.json…", fontSize = 12.5.sp, color = colors.onSurfaceVariant) }
-                }
-            }
-            file?.exists != true || file?.data == null -> {
-                Box(Modifier.padding(horizontal = 28.dp)) {
-                    StudioPanel {
-                        Column {
-                            Text("无法读取 auto_route.json", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                file?.error ?: "旧网关目录中不存在 auto_route.json",
-                                fontSize = 12.5.sp,
-                                lineHeight = 20.sp,
-                                color = colors.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-            else -> {
-                val data = file!!.data!!
-                LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item {
-                        StudioPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
-                                StudioToggleRow(
-                                    title = "兜底列表参与竞速",
-                                    subtitle = "fallback_race · 让兜底列表一起竞速",
-                                    checked = fallbackRace,
-                                    onCheckedChange = { fallbackRace = it },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                StudioToggleRow(
-                                    title = "指定模型回退",
-                                    subtitle = "specified_model_fallback · 回退到 auto 池",
-                                    checked = specifiedFallback,
-                                    onCheckedChange = { specifiedFallback = it },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-                    item {
-                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            ModelListEditor(
-                                title = "偏好顺序",
-                                subtitle = "preference · 每行一个模型，靠前优先",
-                                value = preferenceText,
-                                onValueChange = { preferenceText = it },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                            )
-                            ModelListEditor(
-                                title = "主力白名单",
-                                subtitle = "flagship_models · 每行一个模型",
-                                value = flagshipText,
-                                onValueChange = { flagshipText = it },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                            )
-                            ModelListEditor(
-                                title = "兜底列表",
-                                subtitle = "fallback_models · 每行一个模型",
-                                value = fallbackText,
-                                onValueChange = { fallbackText = it },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                            )
-                        }
-                    }
-                    if (data.raceFields.isNotEmpty()) {
-                        item {
-                            StudioPanel(
-                                title = "竞速参数",
-                                subtitle = "race · 布尔项用开关，数字项直接改值；其余未编辑字段与说明键会原样保留",
-                            ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    data.raceFields.chunked(2).forEach { pair ->
-                                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Bottom) {
-                                            pair.forEach { field ->
-                                                Column(Modifier.weight(1f)) {
-                                                    Text(
-                                                        "${RACE_LABELS[field.key] ?: field.key}  ·  ${field.key}",
-                                                        fontSize = 10.5.sp,
-                                                        color = colors.onSurfaceVariant,
-                                                        fontFamily = appMonoFont(),
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                    Spacer(Modifier.height(4.dp))
-                                                    if (field.isBool) {
-                                                        Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                            StudioToggleRow(
-                                                                title = if (raceBools[field.key] == true) "开启" else "关闭",
-                                                                checked = raceBools[field.key] == true,
-                                                                onCheckedChange = { raceBools[field.key] = it },
-                                                            )
-                                                        }
-                                                    } else {
-                                                        StudioTextField(
-                                                            value = raceNumbers[field.key].orEmpty(),
-                                                            onValueChange = { raceNumbers[field.key] = it },
-                                                            singleLine = true,
-                                                            mono = true,
-                                                            placeholder = "—",
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            if (pair.size == 1) Spacer(Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ModelListEditor(
-    title: String,
-    subtitle: String,
-    value: String,
-    onValueChange: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    StudioPanel(modifier = modifier, title = title, subtitle = subtitle) {
-        StudioTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = false,
-            minLines = 6,
-            maxLines = 12,
-            mono = true,
-            placeholder = "每行一个模型 ID",
-        )
-    }
-}
-
-private fun parseModelLines(text: String): List<String> =
-    text.lines().map { it.trim() }.filter { it.isNotEmpty() }
 
 // ---------------------------------------------------------------------------
 // 调度算法 / 运行日志

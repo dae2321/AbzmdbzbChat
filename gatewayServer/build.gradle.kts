@@ -37,6 +37,7 @@ kotlin {
             dependencies {
                 implementation(compose.desktop.currentOs)
                 implementation(libs.okhttp)
+                implementation(libs.rhino)
                 implementation("org.postgresql:postgresql:42.7.15")
             }
         }
