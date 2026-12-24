@@ -118,7 +118,24 @@ object ProtocolTranslator {
                     chatMessages.forEachIndexed { idx, m ->
                         addJsonObject {
                             put("role", m.role.openAiName())
-                            put("content", m.content)
+                            val userImages = userImageBase64(m)
+                            if (m.role == Role.USER && userImages.isNotEmpty()) {
+                                putJsonArray("content") {
+                                    val text = modelContent(m)
+                                    if (text.isNotBlank()) addJsonObject {
+                                        put("type", "text")
+                                        put("text", text)
+                                    }
+                                    userImages.forEach { b64 ->
+                                        addJsonObject {
+                                            put("type", "image_url")
+                                            putJsonObject("image_url") { put("url", "data:image/png;base64,$b64") }
+                                        }
+                                    }
+                                }
+                            } else {
+                                put("content", modelContent(m))
+                            }
                             if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
                                 putJsonArray("tool_calls") {
                                     m.toolCalls.forEach { tc ->
@@ -251,8 +268,26 @@ object ProtocolTranslator {
                                         }
                                     }
                                 }
+                            } else if (m.role == Role.USER && userImageBase64(m).isNotEmpty()) {
+                                putJsonArray("content") {
+                                    val text = modelContent(m)
+                                    if (text.isNotBlank()) addJsonObject {
+                                        put("type", "text")
+                                        put("text", text)
+                                    }
+                                    userImageBase64(m).forEach { b64 ->
+                                        addJsonObject {
+                                            put("type", "image")
+                                            putJsonObject("source") {
+                                                put("type", "base64")
+                                                put("media_type", "image/png")
+                                                put("data", b64)
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                put("content", m.content)
+                                put("content", modelContent(m))
                             }
                         }
                         i++
@@ -344,8 +379,18 @@ object ProtocolTranslator {
                             }
                             else -> addJsonObject {
                                 put("role", "user")
+                                val text = modelContent(m)
+                                val images = userImageBase64(m)
                                 putJsonArray("parts") {
-                                    addJsonObject { put("text", m.content) }
+                                    if (text.isNotBlank() || images.isEmpty()) addJsonObject { put("text", text) }
+                                    images.forEach { b64 ->
+                                        addJsonObject {
+                                            putJsonObject("inlineData") {
+                                                put("mimeType", "image/png")
+                                                put("data", b64)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -400,7 +445,13 @@ object ProtocolTranslator {
                     chatMessages.forEachIndexed { idx, m ->
                         addJsonObject {
                             put("role", m.role.openAiName())
-                            put("content", m.content)
+                            put("content", modelContent(m))
+                            if (m.role == Role.USER) {
+                                val images = userImageBase64(m)
+                                if (images.isNotEmpty()) putJsonArray("images") {
+                                    images.forEach { add(JsonPrimitive(it)) }
+                                }
+                            }
                             if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
                                 putJsonArray("tool_calls") {
                                     m.toolCalls.forEach { tc ->
@@ -834,6 +885,15 @@ object ProtocolTranslator {
         return raw.toIntOrNull()
     }
 }
+
+private fun modelContent(m: ChatMessage): String =
+    if (m.attachmentContext.isBlank()) m.content
+    else if (m.content.isBlank()) m.attachmentContext
+    else m.content + "\n\n" + m.attachmentContext
+
+private fun userImageBase64(m: ChatMessage): List<String> =
+    if (m.role != Role.USER) emptyList()
+    else m.attachments.mapNotNull { it.imageBase64.takeIf(String::isNotBlank) }
 
 private fun isLastToolInRun(messages: List<ChatMessage>, index: Int): Boolean =
         messages[index].role == Role.TOOL && (index == messages.lastIndex || messages[index + 1].role != Role.TOOL)

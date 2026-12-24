@@ -25,6 +25,18 @@ data class UsageInfo(
     val totalTokens: Int = 0,
 )
 
+/** 用户随消息附加的图片或文件（图片以 PNG base64 保存在对话中，供视觉模型与历史回看）。 */
+@Serializable
+data class ChatAttachment(
+    val name: String,
+    val mime: String = "",
+    val size: Long = 0L,
+    val path: String = "",
+    /** image / text / file */
+    val kind: String = "file",
+    val imageBase64: String = "",
+)
+
 @Serializable
 data class ChatMessage(
     val id: String = newId("msg"),
@@ -49,6 +61,10 @@ data class ChatMessage(
     val fileChanges: List<FileChange> = emptyList(),
     /** 工具执行耗时（毫秒） */
     val toolDurationMs: Long = 0L,
+    /** 用户消息：粘贴/附加的图片与文件（用于界面展示和视觉模型输入） */
+    val attachments: List<ChatAttachment> = emptyList(),
+    /** 用户消息：附件合并生成的文本上下文（仅发送给模型，不在气泡里直接显示） */
+    val attachmentContext: String = "",
 )
 
 @Serializable

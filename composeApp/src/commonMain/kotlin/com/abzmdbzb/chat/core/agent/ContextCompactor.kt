@@ -18,7 +18,8 @@ object ContextCompactor {
     fun estimateChars(messages: List<ChatMessage>): Int = messages.sumOf { estimateOne(it) }
 
     private fun estimateOne(m: ChatMessage): Int =
-        m.content.length + m.reasoning.length + m.toolArgs.length + m.toolName.length + 80 +
+        m.content.length + m.attachmentContext.length + m.attachments.size * 80 +
+            m.reasoning.length + m.toolArgs.length + m.toolName.length + 80 +
             m.toolCalls.sumOf { it.name.length + it.arguments.length + 40 }
 
     fun compact(messages: List<ChatMessage>, budgetChars: Int): Result {
@@ -88,13 +89,16 @@ object ContextCompactor {
         }
         return m.copy(
             content = clip(m.content, maxContent),
+            attachmentContext = clip(m.attachmentContext, 2000),
+            attachments = m.attachments.map { if (it.imageBase64.isNotEmpty()) it.copy(imageBase64 = "") else it },
             reasoning = clip(m.reasoning, 500),
             toolArgs = clip(m.toolArgs, 300),
             toolCalls = m.toolCalls.map { it.copy(arguments = clip(it.arguments, 300)) },
             imagesBase64 = emptyList(),
         ).let { copy ->
             val unchanged = copy.content == m.content && copy.reasoning == m.reasoning &&
-                copy.toolArgs == m.toolArgs && copy.toolCalls == m.toolCalls && m.imagesBase64.isEmpty()
+                copy.toolArgs == m.toolArgs && copy.toolCalls == m.toolCalls && m.imagesBase64.isEmpty() &&
+                copy.attachmentContext == m.attachmentContext && copy.attachments == m.attachments
             if (unchanged) m else copy
         }
     }
@@ -103,7 +107,8 @@ object ContextCompactor {
         m.role == Role.TOOL && m.content.length > 3000 -> m.copy(content = clip(m.content, 3000))
         m.role == Role.ASSISTANT && m.reasoning.length > 1500 -> m.copy(reasoning = clip(m.reasoning, 1500))
         m.role == Role.ASSISTANT && m.content.length > 4000 -> m.copy(content = clip(m.content, 4000))
-        m.role == Role.USER && m.content.length > 8000 -> m.copy(content = clip(m.content, 8000))
+        m.role == Role.USER && (m.content.length > 8000 || m.attachmentContext.length > 12000) ->
+            m.copy(content = clip(m.content, 8000), attachmentContext = clip(m.attachmentContext, 12000))
         else -> m
     }
 }

@@ -3,6 +3,7 @@ package com.abzmdbzb.chat.core.protocol
 import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.model.ProtocolType
+import com.abzmdbzb.chat.model.ChatAttachment
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
@@ -263,6 +264,52 @@ class ProtocolToolTest {
         assertEquals("calculator", call.name)
         assertEquals("""{"expression":"2*3"}""", call.arguments)
         assertEquals("call_0", call.id)
+    }
+
+    @Test
+    fun userPastedImageAndAttachmentContextAreEncodedForEveryProtocol() {
+        val withAttachment = listOf(
+            ChatMessage(
+                role = Role.USER,
+                content = "看看这张图",
+                attachments = listOf(
+                    ChatAttachment(name = "a.png", mime = "image/png", kind = "image", imageBase64 = "QUJDREVGRw=="),
+                ),
+                attachmentContext = "【用户附加的图片：a.png】",
+            )
+        )
+
+        val openAi = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, "gpt-test", withAttachment).body
+        ).jsonObject.messages()[0].jsonObject
+        val openAiParts = openAi["content"]!!.jsonArray
+        assertTrue(openAiParts[0].jsonObject["text"]!!.jsonPrimitive.content.contains("【用户附加的图片：a.png】"))
+        assertEquals("image_url", openAiParts[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals(
+            "data:image/png;base64,QUJDREVGRw==",
+            openAiParts[1].jsonObject["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content,
+        )
+
+        val anthropic = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.ANTHROPIC), key, "claude-test", withAttachment).body
+        ).jsonObject.messages()[0].jsonObject["content"]!!.jsonArray
+        assertTrue(anthropic[0].jsonObject["text"]!!.jsonPrimitive.content.contains("看看这张图"))
+        assertEquals("image", anthropic[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("QUJDREVGRw==", anthropic[1].jsonObject["source"]!!.jsonObject["data"]!!.jsonPrimitive.content)
+
+        val geminiParts = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.GEMINI), key, "gemini-test", withAttachment).body
+        ).jsonObject["contents"]!!.jsonArray[0].jsonObject["parts"]!!.jsonArray
+        assertTrue(geminiParts[0].jsonObject["text"]!!.jsonPrimitive.content.contains("【用户附加的图片：a.png】"))
+        val inline = geminiParts[1].jsonObject["inlineData"]!!.jsonObject
+        assertEquals("image/png", inline["mimeType"]!!.jsonPrimitive.content)
+        assertEquals("QUJDREVGRw==", inline["data"]!!.jsonPrimitive.content)
+
+        val ollama = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OLLAMA), key, "llama-test", withAttachment).body
+        ).jsonObject.messages()[0].jsonObject
+        assertTrue(ollama["content"]!!.jsonPrimitive.content.contains("【用户附加的图片：a.png】"))
+        assertEquals("QUJDREVGRw==", ollama["images"]!!.jsonArray[0].jsonPrimitive.content)
     }
 
     @Test

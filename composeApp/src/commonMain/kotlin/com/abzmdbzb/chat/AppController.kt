@@ -57,8 +57,11 @@ import com.abzmdbzb.chat.model.ToolCallItem
 import com.abzmdbzb.chat.model.UsageInfo
 import com.abzmdbzb.chat.ui.AdminTabEntry
 import com.abzmdbzb.chat.ui.PageRegistry
+import com.abzmdbzb.chat.ui.PastedAttachment
 import com.abzmdbzb.chat.ui.RootPage
+import com.abzmdbzb.chat.ui.buildAttachmentContext
 import com.abzmdbzb.chat.ui.builtinUiPlugins
+import com.abzmdbzb.chat.ui.toChatAttachment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -682,9 +685,10 @@ fun archivedConversations(): List<Conversation> =
         if (persist) conversationStore.save(store)
     }
 
-    fun sendMessage(raw: String) {
+    fun sendMessage(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()) {
         val text = raw.trim()
-        if (text.isEmpty() || generatingMessageId != null) return
+        val attachments = pastedAttachments.map { it.toChatAttachment() }
+        if ((text.isEmpty() && attachments.isEmpty()) || generatingMessageId != null) return
         val baseCfg = config
         if (gatewayState == GatewayConnectionState.OFFLINE) {
             notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」配置服务端地址"}"
@@ -709,9 +713,16 @@ fun archivedConversations(): List<Conversation> =
         }
         val backend: ChatBackend = remoteGateway
 
-        val userMsg = ChatMessage(role = Role.USER, content = text)
+        val attachmentContext = buildAttachmentContext(pastedAttachments)
+        val userMsg = ChatMessage(
+            role = Role.USER,
+            content = text,
+            attachments = attachments,
+            attachmentContext = attachmentContext,
+        )
         val isFirstUser = conv.messages.none { it.role == Role.USER }
-        val title = if (isFirstUser) text.replace("\n", " ").take(24) else conv.title
+        val titleSource = text.ifBlank { attachments.firstOrNull()?.name ?: "新对话" }
+        val title = if (isFirstUser) titleSource.replace("\n", " ").take(24) else conv.title
         val toolRegistry = pluginManager.toolRegistry
         val accessMode = cfg.settings.agentAccessMode
         val allAgentTools = if (cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
