@@ -14,19 +14,20 @@ import androidx.compose.ui.graphics.Color
  * 不使用彩色渐变与光晕，通过层次分明的表面色、细边框与留白建立高级感。
  */
 object AppColors {
-    val BgDark = Color(0xFF0F1117)
-    val SurfaceDark = Color(0xFF12151C)
-    val SurfaceHiDark = Color(0xFF1A1F2B)
-    val StrokeDark = Color(0xFF242B39)
-    val TextDark = Color(0xFFF0F3F8)
-    val TextDimDark = Color(0xFF9099AB)
+    // 炭黑中性色阶，不使用蓝黑/紫黑“科技感”偏色
+    val BgDark = Color(0xFF0E0F12)
+    val SurfaceDark = Color(0xFF131418)
+    val SurfaceHiDark = Color(0xFF1B1C21)
+    val StrokeDark = Color(0xFF282A30)
+    val TextDark = Color(0xFFF1F2F4)
+    val TextDimDark = Color(0xFF8D919B)
 
     val BgLight = Color(0xFFFFFFFF)
     val SurfaceLight = Color(0xFFFFFFFF)
-    val SurfaceHiLight = Color(0xFFF3F5F9)
-    val StrokeLight = Color(0xFFE5E8EF)
-    val TextLight = Color(0xFF14171F)
-    val TextDimLight = Color(0xFF6B7280)
+    val SurfaceHiLight = Color(0xFFF3F4F6)
+    val StrokeLight = Color(0xFFE5E6EA)
+    val TextLight = Color(0xFF141518)
+    val TextDimLight = Color(0xFF6B6F78)
 
     /** 主强调色：DeepSeek 蓝。 */
     val Accent = Color(0xFF4D6BFE)
@@ -46,12 +47,12 @@ val LocalDarkTheme = staticCompositionLocalOf { false }
 private val DarkScheme = darkColorScheme(
     primary = AppColors.AccentDark,
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFF1E2A4D),
-    onPrimaryContainer = Color(0xFFD7E0FF),
-    secondary = Color(0xFFB4BCCC),
-    onSecondary = Color(0xFF151A24),
-    secondaryContainer = Color(0xFF222938),
-    onSecondaryContainer = Color(0xFFE6EAF2),
+    primaryContainer = Color(0xFF1B2540),
+    onPrimaryContainer = Color(0xFFD9E1FF),
+    secondary = Color(0xFFB4B8C0),
+    onSecondary = Color(0xFF15171B),
+    secondaryContainer = Color(0xFF24262C),
+    onSecondaryContainer = Color(0xFFE6E8EC),
     tertiary = Color(0xFF9AA5A0),
     onTertiary = Color(0xFF14201D),
     background = AppColors.BgDark,
@@ -61,16 +62,16 @@ private val DarkScheme = darkColorScheme(
     surfaceVariant = AppColors.SurfaceHiDark,
     onSurfaceVariant = AppColors.TextDimDark,
     outline = AppColors.StrokeDark,
-    outlineVariant = Color(0xFF1C222E),
+    outlineVariant = Color(0xFF202228),
     error = Color(0xFFF07A74),
     onError = Color(0xFF3A0F0C),
     errorContainer = Color(0xFF3A1C1A),
     onErrorContainer = Color(0xFFF2C9C5),
-    surfaceContainer = Color(0xFF151A24),
+    surfaceContainer = Color(0xFF15161A),
     surfaceContainerHigh = AppColors.SurfaceHiDark,
-    surfaceContainerHighest = Color(0xFF222938),
-    surfaceContainerLow = Color(0xFF131720),
-    surfaceContainerLowest = Color(0xFF0C0E14),
+    surfaceContainerHighest = Color(0xFF24262C),
+    surfaceContainerLow = Color(0xFF111216),
+    surfaceContainerLowest = Color(0xFF0B0C0E),
 )
 
 private val LightScheme = lightColorScheme(
@@ -91,15 +92,15 @@ private val LightScheme = lightColorScheme(
     surfaceVariant = AppColors.SurfaceHiLight,
     onSurfaceVariant = AppColors.TextDimLight,
     outline = AppColors.StrokeLight,
-    outlineVariant = Color(0xFFEEF1F5),
+    outlineVariant = Color(0xFFECEDF0),
     error = Color(0xFFD93025),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFFDEBEA),
     onErrorContainer = Color(0xFF7A1A14),
-    surfaceContainer = Color(0xFFF6F7FA),
+    surfaceContainer = Color(0xFFF6F7F8),
     surfaceContainerHigh = AppColors.SurfaceHiLight,
-    surfaceContainerHighest = Color(0xFFEAEDF3),
-    surfaceContainerLow = Color(0xFFF9FAFC),
+    surfaceContainerHighest = Color(0xFFE9EBEE),
+    surfaceContainerLow = Color(0xFFF8F9FA),
     surfaceContainerLowest = AppColors.SurfaceLight,
 )
 
