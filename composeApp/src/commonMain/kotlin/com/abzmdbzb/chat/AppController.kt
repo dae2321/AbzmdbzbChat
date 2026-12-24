@@ -133,6 +133,14 @@ data class ActiveToolRun(
     val startedAt: Long,
 )
 
+/** 生成过程中用户发送的消息，会按顺序排队，当前轮结束后自动发出。 */
+data class QueuedOutgoingMessage(
+    val id: String = newId("queued"),
+    val conversationId: String,
+    val text: String,
+    val attachments: List<PastedAttachment> = emptyList(),
+)
+
 /** 语义搜索命中的一条历史对话片段。 */
 data class SemanticSearchHit(
     val conversationId: String,
@@ -268,7 +276,25 @@ class AppController(private val scope: CoroutineScope) {
         private set
     var activeTools by mutableStateOf<List<ActiveToolRun>>(emptyList())
         private set
+    /** 正在排队的消息（生成中发送的消息会进入队列，当前轮结束后自动继续发送） */
+    var queuedMessages by mutableStateOf<List<QueuedOutgoingMessage>>(emptyList())
+        private set
+    /** 当前正在运行的桌面端 Agent 是否支持运行中「引导」 */
+    var guidanceAvailable by mutableStateOf(false)
+        private set
+    private var activeAgentSession: ChatAgentSession? = null
     private var chatJob: Job? = null
+
+    fun queuedMessagesFor(conversationId: String): List<QueuedOutgoingMessage> =
+        queuedMessages.filter { it.conversationId == conversationId }
+
+    fun removeQueuedMessage(id: String) {
+        queuedMessages = queuedMessages.filterNot { it.id == id }
+    }
+
+    fun clearQueuedMessages(conversationId: String) {
+        queuedMessages = queuedMessages.filterNot { it.conversationId == conversationId }
+    }
 
     // 本地语义记忆与搜索（使用网关嵌入模型，本地保存向量索引）
     private val semanticIndexStore by lazy { SemanticIndexStore() }
@@ -1415,13 +1441,33 @@ fun archivedConversations(): List<Conversation> =
         return cfg.copy(settings = cfg.settings.copy(systemPrompt = merged))
     }
 
-    fun sendMessage(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()) {
+    fun sendMessage(
+        raw: String,
+        pastedAttachments: List<PastedAttachment> = emptyList(),
+        targetConversationId: String? = null,
+        activate: Boolean = true,
+    ) {
         val text = raw.trim()
         val attachments = pastedAttachments.map { it.toChatAttachment() }
-        if ((text.isEmpty() && attachments.isEmpty()) || generatingMessageId != null) return
+        if (text.isEmpty() && attachments.isEmpty()) return
         val desktopUi = isDesktopPlatform
         val baseCfg = config
-        val conv = activeConversation()
+        val conv = if (targetConversationId != null) {
+            store.conversations.firstOrNull { it.id == targetConversationId } ?: return
+        } else activeConversation()
+        // 生成中不丢弃输入：进入该对话的排队列表，当前轮结束后自动顺序发送
+        if (generatingConversationId != null) {
+            if (queuedMessages.size >= 20) {
+                notice = "排队消息已达上限（20 条），请等待当前回复完成"
+                return
+            }
+            queuedMessages = queuedMessages + QueuedOutgoingMessage(
+                conversationId = conv.id,
+                text = text,
+                attachments = pastedAttachments,
+            )
+            return
+        }
         val agent = agentForConversation(conv)
         // 桌面端：智能体提示词优先，其后追加用户自定义系统提示词；
         // 移动端为豆包式纯对话：明确声明无 Agent/工具能力，避免旧会话历史诱导模型自称具备本地工具。
@@ -1542,12 +1588,14 @@ fun archivedConversations(): List<Conversation> =
             val updated = conv.copy(messages = conv.messages + userMsg, updatedAt = nowMillis(), model = model, title = title, agentId = agent.id)
             store = store.copy(
                 conversations = store.conversations.map { if (it.id == conv.id) updated else it },
-                activeId = conv.id,
+                activeId = if (activate) conv.id else store.activeId,
             )
             conversationStore.save(store)
             generatingConversationId = updated.id
             chatJob = scope.launch {
                 val session = ChatAgentSession(updated.id)
+                activeAgentSession = session
+                guidanceAvailable = true
                 try {
                     val searchContext = if (cfg.settings.webSearchEnabled) buildWebSearchContext(text) else ""
                     val memoryContext = buildMemoryContext(text, updated.id)
@@ -1577,10 +1625,15 @@ fun archivedConversations(): List<Conversation> =
                 } finally {
                     pendingApproval = null
                     activeTools = emptyList()
+                    if (activeAgentSession === session) {
+                        activeAgentSession = null
+                        guidanceAvailable = false
+                    }
                     generatingMessageId = null
                     generatingConversationId = null
                     conversationStore.save(store)
                     scheduleMemoryIndex(updated.id)
+                    dispatchNextQueuedMessage()
                 }
             }
             return
@@ -1608,7 +1661,7 @@ fun archivedConversations(): List<Conversation> =
         )
         store = store.copy(
             conversations = store.conversations.map { if (it.id == conv.id) updated else it },
-            activeId = conv.id,
+            activeId = if (activate) conv.id else store.activeId,
         )
         conversationStore.save(store)
         generatingConversationId = updated.id
@@ -1668,8 +1721,41 @@ fun archivedConversations(): List<Conversation> =
                     generatingConversationId = null
                 }
                 scheduleMemoryIndex(updated.id)
+                dispatchNextQueuedMessage()
             }
         }
+    }
+
+    /** 用户在当前回复生成过程中发送补充/纠正指令：桌面端 Agent 会在下一步模型调用前立即生效。 */
+    fun sendGuidance(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()) {
+        val text = raw.trim()
+        if (text.isEmpty() && pastedAttachments.isEmpty()) return
+        val conv = activeConversation()
+        val session = activeAgentSession
+        if (session == null || session.convId != conv.id || generatingConversationId != conv.id) {
+            // 非 Agent 运行中（或已结束）不支持中途引导，退回普通发送/排队
+            sendMessage(raw, pastedAttachments)
+            return
+        }
+        val msg = ChatMessage(
+            role = Role.USER,
+            content = text,
+            attachments = pastedAttachments.map { it.toChatAttachment() },
+            attachmentContext = buildAttachmentContext(pastedAttachments),
+            guidance = true,
+        )
+        appendMessage(conv.id, msg, persist = true)
+        session.enqueueGuidance(msg)
+        notice = "引导已发送，将在当前任务的下一次模型调用前生效"
+    }
+
+    /** 当前轮结束后自动取出下一条排队消息继续发送（优先当前打开的对话）。 */
+    private fun dispatchNextQueuedMessage() {
+        if (generatingConversationId != null) return
+        val activeId = store.activeId
+        val next = queuedMessages.firstOrNull { it.conversationId == activeId } ?: queuedMessages.firstOrNull() ?: return
+        queuedMessages = queuedMessages.filterNot { it.id == next.id }
+        sendMessage(next.text, next.attachments, targetConversationId = next.conversationId, activate = false)
     }
 
     fun stopGeneration() {
@@ -1677,6 +1763,14 @@ fun archivedConversations(): List<Conversation> =
         pendingApproval = null
         activeTools = emptyList()
         pending?.deferred?.complete(ApprovalDecision.REJECT)
+        activeAgentSession?.clearGuidance()
+        activeAgentSession = null
+        guidanceAvailable = false
+        val convId = generatingConversationId
+        if (convId != null && queuedMessages.any { it.conversationId == convId }) {
+            queuedMessages = queuedMessages.filterNot { it.conversationId == convId }
+            notice = "已停止生成并清空该对话的排队消息"
+        }
         chatJob?.cancel()
     }
 
@@ -1762,7 +1856,22 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** Agent 会话回调：把每一步助手输出、工具调用、工具结果、计划与改动记录落到当前会话里并驱动 UI。 */
-    private inner class ChatAgentSession(private val convId: String) : AgentSession {
+    private inner class ChatAgentSession(val convId: String) : AgentSession {
+        private val guidanceQueue = ArrayDeque<ChatMessage>()
+
+        fun enqueueGuidance(message: ChatMessage) {
+            synchronized(guidanceQueue) { guidanceQueue.add(message) }
+        }
+
+        fun clearGuidance() {
+            synchronized(guidanceQueue) { guidanceQueue.clear() }
+        }
+
+        override suspend fun takeGuidanceMessages(): List<ChatMessage> = synchronized(guidanceQueue) {
+            val out = guidanceQueue.toList()
+            guidanceQueue.clear()
+            out
+        }
         override suspend fun onAssistantStart(model: String): String {
             val msg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
             appendMessage(convId, msg, persist = false)
@@ -1892,7 +2001,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     fun retryLast() {
-        if (generatingMessageId != null) return
+        if (generatingConversationId != null) return
         val conv = activeConversation()
         val lastUserIdx = conv.messages.indexOfLast { it.role == Role.USER }
         if (lastUserIdx < 0) return

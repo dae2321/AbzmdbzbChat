@@ -65,6 +65,8 @@ data class ChatMessage(
     val attachments: List<ChatAttachment> = emptyList(),
     /** 用户消息：附件合并生成的文本上下文（仅发送给模型，不在气泡里直接显示） */
     val attachmentContext: String = "",
+    /** 用户消息：是否是在任务运行过程中注入的「引导」指令 */
+    val guidance: Boolean = false,
 )
 
 @Serializable

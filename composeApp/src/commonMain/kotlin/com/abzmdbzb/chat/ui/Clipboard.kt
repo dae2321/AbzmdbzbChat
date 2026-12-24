@@ -1,5 +1,6 @@
 package com.abzmdbzb.chat.ui
 
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.ImageBitmap
 import com.abzmdbzb.chat.model.ChatAttachment
 
@@ -55,3 +56,11 @@ fun buildAttachmentContext(items: List<PastedAttachment>): String = items.joinTo
         else -> "【用户附加的文件：${item.name}$pathPart$sizePart，二进制内容未内联；如需分析请使用本地工具读取该路径。】"
     }
 }
+/** 系统文件/图片选择器：桌面端用 JFileChooser，Android 用系统文档选择器（可多选图片与文件）。 */
+class AttachmentPickerHandle(val launch: () -> Unit)
+
+@Composable
+expect fun rememberAttachmentPicker(onPicked: (List<PastedAttachment>) -> Unit): AttachmentPickerHandle
+
+/** 单次附加的最大数量（输入框内会按此截断）。 */
+const val MAX_PENDING_ATTACHMENTS = 8

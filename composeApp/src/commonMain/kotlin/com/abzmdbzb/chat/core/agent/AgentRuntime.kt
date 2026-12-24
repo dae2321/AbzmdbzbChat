@@ -81,6 +81,9 @@ interface AgentSession {
 
     /** 对话历史被自动压缩时通知界面 */
     suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {}
+
+    /** 取出用户在当前任务运行中注入的引导消息（下一步模型调用前合并进上下文）。 */
+    suspend fun takeGuidanceMessages(): List<ChatMessage> = emptyList()
 }
 
 /**
@@ -143,6 +146,9 @@ class AgentRuntime(
         var emptyFinalRetries = 0
 
         for (step in 1..maxSteps) {
+            // 运行中引导：在下一步模型调用前把用户的补充/纠正指令追加到上下文，立即生效
+            val guidance = session.takeGuidanceMessages()
+            if (guidance.isNotEmpty()) llmHistory.addAll(guidance)
             // 发送前压缩历史，避免长任务撑爆上下文窗口（预算已扣除输出预留、系统提示词与工具定义占用）
             val compacted = ContextCompactor.compact(llmHistory, effectiveBudgetChars)
             if (compacted.compacted) {
@@ -197,6 +203,13 @@ class AgentRuntime(
             )
             llmHistory.add(assistantMsg)
             if (calls.isEmpty()) {
+                // 模型刚准备给出最终答复时收到了运行中引导：继续下一轮，让模型结合引导补充或修正
+                val lateGuidance = session.takeGuidanceMessages()
+                if (lateGuidance.isNotEmpty() && step < maxSteps) {
+                    llmHistory.addAll(lateGuidance)
+                    emptyFinalRetries = 0
+                    continue
+                }
                 // 个别思考模型偶尔只输出思考过程就结束回合；给一次明确提醒让它补上最终答复，避免界面出现空白回答。
                 if (result.content.isBlank() && emptyFinalRetries < 1 && step < maxSteps) {
                     emptyFinalRetries++

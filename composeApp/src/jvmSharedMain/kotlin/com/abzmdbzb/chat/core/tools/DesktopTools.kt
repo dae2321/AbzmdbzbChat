@@ -33,7 +33,7 @@ object DesktopTools {
             terminalRun(workspaceDir, terminalSession),
             webFetch(),
             SkillTools.loadSkillDef(workspaceDir),
-        ) + BrowserTools.defs() + ComputerTools.defs()
+        ) + MediaTools.build(workspaceDir) + ArchiveTools.build(workspaceDir) + BrowserTools.defs() + ComputerTools.defs()
     }
 
     private fun baseDir(workspaceDir: () -> String): File =

@@ -33,8 +33,11 @@ import kotlin.test.assertTrue
 private class ScriptedTransport(script: List<List<String>>) : HttpTransport {
     private val queue = ArrayDeque(script)
     val requests = mutableListOf<HttpRequest>()
+    var onRequest: ((Int) -> Unit)? = null
     override fun stream(request: HttpRequest): Flow<String> {
+        val index = requests.size
         requests.add(request)
+        onRequest?.invoke(index)
         val lines = queue.removeFirstOrNull() ?: error("没有更多脚本化响应（请求数 ${requests.size}）")
         return lines.asFlow()
     }
@@ -91,6 +94,12 @@ private class FakeAgentSession(private val approve: Boolean = true) : AgentSessi
     }
     override suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {
         compactedCalls++
+    }
+    val guidanceQueue = ArrayDeque<ChatMessage>()
+    override suspend fun takeGuidanceMessages(): List<ChatMessage> {
+        val out = guidanceQueue.toList()
+        guidanceQueue.clear()
+        return out
     }
 }
 
@@ -708,5 +717,34 @@ class AgentRuntimeTest {
         assertEquals("最终答复", result.content)
         assertEquals(2, result.steps)
         assertTrue(transport.requests[1].body!!.contains("请直接输出给用户的最终答复"))
+    }
+    @Test
+    fun guidanceMessagesAreInjectedBeforeNextModelStep() = runTest {
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(openAiToolCallChunk("call_g1", "echo", """{"text":"first"}""", finish = "tool_calls"), "data: [DONE]"),
+                openAiTextChunks("已按最新要求完成"),
+            )
+        )
+        val registry = ToolRegistry()
+        echoTool(registry)
+        val session = FakeAgentSession()
+        transport.onRequest = { index ->
+            if (index == 0) {
+                session.guidanceQueue.add(
+                    ChatMessage(role = Role.USER, content = "运行中补充：回答务必提到蓝色", guidance = true)
+                )
+            }
+        }
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "请执行")),
+            registry.list(), session,
+        )
+        assertTrue(result.success, "Agent 应成功结束: ${result.error}")
+        assertEquals(2, transport.requests.size)
+        val secondBody = transport.requests[1].body!!
+        assertTrue(secondBody.contains("运行中补充：回答务必提到蓝色"), "第二次请求缺少引导消息: $secondBody")
     }
 }

@@ -206,6 +206,7 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
                     PlanPanel(conv.plan, Modifier.widthIn(max = 820.dp).fillMaxWidth())
                 }
             }
+            QueuedMessagesPanel(controller, conv.id)
             DesktopComposer(
                 controller, controller.generatingConversationId == conv.id, draft, { draft = it },
                 pendingAttachments, { pendingAttachments = it },
@@ -261,6 +262,7 @@ private fun MobileChatLayout(controller: AppController, conv: Conversation) {
             if (conv.plan.isNotEmpty()) {
                 PlanPanel(conv.plan, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
             }
+            QueuedMessagesPanel(controller, conv.id)
             MobileComposer(controller, controller.generatingConversationId == conv.id)
         }
         if (drawerOpen) {
@@ -295,6 +297,84 @@ private fun NoticeBar(notice: String?, onDismiss: () -> Unit) {
         ) {
             Text(notice.orEmpty(), fontSize = 12.sp, color = colors.onSurface, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
             StudioIconButton(AppIcons.Close, "关闭提示", onClick = onDismiss, size = 26.dp)
+        }
+    }
+}
+
+/** 生成中排队等待发送的消息：可单条移除或清空，当前轮结束后自动继续发送。 */
+@Composable
+private fun QueuedMessagesPanel(controller: AppController, conversationId: String) {
+    val colors = MaterialTheme.colorScheme
+    val items = controller.queuedMessagesFor(conversationId)
+    val desktop = isDesktopPlatform
+    AnimatedVisibility(
+        visible = items.isNotEmpty(),
+        enter = fadeIn(tween(160)) + expandVertically(tween(200)),
+        exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
+    ) {
+        Box(
+            Modifier.fillMaxWidth().padding(horizontal = if (desktop) 24.dp else 12.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier.widthIn(max = 820.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceContainerLow)
+                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
+                    .padding(start = 12.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(AppIcons.Clock, null, tint = colors.primary, modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("排队中 ${items.size} 条", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "清空",
+                        fontSize = 11.sp, color = colors.onSurfaceVariant,
+                        modifier = Modifier.clip(RoundedCornerShape(5.dp))
+                            .clickable { controller.clearQueuedMessages(conversationId) }
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                    )
+                }
+                items.take(3).forEachIndexed { index, item ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${index + 1}",
+                            fontSize = 10.sp, color = colors.onSurfaceVariant, fontFamily = appMonoFont(),
+                            modifier = Modifier.width(16.dp),
+                        )
+                        val preview = item.text.replace('\n', ' ').trim()
+                            .ifBlank { item.attachments.joinToString("、") { it.name }.ifBlank { "附件" } }
+                        Text(
+                            preview,
+                            fontSize = 12.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (item.attachments.isNotEmpty()) {
+                            Text(
+                                "${item.attachments.size} 个附件",
+                                fontSize = 10.sp, color = colors.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                            )
+                        }
+                        StudioIconButton(
+                            AppIcons.Close,
+                            "移除排队消息",
+                            onClick = { controller.removeQueuedMessage(item.id) },
+                            size = 22.dp,
+                        )
+                    }
+                }
+                if (items.size > 3) {
+                    Text(
+                        "… 另有 ${items.size - 3} 条排队消息",
+                        fontSize = 10.5.sp, color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 16.dp, top = 3.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -1394,31 +1474,45 @@ private fun SuggestionRow(item: SuggestionItem, onClick: () -> Unit) {
 @Composable
 private fun MessageItem(controller: AppController, conv: Conversation, msg: ChatMessage) {
     when (msg.role) {
-        Role.USER -> Column(
-            Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (msg.attachments.isNotEmpty()) {
-                val images = msg.attachments.filter { it.kind == "image" }
-                val files = msg.attachments.filter { it.kind != "image" }
-                if (images.isNotEmpty()) {
+        Role.USER -> {
+            val colors = MaterialTheme.colorScheme
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (msg.guidance) {
                     Row(
-                        Modifier.widthIn(max = 560.dp).horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        Modifier.clip(RoundedCornerShape(6.dp)).background(colors.primary.copy(alpha = 0.12f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        images.forEach { UserAttachmentImage(it) }
+                        Icon(AppIcons.Bolt, null, tint = colors.primary, modifier = Modifier.size(11.dp))
+                        Text("运行中引导", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
                     }
                 }
-                files.forEach { UserAttachmentFile(it) }
-            }
-            if (msg.content.isNotBlank()) {
-                Box(
-                    Modifier.widthIn(max = 560.dp).clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .padding(horizontal = 15.dp, vertical = 10.dp),
-                ) {
-                    Text(msg.content, fontSize = 14.5.sp, lineHeight = 22.sp, color = MaterialTheme.colorScheme.onSurface)
+                if (msg.attachments.isNotEmpty()) {
+                    val images = msg.attachments.filter { it.kind == "image" }
+                    val files = msg.attachments.filter { it.kind != "image" }
+                    if (images.isNotEmpty()) {
+                        Row(
+                            Modifier.widthIn(max = 560.dp).horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            images.forEach { UserAttachmentImage(it) }
+                        }
+                    }
+                    files.forEach { UserAttachmentFile(it) }
+                }
+                if (msg.content.isNotBlank()) {
+                    Box(
+                        Modifier.widthIn(max = 560.dp).clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
+                            .background(colors.surfaceContainerHigh)
+                            .padding(horizontal = 15.dp, vertical = 10.dp),
+                    ) {
+                        Text(msg.content, fontSize = 14.5.sp, lineHeight = 22.sp, color = colors.onSurface)
+                    }
                 }
             }
         }
@@ -1694,10 +1788,22 @@ private fun DesktopComposer(
     onOpenModels: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val picker = rememberAttachmentPicker { picked ->
+        onAttachmentsChange((attachments + picked).take(MAX_PENDING_ATTACHMENTS))
+    }
+    val canGuide = generating && controller.guidanceAvailable
     fun submit() {
         val t = text.trim()
-        if ((t.isNotEmpty() || attachments.isNotEmpty()) && !generating) {
+        if (t.isNotEmpty() || attachments.isNotEmpty()) {
             controller.sendMessage(t, attachments)
+            onTextChange("")
+            onAttachmentsChange(emptyList())
+        }
+    }
+    fun submitGuidance() {
+        val t = text.trim()
+        if (t.isNotEmpty() || attachments.isNotEmpty()) {
+            controller.sendGuidance(t, attachments)
             onTextChange("")
             onAttachmentsChange(emptyList())
         }
@@ -1716,6 +1822,8 @@ private fun DesktopComposer(
             onSubmit = { submit() },
             desktop = true,
             onOpenModels = onOpenModels,
+            onPickAttachment = { picker.launch() },
+            onSubmitGuidance = if (canGuide) ({ submitGuidance() }) else null,
             modifier = Modifier.widthIn(max = 820.dp).fillMaxWidth(),
         )
         Spacer(Modifier.height(7.dp))
@@ -1726,12 +1834,17 @@ private fun DesktopComposer(
 @Composable
 private fun MobileComposer(controller: AppController, generating: Boolean) {
     var text by remember { mutableStateOf("") }
+    var attachments by remember { mutableStateOf<List<PastedAttachment>>(emptyList()) }
     var showModelPicker by remember { mutableStateOf(false) }
+    val picker = rememberAttachmentPicker { picked ->
+        attachments = (attachments + picked).take(MAX_PENDING_ATTACHMENTS)
+    }
     fun submit() {
         val t = text.trim()
-        if (t.isNotEmpty() && !generating) {
-            controller.sendMessage(t)
+        if (t.isNotEmpty() || attachments.isNotEmpty()) {
+            controller.sendMessage(t, attachments)
             text = ""
+            attachments = emptyList()
         }
     }
     ComposerField(
@@ -1742,6 +1855,9 @@ private fun MobileComposer(controller: AppController, generating: Boolean) {
         onSubmit = { submit() },
         desktop = false,
         onOpenModels = { showModelPicker = true },
+        attachments = attachments,
+        onAttachmentsChange = { attachments = it },
+        onPickAttachment = { picker.launch() },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).navigationBarsPadding(),
     )
     if (showModelPicker) ModelPickerDialog(controller) { showModelPicker = false }
@@ -1759,6 +1875,8 @@ private fun ComposerField(
     attachments: List<PastedAttachment> = emptyList(),
     onAttachmentsChange: (List<PastedAttachment>) -> Unit = {},
     onOpenModels: () -> Unit = {},
+    onPickAttachment: (() -> Unit)? = null,
+    onSubmitGuidance: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
@@ -1773,25 +1891,6 @@ private fun ComposerField(
         tween(180), label = "composer_bg",
     )
     val elevation by animateDpAsState(if (focused) 8.dp else 0.dp, tween(200), label = "composer_elev")
-    val sendInteraction = remember { MutableInteractionSource() }
-    val sendHovered by sendInteraction.collectIsHoveredAsState()
-    val sendPressed by sendInteraction.collectIsPressedAsState()
-    val sendScale by animateFloatAsState(
-        when {
-            sendPressed -> 0.88f
-            sendHovered && hasContent && !generating -> 1.06f
-            else -> 1f
-        },
-        spring(dampingRatio = 0.65f, stiffness = 620f), label = "send_scale",
-    )
-    val sendBg by animateColorAsState(
-        when {
-            generating -> colors.surfaceContainerHighest
-            hasContent -> if (sendHovered) AppColors.AccentHover else colors.primary
-            else -> colors.surfaceContainerHigh
-        },
-        tween(160), label = "send_bg",
-    )
     Column(
         modifier.shadow(elevation, shape, ambientColor = Color.Black.copy(alpha = 0.18f), spotColor = Color.Black.copy(alpha = 0.22f))
             .clip(shape).background(containerColor).border(1.dp, borderColor, shape)
@@ -1820,11 +1919,15 @@ private fun ComposerField(
                         if (e.type == KeyEventType.KeyDown && (e.isCtrlPressed || e.isMetaPressed) && e.key == Key.V) {
                             val pasted = readClipboardAttachments()
                             if (pasted.isNotEmpty()) {
-                                onAttachmentsChange((attachments + pasted).take(8))
+                                onAttachmentsChange((attachments + pasted).take(MAX_PENDING_ATTACHMENTS))
                                 true
                             } else false
                         } else if (e.type == KeyEventType.KeyDown && e.key == Key.Enter && !e.isShiftPressed) {
-                            onSubmit()
+                            if ((e.isCtrlPressed || e.isMetaPressed) && generating && onSubmitGuidance != null) {
+                                onSubmitGuidance()
+                            } else {
+                                onSubmit()
+                            }
                             true
                         } else false
                     } else m
@@ -1836,7 +1939,9 @@ private fun ComposerField(
                     if (text.isEmpty()) {
                         Text(
                             when {
-                                !desktop -> "给 Abzmdbzb 发送消息…"
+                                !desktop -> if (generating) "生成中：输入消息将排队发送…" else "给 Abzmdbzb 发送消息…"
+                                generating && onSubmitGuidance != null -> "生成中：Enter 排队，Ctrl+Enter 立即引导…"
+                                generating -> "生成中：Enter 排队，当前回复结束后自动发送…"
                                 attachments.isEmpty() -> "输入消息，Ctrl+V 直接粘贴文件或图片…"
                                 else -> "补充说明，或直接发送附件…"
                             },
@@ -1849,6 +1954,10 @@ private fun ComposerField(
         )
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (onPickAttachment != null) {
+                StudioIconButton(AppIcons.Paperclip, "添加文件或图片", onClick = onPickAttachment, size = if (desktop) 28.dp else 30.dp)
+                Spacer(Modifier.width(if (desktop) 4.dp else 2.dp))
+            }
             if (desktop) {
                 ModelControl(controller, onOpenModels)
                 Spacer(Modifier.width(4.dp))
@@ -1861,31 +1970,82 @@ private fun ComposerField(
                 Text("Shift+Enter 换行", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.5f))
                 Spacer(Modifier.width(12.dp))
             } else {
-                ModelControl(controller, onOpenModels, maxWidth = 136.dp)
+                ModelControl(controller, onOpenModels, maxWidth = 132.dp)
                 Spacer(Modifier.width(2.dp))
                 GenerationParamControl(controller)
                 Spacer(Modifier.weight(1f))
                 Spacer(Modifier.width(6.dp))
             }
-            Box(
-                Modifier.size(34.dp)
-                    .graphicsLayer { scaleX = sendScale; scaleY = sendScale }
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(sendBg)
-                    .hoverable(sendInteraction)
-                    .clickable(interactionSource = sendInteraction, indication = null, enabled = generating || hasContent) {
-                        if (generating) controller.stopGeneration() else onSubmit()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    if (generating) AppIcons.Stop else AppIcons.ArrowUp,
-                    contentDescription = if (generating) "停止生成" else "发送",
-                    modifier = Modifier.size(17.dp),
-                    tint = if (generating) colors.onSurface else if (hasContent) Color.White else colors.onSurfaceVariant.copy(alpha = 0.6f),
-                )
+            if (generating) {
+                if (hasContent && onSubmitGuidance != null) {
+                    onSubmitGuidance?.let { guide ->
+                        Row(
+                            Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
+                                .background(colors.primary.copy(alpha = 0.12f))
+                                .clickable(onClick = guide)
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("引导", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                if (hasContent) {
+                    SendArrowButton(enabled = true, onClick = onSubmit, contentDescription = "排队发送")
+                    Spacer(Modifier.width(6.dp))
+                }
+                Box(
+                    Modifier.size(34.dp).clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceContainerHighest)
+                        .clickable(onClick = { controller.stopGeneration() }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(AppIcons.Stop, "停止生成", modifier = Modifier.size(15.dp), tint = colors.onSurface)
+                }
+            } else {
+                SendArrowButton(enabled = hasContent, onClick = onSubmit, contentDescription = "发送")
             }
         }
+    }
+}
+
+@Composable
+private fun SendArrowButton(enabled: Boolean, onClick: () -> Unit, contentDescription: String) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        when {
+            pressed && enabled -> 0.88f
+            hovered && enabled -> 1.06f
+            else -> 1f
+        },
+        spring(dampingRatio = 0.65f, stiffness = 620f), label = "send_scale",
+    )
+    val bg by animateColorAsState(
+        when {
+            enabled -> if (hovered) AppColors.AccentHover else colors.primary
+            else -> colors.surfaceContainerHigh
+        },
+        tween(160), label = "send_bg",
+    )
+    Box(
+        Modifier.size(34.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            AppIcons.ArrowUp,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(17.dp),
+            tint = if (enabled) Color.White else colors.onSurfaceVariant.copy(alpha = 0.6f),
+        )
     }
 }
 

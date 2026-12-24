@@ -1,7 +1,13 @@
 package com.abzmdbzb.chat.ui
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import com.abzmdbzb.chat.core.text.DocumentTextExtractor
+import com.abzmdbzb.chat.core.text.decodePlainText
 import java.awt.Image
 import java.awt.RenderingHints
 import java.awt.Toolkit
@@ -14,6 +20,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Base64
 import javax.imageio.ImageIO
+import javax.swing.JFileChooser
 import org.jetbrains.skia.Image as SkiaImage
 
 actual fun copyText(text: String) {
@@ -59,6 +66,9 @@ actual fun decodeImageBase64(base64: String): ImageBitmap? = runCatching {
     SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap()
 }.getOrNull()
 
+private val DOCUMENT_EXTENSIONS = setOf("pdf", "docx", "pptx", "xlsx")
+private const val MAX_DOCUMENT_BYTES = 24 * 1024 * 1024
+
 private fun readFileAttachment(file: File): PastedAttachment? {
     val size = file.length()
     val ext = file.extension.lowercase()
@@ -66,9 +76,23 @@ private fun readFileAttachment(file: File): PastedAttachment? {
         val image = runCatching { ImageIO.read(file) }.getOrNull()
         if (image != null) return imageToAttachment(image, file.name, file.absolutePath, size)
     }
+    if (ext in DOCUMENT_EXTENSIONS && size <= MAX_DOCUMENT_BYTES) {
+        val all = runCatching { file.readBytes() }.getOrNull()
+        val doc = all?.let { DocumentTextExtractor.extract(file.name, it, MAX_TEXT_CHARS) }
+        if (doc != null && doc.text.isNotBlank()) {
+            return PastedAttachment(
+                name = file.name,
+                mime = "text/plain",
+                size = size,
+                path = file.absolutePath,
+                kind = "text",
+                textContent = doc.text,
+            )
+        }
+    }
     val bytes = runCatching { file.inputStream().use { it.readNBytes(MAX_TEXT_BYTES + 1) } }.getOrNull()
     if (bytes != null && isTextFile(file, bytes)) {
-        val text = String(bytes, 0, minOf(bytes.size, MAX_TEXT_BYTES), Charsets.UTF_8).take(MAX_TEXT_CHARS)
+        val text = decodePlainText(bytes.copyOf(minOf(bytes.size, MAX_TEXT_BYTES))).take(MAX_TEXT_CHARS)
         return PastedAttachment(
             name = file.name,
             mime = "text/plain",
@@ -165,3 +189,22 @@ private fun encodePng(image: BufferedImage): ByteArray {
     ImageIO.write(image, "png", out)
     return out.toByteArray()
 }
+@Composable
+actual fun rememberAttachmentPicker(onPicked: (List<PastedAttachment>) -> Unit): AttachmentPickerHandle {
+    val currentOnPicked by rememberUpdatedState(onPicked)
+    return remember {
+        AttachmentPickerHandle {
+            runCatching {
+                val chooser = JFileChooser()
+                chooser.dialogTitle = "选择要附加的文件或图片"
+                chooser.isMultiSelectionEnabled = true
+                chooser.fileSelectionMode = JFileChooser.FILES_ONLY
+                if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+                    val items = chooser.selectedFiles.take(MAX_PENDING_ATTACHMENTS).mapNotNull { readFileAttachment(it) }
+                    if (items.isNotEmpty()) currentOnPicked(items)
+                }
+            }
+        }
+    }
+}
+

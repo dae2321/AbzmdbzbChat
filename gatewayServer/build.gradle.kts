@@ -38,6 +38,7 @@ kotlin {
                 implementation(compose.desktop.currentOs)
                 implementation(libs.okhttp)
                 implementation(libs.rhino)
+                implementation(libs.pdfbox)
                 implementation("org.postgresql:postgresql:42.7.15")
             }
         }

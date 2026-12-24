@@ -43,6 +43,7 @@ class DesktopToolsTest {
                 "computer_screenshot", "computer_windows", "computer_scroll", "computer_clipboard_get",
                 "computer_click", "computer_move", "computer_drag", "computer_type", "computer_key",
                 "computer_focus_window", "computer_open_app", "computer_clipboard_set",
+                "image_analyze", "video_analyze", "document_read", "archive_list", "archive_extract",
             ),
             tools.keys,
         )

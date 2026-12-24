@@ -2,11 +2,13 @@ package com.abzmdbzb.chat
 
 import android.app.Application
 import android.content.Context
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 
 class ChatApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         AndroidPlatform.init(this)
+        runCatching { PDFBoxResourceLoader.init(this) }
     }
 }
 
