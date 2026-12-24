@@ -115,7 +115,7 @@ object ProtocolTranslator {
                         put("role", "system")
                         put("content", system)
                     }
-                    chatMessages.forEach { m ->
+                    chatMessages.forEachIndexed { idx, m ->
                         addJsonObject {
                             put("role", m.role.openAiName())
                             put("content", m.content)
@@ -135,6 +135,29 @@ object ProtocolTranslator {
                             }
                             if (m.role == Role.TOOL) {
                                 put("tool_call_id", m.toolCallId)
+                            }
+                        }
+                        if (m.role == Role.TOOL && isLastToolInRun(chatMessages, idx)) {
+                            // OpenAI 的 tool 消息只支持文本：所有连续 tool 结果之后再追加一条带 image_url 的 user 消息
+                            val withImages = trailingToolImages(chatMessages, idx)
+                            if (withImages.isNotEmpty()) {
+                                addJsonObject {
+                                    put("role", "user")
+                                    putJsonArray("content") {
+                                        withImages.forEach { tm ->
+                                            addJsonObject {
+                                                put("type", "text")
+                                                put("text", "工具 ${tm.toolName} 返回的屏幕截图：")
+                                            }
+                                            tm.imagesBase64.forEach { b64 ->
+                                                addJsonObject {
+                                                    put("type", "image_url")
+                                                    putJsonObject("image_url") { put("url", "data:image/png;base64,$b64") }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -184,7 +207,26 @@ object ProtocolTranslator {
                                         addJsonObject {
                                             put("type", "tool_result")
                                             put("tool_use_id", tm.toolCallId)
-                                            put("content", tm.content)
+                                            if (tm.imagesBase64.isEmpty()) {
+                                                put("content", tm.content)
+                                            } else {
+                                                putJsonArray("content") {
+                                                    addJsonObject {
+                                                        put("type", "text")
+                                                        put("text", tm.content)
+                                                    }
+                                                    tm.imagesBase64.forEach { b64 ->
+                                                        addJsonObject {
+                                                            put("type", "image")
+                                                            putJsonObject("source") {
+                                                                put("type", "base64")
+                                                                put("media_type", "image/png")
+                                                                put("data", b64)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         i++
                                     }
@@ -250,7 +292,9 @@ object ProtocolTranslator {
 
             ProtocolType.GEMINI -> {
                 val contents = buildJsonArray {
-                    chatMessages.forEach { m ->
+                    var gi = 0
+                    while (gi < chatMessages.size) {
+                        val m = chatMessages[gi]
                         when (m.role) {
                             Role.ASSISTANT -> addJsonObject {
                                 put("role", "model")
@@ -266,16 +310,37 @@ object ProtocolTranslator {
                                     }
                                 }
                             }
-                            Role.TOOL -> addJsonObject {
-                                put("role", "user")
-                                putJsonArray("parts") {
-                                    addJsonObject {
-                                        putJsonObject("functionResponse") {
-                                            put("name", m.toolName)
-                                            putJsonObject("response") { put("result", m.content) }
+                            Role.TOOL -> {
+                                // 连续的 tool 结果合并为同一条 user content 的多个 functionResponse，截图 inlineData 一并放入该轮
+                                val withImages = ArrayList<ChatMessage>()
+                                addJsonObject {
+                                    put("role", "user")
+                                    putJsonArray("parts") {
+                                        while (gi < chatMessages.size && chatMessages[gi].role == Role.TOOL) {
+                                            val tm = chatMessages[gi]
+                                            addJsonObject {
+                                                putJsonObject("functionResponse") {
+                                                    put("name", tm.toolName)
+                                                    putJsonObject("response") { put("result", tm.content) }
+                                                }
+                                            }
+                                            if (tm.imagesBase64.isNotEmpty()) withImages.add(tm)
+                                            gi++
+                                        }
+                                        withImages.forEach { tm ->
+                                            addJsonObject { put("text", "工具 ${tm.toolName} 返回的屏幕截图：") }
+                                            tm.imagesBase64.forEach { b64 ->
+                                                addJsonObject {
+                                                    putJsonObject("inlineData") {
+                                                        put("mimeType", "image/png")
+                                                        put("data", b64)
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                continue
                             }
                             else -> addJsonObject {
                                 put("role", "user")
@@ -284,6 +349,7 @@ object ProtocolTranslator {
                                 }
                             }
                         }
+                        gi++
                     }
                 }
                 val body = buildJsonObject {
@@ -331,7 +397,7 @@ object ProtocolTranslator {
                         put("role", "system")
                         put("content", system)
                     }
-                    chatMessages.forEach { m ->
+                    chatMessages.forEachIndexed { idx, m ->
                         addJsonObject {
                             put("role", m.role.openAiName())
                             put("content", m.content)
@@ -349,6 +415,16 @@ object ProtocolTranslator {
                             }
                             if (m.role == Role.TOOL && m.toolName.isNotBlank()) {
                                 put("tool_name", m.toolName)
+                            }
+                        }
+                        if (m.role == Role.TOOL && isLastToolInRun(chatMessages, idx)) {
+                            val withImages = trailingToolImages(chatMessages, idx)
+                            if (withImages.isNotEmpty()) {
+                                addJsonObject {
+                                    put("role", "user")
+                                    put("content", withImages.joinToString("\n") { "工具 ${it.toolName} 返回的屏幕截图：" })
+                                    putJsonArray("images") { withImages.forEach { tm -> tm.imagesBase64.forEach { add(JsonPrimitive(it)) } } }
+                                }
                             }
                         }
                     }
@@ -759,7 +835,22 @@ object ProtocolTranslator {
     }
 }
 
-private fun Role.openAiName(): String = when (this) {
+private fun isLastToolInRun(messages: List<ChatMessage>, index: Int): Boolean =
+        messages[index].role == Role.TOOL && (index == messages.lastIndex || messages[index + 1].role != Role.TOOL)
+
+    /** 取出以 index 结尾的连续 tool 结果中所有带图片的消息（按原顺序），用于在整组 tool 结果之后附加视觉输入。 */
+    private fun trailingToolImages(messages: List<ChatMessage>, lastToolIndex: Int): List<ChatMessage> {
+        val out = ArrayList<ChatMessage>()
+        var i = lastToolIndex
+        while (i >= 0 && messages[i].role == Role.TOOL) {
+            if (messages[i].imagesBase64.isNotEmpty()) out.add(messages[i])
+            i--
+        }
+        out.reverse()
+        return out
+    }
+
+    private fun Role.openAiName(): String = when (this) {
     Role.SYSTEM -> "system"
     Role.USER -> "user"
     Role.ASSISTANT -> "assistant"

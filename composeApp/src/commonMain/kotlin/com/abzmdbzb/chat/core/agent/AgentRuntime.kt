@@ -133,6 +133,7 @@ class AgentRuntime(
                 }
                 val argsObj = parsedArgs.getOrNull() ?: JsonObject(emptyMap())
                 val tool = registry.get(call.name)
+                var resultImages: List<String> = emptyList()
                 val (resultText, ok) = when {
                     parsedArgs.isFailure -> "工具参数不是有效的 JSON 对象：${call.arguments.take(200)}" to false
                     tool == null -> "未知工具：${call.name}（可用工具：${registry.list().joinToString("、") { it.name }}）" to false
@@ -142,9 +143,15 @@ class AgentRuntime(
                         "用户拒绝执行工具 ${call.name}，请换一种方式或先向用户说明。" to false
                     else -> {
                         // 工具可能包含阻塞的文件/进程/网络操作（桌面工具、MCP 调用），放到后台线程避免阻塞界面
-                        val executed = withContext(Dispatchers.Default) { registry.execute(call.name, argsObj) }
-                        val text = executed.getOrElse { "工具执行失败：${it.message ?: it::class.simpleName ?: "未知错误"}" }
-                        text.take(MAX_TOOL_RESULT) to executed.isSuccess
+                        val executedOutput = withContext(Dispatchers.Default) { registry.executeOutput(call.name, argsObj) }
+                        val output = executedOutput.getOrNull()
+                        if (output != null) {
+                            resultImages = output.imagesBase64
+                            output.text.take(MAX_TOOL_RESULT) to true
+                        } else {
+                            val cause = executedOutput.exceptionOrNull()
+                            "工具执行失败：${cause?.message ?: cause?.let { it::class.simpleName } ?: "未知错误"}" to false
+                        }
                     }
                 }
                 toolRuns++
@@ -157,6 +164,7 @@ class AgentRuntime(
                         toolName = call.name,
                         toolArgs = argsObj.toString(),
                         content = resultText,
+                        imagesBase64 = resultImages,
                     )
                 )
             }
@@ -192,14 +200,15 @@ class AgentRuntime(
                 append("当前权限模式：${accessMode.label}——${accessMode.description}。\n")
                 val rule = when (accessMode) {
                     AgentAccessMode.READ_ONLY ->
-                        "需要读取文件、浏览网页或计算时直接调用只读工具，不要尝试写文件、执行命令或提交表单；"
+                        "需要读取文件、浏览网页、截屏或计算时直接调用只读工具，不要尝试写文件、执行命令、操控鼠标键盘或提交表单；"
                     AgentAccessMode.AUTO ->
                         "工具会直接执行，不再弹窗确认，请只做用户明确要求且有把握的操作，避免破坏性命令；"
                     AgentAccessMode.ASK ->
-                        "写文件、改文件、执行命令、点击或输入网页前会弹窗请求用户确认，被拒绝时不要重复尝试；"
+                        "写文件、改文件、执行命令、操控电脑（鼠标 / 键盘 / 窗口 / 打开应用）或操作网页（点击 / 输入）前会弹窗请求用户确认，被拒绝时不要重复尝试；"
                 }
                 append(
-                    "使用规则：需要读取文件、执行命令、查网页或计算时直接调用工具，不要凭空猜测文件内容或命令输出；" +
+                    "使用规则：需要读取文件、执行命令、查网页、操控电脑或浏览器、计算时直接调用工具，不要凭空猜测文件内容或命令输出；" +
+                        "操控桌面或浏览器前先用截图 / 快照确认当前界面，操作后再次截图 / 快照确认结果；" +
                         rule +
                         "每次工具返回后根据结果决定下一步，最多 $maxSteps 轮；完成后用简洁的中文给出最终结果。"
                 )

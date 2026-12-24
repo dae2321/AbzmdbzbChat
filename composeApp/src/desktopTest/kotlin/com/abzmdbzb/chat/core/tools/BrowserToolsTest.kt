@@ -78,10 +78,15 @@ class BrowserToolsTest {
         assertTrue(navigated.contains("页面标题：Second Page"), navigated)
         assertTrue(navigated.contains("已经跳转成功"), navigated)
 
+        val evalResult = call("browser_eval", """{"expression":"document.title"}""")
+        assertTrue(evalResult.contains("Second Page"), evalResult)
+
         val shot = call("browser_screenshot")
-        val path = shot.substringAfter("：", "").trim()
+        val path = shot.substringAfter("：", "").lineSequence().first().trim()
         val file = File(path)
         assertTrue(file.isFile && file.length() > 1000, "截图未生成：$shot")
+        val images = tools.getValue("browser_screenshot").images?.invoke(buildJsonObject {}) ?: emptyList()
+        assertTrue(images.isNotEmpty() && images[0].length > 1000, "浏览器截图应附带 base64 图片")
         file.delete()
 
         val closed = call("browser_close")
@@ -90,6 +95,22 @@ class BrowserToolsTest {
         // browser_snapshot 应抛出未打开提示
         assertTrue(again.isFailure)
         assertTrue(again.exceptionOrNull()!!.message!!.contains("浏览器尚未打开"))
+    }
+
+    @Test
+    fun buildBrowserArgsSupportsHeadlessAndVisibleModes() {
+        val profile = File(root, "profile")
+        val headless = BrowserSession.buildBrowserArgs("C:/msedge.exe", 9222, profile, visible = false)
+        assertTrue(headless.contains("--headless=new"))
+        assertTrue(headless.contains("--hide-scrollbars"))
+        assertTrue(headless.contains("--remote-debugging-port=9222"))
+
+        val visible = BrowserSession.buildBrowserArgs("C:/msedge.exe", 9223, profile, visible = true)
+        assertTrue(visible.none { it == "--headless=new" })
+        assertTrue(visible.none { it == "--hide-scrollbars" })
+        assertTrue(visible.contains("--new-window"))
+        assertTrue(visible.contains("--remote-debugging-port=9223"))
+        assertTrue(visible.last() == "about:blank")
     }
 
     @Test

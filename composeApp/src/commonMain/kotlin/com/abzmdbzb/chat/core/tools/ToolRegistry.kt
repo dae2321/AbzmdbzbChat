@@ -11,7 +11,15 @@ data class ToolDef(
     val requiresApproval: Boolean = false,
     /** 是否只读工具（不修改本地文件、不执行命令、不对网页/外部服务产生副作用）；只读权限模式只提供只读工具 */
     val readOnly: Boolean = !requiresApproval,
+    /** 执行成功后额外返回给模型查看的图片（base64 编码 PNG），用于截图等需要视觉输入的工具 */
+    val images: ((JsonObject) -> List<String>)? = null,
     val handler: (JsonObject) -> String,
+)
+
+/** 一次工具执行的完整结果：文本 + 可选的内联图片（base64）。 */
+data class ToolOutput(
+    val text: String,
+    val imagesBase64: List<String> = emptyList(),
 )
 
 /** 工具注册表服务（服务名 `tools`）。工具本身由插件注册，卸载插件自动注销。 */
@@ -34,10 +42,15 @@ class ToolRegistry {
 
     fun list(): List<ToolDef> = tools.values.toList()
 
-    fun execute(name: String, args: JsonObject): Result<String> {
+    fun execute(name: String, args: JsonObject): Result<String> =
+        executeOutput(name, args).map { it.text }
+
+    fun executeOutput(name: String, args: JsonObject): Result<ToolOutput> {
         val tool = tools[name] ?: return Result.failure(IllegalArgumentException("未知工具: $name"))
         return try {
-            Result.success(tool.handler(args))
+            val text = tool.handler(args)
+            val images = runCatching { tool.images?.invoke(args).orEmpty() }.getOrDefault(emptyList())
+            Result.success(ToolOutput(text, images))
         } catch (t: Throwable) {
             Result.failure(t)
         }

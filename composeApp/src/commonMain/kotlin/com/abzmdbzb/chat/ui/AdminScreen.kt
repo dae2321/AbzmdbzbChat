@@ -907,7 +907,7 @@ private fun SettingsTab(controller: AppController) {
                     Column(Modifier.weight(1f)) {
                         Text("工具调用（多步 Agent）", fontSize = 13.5.sp, color = colors.onSurface)
                         Text(
-                            "模型可自主调用工具多步完成任务。桌面端提供文件读写、修改、终端命令、网页抓取、内置浏览器与 MCP / Skill 工具；" +
+                            "模型可自主调用工具多步完成任务。桌面端提供文件读写、修改、终端命令、网页抓取、内置浏览器、电脑操控（截屏 / 鼠标 / 键盘 / 窗口 / 启动应用）与 MCP / Skill 工具；" +
                                 "哪些操作需要弹窗确认由下方「权限模式」决定。",
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
@@ -939,7 +939,7 @@ private fun SettingsTab(controller: AppController) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "对齐 Codex 的三档权限：只读模式仅向模型提供只读工具；询问模式对写文件、改文件、执行命令、浏览器点击输入与未标注只读的 MCP 工具逐次确认；自动模式全部放行。",
+                    "对齐 Codex 的三档权限：只读模式仅向模型提供只读工具；询问模式对写文件、改文件、执行命令、电脑操控（鼠标 / 键盘 / 窗口 / 打开应用）、浏览器点击输入与未标注只读的 MCP 工具逐次确认；自动模式全部放行。",
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                     color = colors.onSurfaceVariant,

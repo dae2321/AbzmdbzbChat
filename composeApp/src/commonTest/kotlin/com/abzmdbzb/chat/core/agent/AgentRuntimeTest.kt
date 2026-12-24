@@ -19,6 +19,8 @@ import com.abzmdbzb.chat.model.UsageInfo
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -305,6 +307,45 @@ class AgentRuntimeTest {
         assertTrue(body.contains("可用技能"), body)
         assertTrue(body.contains("code-review：审查代码改动并指出风险"), body)
         assertTrue(body.contains("load_skill"), body)
+    }
+
+    @Test
+    fun toolImagesAreForwardedToNextModelRequest() = runTest {
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(openAiToolCallChunk("call_img", "screen", "{}", finish = "tool_calls"), "data: [DONE]"),
+                openAiTextChunks("已看到截图"),
+            )
+        )
+        val registry = ToolRegistry()
+        registry.register(
+            ToolDef(
+                name = "screen",
+                description = "截图",
+                parameters = buildJsonObject { put("type", "object") },
+                images = { listOf("QUJDREVGRw==") },
+                handler = { "截图已保存：C:/shot.png" },
+            )
+        )
+        val session = FakeAgentSession()
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "看一下屏幕")),
+            registry.list(), session,
+        )
+        assertTrue(result.success, result.error)
+        assertEquals("已看到截图", result.content)
+        val secondBody = transport.requests[1].body!!
+        assertTrue(secondBody.contains("\"role\":\"tool\""), secondBody)
+        assertTrue(secondBody.contains("截图已保存"), secondBody)
+        assertTrue(secondBody.contains("\"type\":\"image_url\""), secondBody)
+        assertTrue(secondBody.contains("data:image/png;base64,QUJDREVGRw=="), secondBody)
+        // 图片只保留在本次运行的内存消息中，不写入持久化的工具消息
+        assertTrue(session.toolMessages[0].imagesBase64.isEmpty())
+        // 序列化对话历史时不应包含内联图片字段
+        val serialized = Json.encodeToString(ChatMessage.serializer(), session.toolMessages[0])
+        assertFalse(serialized.contains("imagesBase64"), serialized)
     }
 
     @Test

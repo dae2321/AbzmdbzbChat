@@ -15,7 +15,7 @@ import java.net.URI
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 
-/** 桌面端 Agent 工具：工作目录文件读写、修改、终端命令与网页抓取。 */
+/** 桌面端 Agent 工具：工作目录文件读写、修改、终端命令、网页抓取、内置浏览器与电脑操控。 */
 actual fun platformToolDefs(workspaceDir: () -> String): List<ToolDef> = DesktopTools.build(workspaceDir)
 
 object DesktopTools {
@@ -29,7 +29,7 @@ object DesktopTools {
         runCommand(workspaceDir),
         webFetch(),
         SkillTools.loadSkillDef(workspaceDir),
-    ) + BrowserTools.defs()
+    ) + BrowserTools.defs() + ComputerTools.defs()
 
     private fun baseDir(workspaceDir: () -> String): File =
         File(workspaceDir().ifBlank { defaultWorkspaceDir() }).absoluteFile

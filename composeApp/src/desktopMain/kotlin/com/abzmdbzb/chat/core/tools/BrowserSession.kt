@@ -68,26 +68,52 @@ internal fun findBrowserExecutable(): String? {
     return candidates.firstOrNull { it.isNotBlank() && File(it).isFile }
 }
 
+internal data class BrowserKeySpec(val key: String, val code: String, val vk: Int, val text: String? = null)
+
+/** 浏览器按键映射：支持 Enter / Esc / Tab / 方向键 / PageUp / PageDown / Home / End / Backspace / Delete / Space。 */
+internal fun browserKeySpec(raw: String): BrowserKeySpec? = when (raw.trim().lowercase()) {
+    "enter", "return" -> BrowserKeySpec("Enter", "Enter", 13, "\r")
+    "tab" -> BrowserKeySpec("Tab", "Tab", 9)
+    "esc", "escape" -> BrowserKeySpec("Escape", "Escape", 27)
+    "space" -> BrowserKeySpec(" ", "Space", 32, " ")
+    "backspace", "back" -> BrowserKeySpec("Backspace", "Backspace", 8)
+    "delete", "del" -> BrowserKeySpec("Delete", "Delete", 46)
+    "arrowup", "up" -> BrowserKeySpec("ArrowUp", "ArrowUp", 38)
+    "arrowdown", "down" -> BrowserKeySpec("ArrowDown", "ArrowDown", 40)
+    "arrowleft", "left" -> BrowserKeySpec("ArrowLeft", "ArrowLeft", 37)
+    "arrowright", "right" -> BrowserKeySpec("ArrowRight", "ArrowRight", 39)
+    "home" -> BrowserKeySpec("Home", "Home", 36)
+    "end" -> BrowserKeySpec("End", "End", 35)
+    "pageup", "pgup" -> BrowserKeySpec("PageUp", "PageUp", 33)
+    "pagedown", "pgdn" -> BrowserKeySpec("PageDown", "PageDown", 34)
+    else -> null
+}
+
 /**
- * 内置浏览器会话：启动一个独立的无头 Chromium 内核进程（Edge / Chrome），
- * 通过 Chrome DevTools Protocol（HTTP + WebSocket）完成导航、页面快照、点击、输入、滚动与截图。
- * 使用独立用户数据目录 `<数据目录>/browser-profile`，由 Agent 的工具调用按需启动，应用退出时关闭。
+ * 内置浏览器会话：启动一个独立的 Chromium 内核进程（Edge / Chrome），
+ * 通过 Chrome DevTools Protocol（HTTP + WebSocket）完成导航、页面快照、点击、输入、滚动、按键、脚本执行与截图。
+ * visible=true 时显示浏览器窗口，false 时为无头模式；使用独立用户数据目录 `<数据目录>/browser-profile`，
+ * 由 Agent 的工具调用按需启动，应用退出时关闭。
  */
 class BrowserSession private constructor(
     private val process: Process,
     private val profileDir: File,
     private val port: Int,
     private val client: OkHttpClient,
+    val visible: Boolean = false,
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, CompletableFuture<JsonObject>>()
     private val connectLatch = CountDownLatch(1)
     private val connectError = AtomicReference<String?>(null)
+    private val lastShotBase64 = AtomicReference<String?>(null)
     private var ws: WebSocket? = null
     @Volatile private var closed = false
 
     val isAlive: Boolean get() = !closed && process.isAlive
+
+    fun lastScreenshotBase64(): String? = lastShotBase64.get()
 
     private fun connect(wsUrl: String) {
         val socket = client.newWebSocket(
@@ -308,16 +334,41 @@ class BrowserSession private constructor(
         }
     }
 
-    private fun pressEnter() {
+    private fun sendKeyEvent(spec: BrowserKeySpec) {
         val base = buildJsonObject {
-            put("key", "Enter")
-            put("code", "Enter")
-            put("windowsVirtualKeyCode", 13)
-            put("nativeVirtualKeyCode", 13)
+            put("key", spec.key)
+            put("code", spec.code)
+            put("windowsVirtualKeyCode", spec.vk)
+            put("nativeVirtualKeyCode", spec.vk)
         }
         send("Input.dispatchKeyEvent", buildJsonObject { put("type", "rawKeyDown"); base.forEach { (k, v) -> put(k, v) } })
-        send("Input.dispatchKeyEvent", buildJsonObject { put("type", "char"); put("text", "\r"); put("unmodifiedText", "\r") })
+        if (spec.text != null) {
+            send(
+                "Input.dispatchKeyEvent",
+                buildJsonObject {
+                    put("type", "char")
+                    put("text", spec.text)
+                    put("unmodifiedText", spec.text)
+                    base.forEach { (k, v) -> put(k, v) }
+                },
+            )
+        }
         send("Input.dispatchKeyEvent", buildJsonObject { put("type", "keyUp"); base.forEach { (k, v) -> put(k, v) } })
+    }
+
+    private fun pressEnter() = sendKeyEvent(BrowserKeySpec("Enter", "Enter", 13, "\r"))
+
+    fun pressKey(raw: String) {
+        val spec = browserKeySpec(raw) ?: throw BrowserException("不支持的按键：$raw（可用：enter、tab、esc、space、backspace、delete、arrowup/down/left/right、home、end、pageup、pagedown）")
+        sendKeyEvent(spec)
+        Thread.sleep(300)
+    }
+
+    fun evaluateScript(expression: String, maxChars: Int = 8000): String {
+        if (expression.isBlank()) throw BrowserException("缺少要执行的脚本 expression")
+        val value = evaluate(expression)
+        val shown = if (value.length <= maxChars) value else value.take(maxChars) + "\n…（返回值过长，已截断）"
+        return if (shown.isBlank()) "脚本已执行，返回值为空。" else "脚本返回值：\n$shown"
     }
 
     fun scroll(direction: String, pages: Double): String {
@@ -337,8 +388,10 @@ class BrowserSession private constructor(
         val b64 = (res["data"] as? JsonPrimitive)?.content ?: throw BrowserException("截图失败：浏览器未返回图片数据")
         val dir = File(platformDataDir(), "browser-screenshots").apply { mkdirs() }
         val file = File(dir, "browser-${System.currentTimeMillis()}.png")
-        file.writeBytes(Base64.getDecoder().decode(b64))
-        return "页面截图已保存：${file.absolutePath}"
+        val bytes = Base64.getDecoder().decode(b64)
+        file.writeBytes(bytes)
+        lastShotBase64.set(b64)
+        return "页面截图已保存：${file.absolutePath}\n截图已附带在工具结果中供你查看页面效果。"
     }
 
     fun close() {
@@ -475,24 +528,34 @@ class BrowserSession private constructor(
             throw BrowserException("无法获取浏览器页面调试地址（HTTP $code）：${body.take(200)}")
         }
 
-        fun launch(): BrowserSession {
-            val exe = findBrowserExecutable()
-                ?: throw BrowserException("未找到可用的 Chromium 浏览器（Edge / Chrome），无法启动内置浏览器")
-            val port = ServerSocket(0).use { it.localPort }
-            val profileDir = File(platformDataDir(), "browser-profile").apply { mkdirs() }
-            val args = listOf(
-                exe,
-                "--headless=new",
+        internal fun buildBrowserArgs(exe: String, port: Int, profileDir: File, visible: Boolean): List<String> {
+            val args = mutableListOf<String>()
+            args += exe
+            if (!visible) args += "--headless=new"
+            args += listOf(
                 "--remote-debugging-port=$port",
                 "--user-data-dir=${profileDir.absolutePath}",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-popup-blocking",
-                "--hide-scrollbars",
                 "--window-size=1280,900",
-                "about:blank",
             )
+            if (visible) {
+                args += "--new-window"
+            } else {
+                args += "--hide-scrollbars"
+            }
+            args += "about:blank"
+            return args
+        }
+
+        fun launch(visible: Boolean = false): BrowserSession {
+            val exe = findBrowserExecutable()
+                ?: throw BrowserException("未找到可用的 Chromium 浏览器（Edge / Chrome），无法启动内置浏览器")
+            val port = ServerSocket(0).use { it.localPort }
+            val profileDir = File(platformDataDir(), "browser-profile").apply { mkdirs() }
+            val args = buildBrowserArgs(exe, port, profileDir, visible)
             val pb = ProcessBuilder(args)
             pb.redirectErrorStream(true)
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -511,7 +574,7 @@ class BrowserSession private constructor(
                 val target = findPageTarget(client, port)
                 val wsUrl = (target["webSocketDebuggerUrl"] as? JsonPrimitive)?.content
                     ?: throw BrowserException("浏览器未返回调试 WebSocket 地址")
-                val session = BrowserSession(process, profileDir, port, client)
+                val session = BrowserSession(process, profileDir, port, client, visible)
                 session.connect(wsUrl)
                 session.send("Page.enable")
                 session.send("Runtime.enable")

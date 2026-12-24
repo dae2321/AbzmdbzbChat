@@ -77,6 +77,77 @@ class ProtocolToolTest {
     }
 
     @Test
+    fun toolImagesAreEncodedForEveryProtocol() {
+        val withImage = listOf(
+            ChatMessage(role = Role.USER, content = "看看屏幕"),
+            ChatMessage(role = Role.ASSISTANT, content = "", toolCalls = listOf(ToolCallItem(id = "call_s", name = "computer_screenshot", arguments = "{}"))),
+            ChatMessage(
+                role = Role.TOOL, content = "屏幕截图已保存：C:/shot.png", toolCallId = "call_s", toolName = "computer_screenshot",
+                imagesBase64 = listOf("QUJDREVGRw=="),
+            ),
+            ChatMessage(role = Role.TOOL, content = "第二个工具结果", toolCallId = "call_2", toolName = "calculator"),
+        )
+
+        // OpenAI：所有连续 tool 消息之后再追加一条带 image_url 的 user 消息，保证 tool 结果紧跟在 assistant tool_calls 之后
+        val openAi = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, "gpt-test", withImage).body
+        ).jsonObject.messages()
+        assertEquals(5, openAi.size)
+        assertEquals("tool", openAi[2].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("tool", openAi[3].jsonObject["role"]!!.jsonPrimitive.content)
+        val openAiImg = openAi[4].jsonObject
+        assertEquals("user", openAiImg["role"]!!.jsonPrimitive.content)
+        val imgPart = openAiImg["content"]!!.jsonArray[1].jsonObject
+        assertEquals("image_url", imgPart["type"]!!.jsonPrimitive.content)
+        assertEquals("data:image/png;base64,QUJDREVGRw==", imgPart["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content)
+
+        // Anthropic：同一条 user 消息里包含两个 tool_result，带图的 tool_result content 使用 text + image 块数组
+        val anthropic = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.ANTHROPIC), key, "claude-test", withImage).body
+        ).jsonObject.messages()
+        val toolResults = anthropic[2].jsonObject["content"]!!.jsonArray
+        assertEquals(2, toolResults.size)
+        val toolResult = toolResults[0].jsonObject
+        val blocks = toolResult["content"]!!.jsonArray
+        assertEquals("text", blocks[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image", blocks[1].jsonObject["type"]!!.jsonPrimitive.content)
+        val source = blocks[1].jsonObject["source"]!!.jsonObject
+        assertEquals("base64", source["type"]!!.jsonPrimitive.content)
+        assertEquals("image/png", source["media_type"]!!.jsonPrimitive.content)
+        assertEquals("QUJDREVGRw==", source["data"]!!.jsonPrimitive.content)
+
+        // Gemini：连续 tool 结果合并为同一条 user content（两个 functionResponse + 截图 inlineData）
+        val gemini = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.GEMINI), key, "gemini-test", withImage).body
+        ).jsonObject["contents"]!!.jsonArray
+        assertEquals(3, gemini.size)
+        val geminiParts = gemini[2].jsonObject["parts"]!!.jsonArray
+        assertEquals(4, geminiParts.size)
+        assertTrue(geminiParts[0].jsonObject.containsKey("functionResponse"))
+        assertTrue(geminiParts[1].jsonObject.containsKey("functionResponse"))
+        val inline = geminiParts[3].jsonObject["inlineData"]!!.jsonObject
+        assertEquals("image/png", inline["mimeType"]!!.jsonPrimitive.content)
+        assertEquals("QUJDREVGRw==", inline["data"]!!.jsonPrimitive.content)
+
+        // Ollama：tool 消息后追加带 images 数组的 user 消息
+        val ollama = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OLLAMA), key, "llama-test", withImage).body
+        ).jsonObject.messages()
+        assertEquals(5, ollama.size)
+        assertEquals("tool", ollama[2].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("tool", ollama[3].jsonObject["role"]!!.jsonPrimitive.content)
+        val ollamaImg = ollama[4].jsonObject
+        assertEquals("user", ollamaImg["role"]!!.jsonPrimitive.content)
+        assertEquals("QUJDREVGRw==", ollamaImg["images"]!!.jsonArray[0].jsonPrimitive.content)
+
+        // 没有图片的工具结果保持纯文本，不追加额外消息
+        val plain = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, "gpt-test", history).body
+        ).jsonObject.messages()
+        assertEquals(3, plain.size)
+    }
+
+    @Test
     fun openAiStreamParsesToolCallFragments() {
         val state = StreamParseState()
         val d1 = ProtocolTranslator.parseStreamLine(

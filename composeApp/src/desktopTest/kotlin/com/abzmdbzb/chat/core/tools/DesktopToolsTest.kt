@@ -36,7 +36,11 @@ class DesktopToolsTest {
         assertEquals(
             setOf(
                 "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch", "load_skill",
-                "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_screenshot", "browser_close",
+                "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_eval",
+                "browser_scroll", "browser_screenshot", "browser_close",
+                "computer_screenshot", "computer_windows", "computer_scroll", "computer_clipboard_get",
+                "computer_click", "computer_move", "computer_drag", "computer_type", "computer_key",
+                "computer_focus_window", "computer_open_app", "computer_clipboard_set",
             ),
             tools.keys,
         )
@@ -47,6 +51,26 @@ class DesktopToolsTest {
         assertFalse(tools.getValue("list_dir").requiresApproval)
         assertFalse(tools.getValue("web_fetch").requiresApproval)
         assertFalse(tools.getValue("load_skill").requiresApproval)
+        assertTrue(tools.getValue("browser_key").requiresApproval)
+        assertTrue(tools.getValue("browser_eval").requiresApproval)
+        assertFalse(tools.getValue("browser_key").readOnly)
+        assertFalse(tools.getValue("browser_eval").readOnly)
+        // 电脑操控：截图 / 窗口列表 / 滚轮 / 读剪贴板为只读免审，鼠标键盘输入 / 切窗 / 打开应用 / 写剪贴板需确认且非只读
+        assertFalse(tools.getValue("computer_screenshot").requiresApproval)
+        assertTrue(tools.getValue("computer_screenshot").readOnly)
+        assertFalse(tools.getValue("computer_windows").requiresApproval)
+        assertTrue(tools.getValue("computer_windows").readOnly)
+        assertFalse(tools.getValue("computer_scroll").requiresApproval)
+        assertTrue(tools.getValue("computer_scroll").readOnly)
+        assertFalse(tools.getValue("computer_clipboard_get").requiresApproval)
+        assertTrue(tools.getValue("computer_clipboard_get").readOnly)
+        listOf(
+            "computer_click", "computer_move", "computer_drag", "computer_type", "computer_key",
+            "computer_focus_window", "computer_open_app", "computer_clipboard_set",
+        ).forEach { name ->
+            assertTrue(tools.getValue(name).requiresApproval, "$name 应需要确认")
+            assertFalse(tools.getValue(name).readOnly, "$name 不应标记为只读")
+        }
         // 只读标记：写文件 / 改文件 / 执行命令 / 浏览器交互不是只读，其余默认只读
         assertFalse(tools.getValue("write_file").readOnly)
         assertFalse(tools.getValue("replace_in_file").readOnly)

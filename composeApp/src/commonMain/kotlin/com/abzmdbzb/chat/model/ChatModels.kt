@@ -3,6 +3,7 @@ package com.abzmdbzb.chat.model
 import com.abzmdbzb.chat.core.model.newId
 import com.abzmdbzb.chat.core.store.nowMillis
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 enum class Role {
@@ -41,6 +42,9 @@ data class ChatMessage(
     val toolName: String = "",
     val toolArgs: String = "",
     val toolOk: Boolean = true,
+    /** 工具返回的内联图片（base64 PNG），仅在本次 Agent 运行的内存消息中保留，不写入对话历史 */
+    @Transient
+    val imagesBase64: List<String> = emptyList(),
 )
 
 @Serializable
