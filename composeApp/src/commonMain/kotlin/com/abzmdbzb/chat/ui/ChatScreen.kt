@@ -102,6 +102,8 @@ import com.abzmdbzb.chat.PendingToolApproval
 import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
+import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_ID
+import com.abzmdbzb.chat.core.model.WorkspaceConfig
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.Role
@@ -1107,6 +1109,9 @@ private fun DesktopChatScreen(controller: AppController) {
 private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     var themeMenu by remember { mutableStateOf(false) }
+    var renamingWorkspace by remember { mutableStateOf<WorkspaceConfig?>(null) }
+    var deletingWorkspace by remember { mutableStateOf<WorkspaceConfig?>(null) }
+    var movingConversation by remember { mutableStateOf<Conversation?>(null) }
     val themeMode = controller.config.settings.themeMode
     val themeLabel = when (themeMode) {
         "dark" -> "深色"
@@ -1150,16 +1155,7 @@ private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modif
         ) {
             Text("工作区", fontSize = 11.sp, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
             IconButton(
-                onClick = {
-                    when (val res = pickDirectoryDialog("选择工作区文件夹")) {
-                        is PickDirectoryResult.Picked -> {
-                            val ws = controller.createWorkspace(res.path)
-                            if (ws != null) controller.notice = "已切换到工作区：${ws.name}"
-                        }
-                        is PickDirectoryResult.Failed -> controller.notice = "创建工作区失败：${res.message}"
-                        else -> Unit
-                    }
-                },
+                onClick = { createWorkspaceFromPicker(controller) },
                 modifier = Modifier.size(28.dp),
             ) {
                 Icon(AppIcons.Add, "新建工作区", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
@@ -1210,6 +1206,38 @@ private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modif
                         } else {
                             Text("${convs.size}", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
                         }
+                        Spacer(Modifier.width(2.dp))
+                        var wsMenu by remember(ws.id) { mutableStateOf(false) }
+                        Box {
+                            IconButton(
+                                onClick = { wsMenu = true },
+                                modifier = Modifier.size(26.dp),
+                            ) {
+                                Icon(AppIcons.More, "工作区操作", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                            }
+                            DropdownMenu(
+                                expanded = wsMenu,
+                                onDismissRequest = { wsMenu = false },
+                                containerColor = colors.surfaceContainerHigh,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("重命名工作区", fontSize = 13.sp, color = colors.onSurface) },
+                                    onClick = {
+                                        wsMenu = false
+                                        renamingWorkspace = ws
+                                    },
+                                )
+                                if (ws.id != DEFAULT_WORKSPACE_ID) {
+                                    DropdownMenuItem(
+                                        text = { Text("删除工作区", fontSize = 13.sp, color = colors.error) },
+                                        onClick = {
+                                            wsMenu = false
+                                            deletingWorkspace = ws
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (convs.isEmpty()) {
@@ -1247,11 +1275,34 @@ private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modif
                                     color = colors.onSurfaceVariant,
                                 )
                             }
-                            IconButton(
-                                onClick = { controller.deleteConversation(c.id) },
-                                modifier = Modifier.size(30.dp),
-                            ) {
-                                Icon(AppIcons.Delete, "删除会话", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                            var convMenu by remember(c.id) { mutableStateOf(false) }
+                            Box {
+                                IconButton(
+                                    onClick = { convMenu = true },
+                                    modifier = Modifier.size(30.dp),
+                                ) {
+                                    Icon(AppIcons.More, "会话操作", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                                }
+                                DropdownMenu(
+                                    expanded = convMenu,
+                                    onDismissRequest = { convMenu = false },
+                                    containerColor = colors.surfaceContainerHigh,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("移动到工作区…", fontSize = 13.sp, color = colors.onSurface) },
+                                        onClick = {
+                                            convMenu = false
+                                            movingConversation = c
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("删除会话", fontSize = 13.sp, color = colors.error) },
+                                        onClick = {
+                                            convMenu = false
+                                            controller.deleteConversation(c.id)
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1331,12 +1382,182 @@ private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modif
                 }
             }
         }
+    renamingWorkspace?.let { WorkspaceRenameDialog(controller, it) { renamingWorkspace = null } }
+    deletingWorkspace?.let { WorkspaceDeleteDialog(controller, it) { deletingWorkspace = null } }
+    movingConversation?.let { MoveConversationDialog(controller, it) { movingConversation = null } }
+}
+
+private fun createWorkspaceFromPicker(controller: AppController) {
+    when (val res = pickDirectoryDialog("选择工作区文件夹")) {
+        is PickDirectoryResult.Picked -> {
+            val ws = controller.createWorkspace(res.path)
+            if (ws != null) controller.notice = "已切换到工作区：${ws.name}"
+        }
+        is PickDirectoryResult.Failed -> controller.notice = "创建工作区失败：${res.message}"
+        else -> Unit
     }
+}
+
+@Composable
+private fun WorkspaceRenameDialog(controller: AppController, workspace: WorkspaceConfig, onDismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var name by remember(workspace.id) { mutableStateOf(workspace.name) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceContainerHigh,
+        title = {
+            Text(
+                "重命名工作区",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("工作区名称", fontSize = 12.sp) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    workspace.path,
+                    fontSize = 11.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { if (controller.renameWorkspace(workspace.id, name)) onDismiss() },
+                enabled = name.isNotBlank(),
+            ) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun WorkspaceDeleteDialog(controller: AppController, workspace: WorkspaceConfig, onDismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceContainerHigh,
+        title = {
+            Text(
+                "删除工作区",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Text(
+                "删除工作区「${workspace.name}」？其中的会话会移到默认工作区，不会删除本地文件夹和会话记录。",
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = colors.onSurfaceVariant,
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val id = workspace.id
+                    val movedCount = controller.conversationsInWorkspace(id).size
+                    if (controller.deleteWorkspace(id)) {
+                        controller.notice = if (movedCount > 0) {
+                            "已删除工作区：${workspace.name}（$movedCount 个会话已移到默认工作区）"
+                        } else {
+                            "已删除工作区：${workspace.name}"
+                        }
+                        onDismiss()
+                    }
+                },
+            ) { Text("删除", color = colors.error) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun MoveConversationDialog(controller: AppController, conversation: Conversation, onDismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val workspaces = controller.workspaces()
+    val currentId = controller.workspaceFor(conversation).id
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceContainerHigh,
+        title = {
+            Text(
+                "移动到工作区",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                workspaces.forEach { ws ->
+                    val current = ws.id == currentId
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .background(if (current) colors.primary.copy(alpha = 0.08f) else Color.Transparent)
+                            .clickable(enabled = !current) {
+                                if (controller.moveConversationToWorkspace(conversation.id, ws.id)) {
+                                    controller.notice = "已移动到工作区：${ws.name}"
+                                }
+                                onDismiss()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            AppIcons.Folder,
+                            null,
+                            Modifier.size(16.dp),
+                            tint = if (current) colors.primary else colors.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                ws.name,
+                                fontSize = 13.sp,
+                                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (current) colors.primary else colors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                ws.path,
+                                fontSize = 10.sp,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (current) {
+                            Icon(AppIcons.Check, "当前工作区", Modifier.size(15.dp), tint = colors.primary)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
 
 @Composable
 private fun DesktopTopBar(controller: AppController, conv: Conversation) {
     val colors = MaterialTheme.colorScheme
     var showPicker by remember { mutableStateOf(false) }
+    var workspaceMenu by remember { mutableStateOf(false) }
     Column {
         Row(
             Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 24.dp),
@@ -1352,21 +1573,91 @@ private fun DesktopTopBar(controller: AppController, conv: Conversation) {
                 overflow = TextOverflow.Ellipsis,
             )
             val workspace = controller.workspaceFor(conv)
-            Row(
-                Modifier.clip(RoundedCornerShape(50)).background(colors.surfaceContainerHigh)
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(AppIcons.Folder, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    workspace.name,
-                    fontSize = 11.sp,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 140.dp),
-                )
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = colors.surfaceContainerHigh,
+                    onClick = { workspaceMenu = true },
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(AppIcons.Folder, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            workspace.name,
+                            fontSize = 11.sp,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 140.dp),
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Icon(AppIcons.Expand, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                    }
+                }
+                DropdownMenu(
+                    expanded = workspaceMenu,
+                    onDismissRequest = { workspaceMenu = false },
+                    containerColor = colors.surfaceContainerHigh,
+                ) {
+                    controller.workspaces().forEach { ws ->
+                        val selected = ws.id == workspace.id
+                        DropdownMenuItem(
+                            text = {
+                                Column(Modifier.widthIn(max = 210.dp)) {
+                                    Text(
+                                        ws.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) colors.primary else colors.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        ws.path,
+                                        fontSize = 10.sp,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    AppIcons.Folder,
+                                    null,
+                                    Modifier.size(16.dp),
+                                    tint = if (selected) colors.primary else colors.onSurfaceVariant,
+                                )
+                            },
+                            trailingIcon = if (selected) {
+                                { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                workspaceMenu = false
+                                controller.selectWorkspace(ws.id)
+                            },
+                        )
+                    }
+                    Box(
+                        Modifier.padding(horizontal = 12.dp, vertical = 4.dp).fillMaxWidth()
+                            .height(1.dp).background(colors.outlineVariant),
+                    )
+                    DropdownMenuItem(
+                        text = { Text("新建工作区…", fontSize = 13.sp, color = colors.onSurface) },
+                        leadingIcon = {
+                            Icon(AppIcons.Add, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                        },
+                        onClick = {
+                            workspaceMenu = false
+                            createWorkspaceFromPicker(controller)
+                        },
+                    )
+                }
             }
             Spacer(Modifier.width(10.dp))
             if (controller.config.settings.agentEnabled) {

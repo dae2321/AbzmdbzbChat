@@ -258,6 +258,64 @@ class AppController(private val scope: CoroutineScope) {
         updateSettings(config.settings.copy(workspaces = list, activeWorkspaceId = activeId, workspaceDir = target))
     }
 
+    /** 重命名工作区（不修改文件夹）；名称为空返回 false。 */
+    fun renameWorkspace(id: String, name: String): Boolean {
+        val clean = name.trim()
+        if (clean.isEmpty()) return false
+        if (workspaces().none { it.id == id }) return false
+        updateSettings(
+            config.settings.copy(
+                workspaces = workspaces().map { if (it.id == id) it.copy(name = clean) else it },
+            ),
+        )
+        return true
+    }
+
+    /** 删除工作区（默认工作区不可删）：其中的会话归入默认工作区，不会删除本地文件夹。 */
+    fun deleteWorkspace(id: String): Boolean {
+        if (id == DEFAULT_WORKSPACE_ID) return false
+        if (workspaces().none { it.id == id }) return false
+        if (generatingMessageId != null && generatingConversationId != null) {
+            val genConv = store.conversations.firstOrNull { it.id == generatingConversationId }
+            if (genConv != null && workspaceFor(genConv).id == id) stopGeneration()
+        }
+        val currentActiveId = activeWorkspaceId()
+        val remaining = workspaces().filterNot { it.id == id }
+        val defaultPath = remaining.firstOrNull { it.id == DEFAULT_WORKSPACE_ID }?.path ?: defaultWorkspaceDir()
+        val moved = store.conversations.map {
+            if (workspaceFor(it).id == id) it.copy(workspaceId = DEFAULT_WORKSPACE_ID) else it
+        }
+        store = store.copy(conversations = moved)
+        conversationStore.save(store)
+        val activeDeleted = currentActiveId == id
+        updateSettings(
+            config.settings.copy(
+                workspaces = remaining,
+                activeWorkspaceId = if (activeDeleted) DEFAULT_WORKSPACE_ID else currentActiveId,
+                workspaceDir = if (activeDeleted) defaultPath else config.settings.workspaceDir,
+            ),
+        )
+        return true
+    }
+
+    /** 把会话移动到另一个工作区；若移动的是当前会话，同时把当前工作区与 Agent 目录切过去。 */
+    fun moveConversationToWorkspace(convId: String, workspaceId: String): Boolean {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return false
+        val target = workspaces().firstOrNull { it.id == workspaceId } ?: return false
+        if (workspaceFor(conv).id == target.id) return false
+        if (generatingConversationId == convId && generatingMessageId != null) stopGeneration()
+        store = store.copy(
+            conversations = store.conversations.map {
+                if (it.id == convId) it.copy(workspaceId = target.id) else it
+            },
+        )
+        conversationStore.save(store)
+        if (store.activeId == convId) {
+            updateSettings(config.settings.copy(activeWorkspaceId = target.id, workspaceDir = target.path))
+        }
+        return true
+    }
+
     fun chooseModel(model: String) {
         selectedModel = model
         if (config.defaultModel != model) {

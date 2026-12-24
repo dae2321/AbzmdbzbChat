@@ -78,6 +78,25 @@ class AppControllerWorkspaceTest {
             assertEquals("default", controller.activeWorkspaceId())
             assertEquals(defaultConv.id, controller.activeConversation().id)
             assertEquals(defaultDir, controller.effectiveWorkspaceDir())
+
+            // 重命名工作区
+            assertTrue(controller.renameWorkspace(ws.id, "演示工作区"))
+            assertEquals("演示工作区", controller.workspaces().first { it.id == ws.id }.name)
+            assertTrue(!controller.renameWorkspace(ws.id, "   "))
+
+            // 移动会话到另一个工作区
+            assertTrue(controller.moveConversationToWorkspace(defaultConv.id, ws.id))
+            assertTrue(controller.conversationsInWorkspace(ws.id).any { it.id == defaultConv.id })
+            assertTrue(!controller.moveConversationToWorkspace(defaultConv.id, ws.id))
+
+            // 删除工作区：其中会话回到默认工作区、活动工作区回默认，默认工作区不可删
+            controller.selectWorkspace(ws.id)
+            assertTrue(controller.deleteWorkspace(ws.id))
+            assertTrue(controller.workspaces().none { it.id == ws.id })
+            assertTrue(controller.conversationsInWorkspace("default").any { it.id == defaultConv.id })
+            assertEquals("default", controller.activeWorkspaceId())
+            assertEquals(defaultDir, controller.effectiveWorkspaceDir())
+            assertTrue(!controller.deleteWorkspace("default"))
         } finally {
             scope.cancel()
             System.setProperty("user.home", oldHome)
