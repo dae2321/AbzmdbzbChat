@@ -12,11 +12,14 @@ import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.mcp.McpRuntime
 import com.abzmdbzb.chat.core.mcp.createMcpRuntime
 import com.abzmdbzb.chat.core.model.AgentAccessMode
+import com.abzmdbzb.chat.core.model.AgentConfig
 import com.abzmdbzb.chat.core.model.AppSettings
+import com.abzmdbzb.chat.core.model.DEFAULT_AGENTS
 import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_ID
 import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_NAME
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.model.WorkspaceConfig
+import com.abzmdbzb.chat.core.model.ensureAgents
 import com.abzmdbzb.chat.core.model.ensureWorkspaces
 import com.abzmdbzb.chat.core.model.workspaceNameFromPath
 import com.abzmdbzb.chat.core.model.McpServerConfig
@@ -134,7 +137,7 @@ class AppController(private val scope: CoroutineScope) {
 
     private fun loadConfig(): GatewayConfig {
         val loaded = configStore.load()
-        val settings = ensureWorkspaces(loaded.settings, defaultWorkspaceDir())
+        val settings = ensureAgents(ensureWorkspaces(loaded.settings, defaultWorkspaceDir()))
         if (settings == loaded.settings) return loaded
         val updated = loaded.copy(settings = settings)
         configStore.save(updated)
@@ -214,7 +217,72 @@ class AppController(private val scope: CoroutineScope) {
     }
 
     fun conversationsInWorkspace(workspaceId: String): List<Conversation> =
-        store.conversations.filter { workspaceFor(it).id == workspaceId }
+        store.conversations.filter { !it.archived && workspaceFor(it).id == workspaceId }
+
+fun archivedConversations(): List<Conversation> =
+        store.conversations.filter { it.archived }.sortedByDescending { it.updatedAt }
+
+    // ------------------------------------------------------------------
+    // 智能体
+    // ------------------------------------------------------------------
+
+    fun agents(): List<AgentConfig> = config.settings.agents.ifEmpty { DEFAULT_AGENTS }
+
+    fun activeAgent(): AgentConfig {
+        val list = agents()
+        return list.firstOrNull { it.id == config.settings.activeAgentId } ?: list.first()
+    }
+
+    /** 会话绑定的智能体：优先使用会话自身绑定的 ID，失效时回落到当前默认智能体。 */
+    fun agentForConversation(conv: Conversation): AgentConfig {
+        val list = agents()
+        return list.firstOrNull { it.id == conv.agentId } ?: activeAgent()
+    }
+
+    /** 切换当前会话使用的智能体，同时记为后续新对话的默认智能体。 */
+    fun selectAgentForActiveConversation(agentId: String) {
+        val agent = agents().firstOrNull { it.id == agentId } ?: return
+        if (config.settings.activeAgentId != agent.id) {
+            updateSettings(config.settings.copy(activeAgentId = agent.id))
+        }
+        val conv = activeConversation()
+        if (conv.agentId != agent.id) {
+            store = store.copy(conversations = store.conversations.map {
+                if (it.id == conv.id) it.copy(agentId = agent.id, updatedAt = nowMillis()) else it
+            })
+            conversationStore.save(store)
+        }
+    }
+
+    fun upsertAgent(agent: AgentConfig): Boolean {
+        val clean = agent.copy(name = agent.name.trim())
+        if (clean.name.isEmpty()) return false
+        val list = agents()
+        val exists = list.any { it.id == clean.id }
+        val next = if (exists) list.map { if (it.id == clean.id) clean else it } else list + clean
+        val active = config.settings.activeAgentId.takeIf { id -> next.any { it.id == id } } ?: clean.id
+        updateSettings(config.settings.copy(agents = next, activeAgentId = if (exists) active else clean.id))
+        return true
+    }
+
+    fun deleteAgent(id: String): Boolean {
+        val list = agents()
+        if (list.size <= 1 || list.none { it.id == id }) return false
+        val next = list.filterNot { it.id == id }
+        val fallbackId = next.first().id
+        updateSettings(
+            config.settings.copy(
+                agents = next,
+                activeAgentId = if (config.settings.activeAgentId == id) fallbackId else config.settings.activeAgentId,
+            ),
+        )
+        val bound = store.conversations.map { if (it.agentId == id) it.copy(agentId = fallbackId) else it }
+        if (bound != store.conversations) {
+            store = store.copy(conversations = bound)
+            conversationStore.save(store)
+        }
+        return true
+    }
 
     private fun syncActiveWorkspaceWithConversation(conv: Conversation) {
         val ws = workspaceFor(conv)
@@ -458,9 +526,37 @@ class AppController(private val scope: CoroutineScope) {
     fun newConversation(workspaceId: String = activeWorkspaceId()) {
         if (generatingMessageId != null) stopGeneration()
         val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
-        val c = Conversation(model = selectedModel, workspaceId = targetWorkspaceId)
+        val agent = activeAgent()
+        val c = Conversation(
+            model = agent.model.ifBlank { selectedModel },
+            workspaceId = targetWorkspaceId,
+            agentId = agent.id,
+        )
         store = store.copy(conversations = listOf(c) + store.conversations, activeId = c.id)
         conversationStore.save(store)
+    }
+
+    /** 归档 / 取消归档会话；归档当前会话后自动切到同工作区的下一个未归档会话。 */
+    fun archiveConversation(id: String, archived: Boolean = true) {
+        val conv = store.conversations.firstOrNull { it.id == id } ?: return
+        if (conv.archived == archived) return
+        if (archived && generatingConversationId == id && generatingMessageId != null) stopGeneration()
+        val updated = conv.copy(archived = archived, updatedAt = nowMillis())
+        var nextActive = store.activeId
+        var list = store.conversations.map { if (it.id == id) updated else it }
+        if (archived && store.activeId == id) {
+            val wsId = workspaceFor(conv).id
+            val next = list.firstOrNull { !it.archived && workspaceFor(it).id == wsId }
+                ?: list.firstOrNull { !it.archived }
+                ?: Conversation(model = selectedModel, workspaceId = wsId, agentId = activeAgent().id)
+            if (list.none { it.id == next.id }) list = listOf(next) + list
+            nextActive = next.id
+        } else if (!archived && store.activeId == id) {
+            nextActive = id
+        }
+        store = store.copy(conversations = list, activeId = nextActive)
+        conversationStore.save(store)
+        if (archived && store.activeId != id) syncActiveWorkspaceWithConversation(activeConversation())
     }
 
     fun selectConversation(id: String) {
@@ -479,14 +575,19 @@ class AppController(private val scope: CoroutineScope) {
         val fallbackWorkspaceId = deleted?.let { workspaceFor(it).id } ?: activeWorkspaceId()
         val remaining = store.conversations.filterNot { it.id == id }.let {
             if (it.isEmpty()) {
-                listOf(Conversation(model = selectedModel, workspaceId = fallbackWorkspaceId))
+                listOf(Conversation(model = selectedModel, workspaceId = fallbackWorkspaceId, agentId = activeAgent().id))
             } else {
                 it
             }
         }
+        val nextActive = if (activeDeleted) {
+            remaining.firstOrNull { !it.archived && workspaceFor(it).id == fallbackWorkspaceId }?.id
+                ?: remaining.firstOrNull { !it.archived }?.id
+                ?: remaining.first().id
+        } else store.activeId
         store = store.copy(
             conversations = remaining,
-            activeId = if (activeDeleted) remaining.first().id else store.activeId,
+            activeId = nextActive,
         )
         conversationStore.save(store)
         if (activeDeleted) syncActiveWorkspaceWithConversation(activeConversation())
@@ -527,12 +628,18 @@ class AppController(private val scope: CoroutineScope) {
     fun sendMessage(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() || generatingMessageId != null) return
-        val cfg = config
+        val baseCfg = config
         if (gatewayState == GatewayConnectionState.OFFLINE) {
             notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」配置服务端地址"}"
             return
         }
-        val model = selectedModel.trim()
+        val conv = activeConversation()
+        val agent = agentForConversation(conv)
+        // 智能体提示词优先，其后追加用户自定义系统提示词
+        val mergedPrompt = listOf(agent.systemPrompt.trim(), baseCfg.settings.systemPrompt.trim())
+            .filter { it.isNotEmpty() }.joinToString("\n\n")
+        val cfg = baseCfg.copy(settings = baseCfg.settings.copy(systemPrompt = mergedPrompt))
+        val model = agent.model.trim().ifBlank { selectedModel.trim() }
         if (model.isEmpty()) {
             notice = if (remoteModels.isEmpty()) "网关暂无可用模型：请先在服务端配置渠道与密钥" else "请先选择模型"
             return
@@ -545,7 +652,6 @@ class AppController(private val scope: CoroutineScope) {
         }
         val backend: ChatBackend = remoteGateway
 
-        val conv = activeConversation()
         val userMsg = ChatMessage(role = Role.USER, content = text)
         val isFirstUser = conv.messages.none { it.role == Role.USER }
         val title = if (isFirstUser) text.replace("\n", " ").take(24) else conv.title
@@ -562,7 +668,7 @@ class AppController(private val scope: CoroutineScope) {
         }
 
         if (useAgent) {
-            val updated = conv.copy(messages = conv.messages + userMsg, updatedAt = nowMillis(), model = model, title = title)
+            val updated = conv.copy(messages = conv.messages + userMsg, updatedAt = nowMillis(), model = model, title = title, agentId = agent.id)
             store = store.copy(
                 conversations = store.conversations.map { if (it.id == conv.id) updated else it },
                 activeId = conv.id,
@@ -602,6 +708,7 @@ class AppController(private val scope: CoroutineScope) {
             messages = conv.messages + userMsg + assistantMsg,
             updatedAt = nowMillis(),
             model = model,
+            agentId = agent.id,
         )
         store = store.copy(
             conversations = store.conversations.map { if (it.id == conv.id) updated else it },

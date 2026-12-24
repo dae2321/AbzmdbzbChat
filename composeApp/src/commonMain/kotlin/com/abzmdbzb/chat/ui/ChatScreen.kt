@@ -57,6 +57,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -111,15 +112,29 @@ fun ChatScreen(controller: AppController) {
 private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
     val colors = MaterialTheme.colorScheme
     var draft by remember(conv.id) { mutableStateOf("") }
+    var terminalOpen by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxSize().background(colors.background)) {
         Box(Modifier.width(288.dp).fillMaxHeight().background(colors.surfaceContainerLow)) {
             SidebarContent(controller)
         }
         Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
         Column(Modifier.weight(1f).fillMaxHeight().background(colors.background)) {
-            DesktopTopBar(controller, conv)
+            DesktopTopBar(controller, conv, terminalOpen) { terminalOpen = !terminalOpen }
             NoticeBar(controller.notice) { controller.notice = null }
             MessageList(controller, conv, Modifier.weight(1f), onSuggestion = { draft = it })
+            AnimatedVisibility(
+                visible = terminalOpen,
+                enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+            ) {
+                key(controller.effectiveWorkspaceDir()) {
+                    TerminalPanel(
+                        controller = controller,
+                        workingDir = controller.effectiveWorkspaceDir(),
+                        onClose = { terminalOpen = false },
+                    )
+                }
+            }
             DesktopComposer(controller, controller.generatingConversationId == conv.id, draft, { draft = it })
         }
     }
@@ -182,6 +197,8 @@ private fun SidebarContent(controller: AppController, onClose: (() -> Unit)? = n
     var renameWorkspace by remember { mutableStateOf<WorkspaceConfig?>(null) }
     var deleteWorkspace by remember { mutableStateOf<WorkspaceConfig?>(null) }
     var moveConv by remember { mutableStateOf<Conversation?>(null) }
+    var renameConv by remember { mutableStateOf<Conversation?>(null) }
+    var archivedExpanded by remember { mutableStateOf(false) }
     val activeConvId = controller.store.activeId
 
     Column(Modifier.fillMaxHeight()) {
@@ -266,15 +283,63 @@ private fun SidebarContent(controller: AppController, onClose: (() -> Unit)? = n
                             conv = c,
                             active = c.id == activeConvId,
                             onOpen = {
-                                controller.selectWorkspace(ws.id)
                                 controller.selectConversation(c.id)
                                 onClose?.invoke()
                             },
+                            onRename = { renameConv = c },
                             onMove = { moveConv = c },
                         )
                     }
                 }
                 Spacer(Modifier.height(4.dp))
+            }
+
+            // 已归档会话
+            val archived = controller.archivedConversations()
+            if (archived.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                val archivedHeaderInteraction = remember { MutableInteractionSource() }
+                val archivedHeaderHovered by archivedHeaderInteraction.collectIsHoveredAsState()
+                val archivedHeaderBg by animateColorAsState(
+                    if (archivedHeaderHovered) colors.surfaceContainerHigh.copy(alpha = 0.6f) else Color.Transparent,
+                    tween(140), label = "archived_header_bg",
+                )
+                val archiveArrow by animateFloatAsState(
+                    if (archivedExpanded) 0f else -90f,
+                    spring(dampingRatio = 0.82f, stiffness = 520f), label = "archive_arrow",
+                )
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(archivedHeaderBg)
+                        .hoverable(archivedHeaderInteraction)
+                        .clickable(interactionSource = archivedHeaderInteraction, indication = null) {
+                            archivedExpanded = !archivedExpanded
+                        }.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        AppIcons.Expand, null,
+                        Modifier.size(15.dp).rotate(archiveArrow),
+                        tint = colors.onSurfaceVariant.copy(alpha = 0.8f),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("已归档", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant.copy(alpha = 0.85f), modifier = Modifier.weight(1f))
+                    Text("${archived.size}", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.65f))
+                }
+                if (archivedExpanded) {
+                    archived.forEach { c ->
+                        ConversationRow(
+                            controller = controller,
+                            conv = c,
+                            active = c.id == activeConvId,
+                            onOpen = {
+                                controller.selectConversation(c.id)
+                                onClose?.invoke()
+                            },
+                            onRename = { renameConv = c },
+                            onMove = { moveConv = c },
+                        )
+                    }
+                }
             }
         }
 
@@ -367,6 +432,19 @@ private fun SidebarContent(controller: AppController, onClose: (() -> Unit)? = n
     }
     moveConv?.let { conv ->
         MoveConversationDialog(controller, conv) { moveConv = null }
+    }
+    renameConv?.let { c ->
+        TextInputDialog(
+            title = "重命名对话",
+            initial = c.title,
+            placeholder = "对话名称",
+            confirmLabel = "保存",
+            onDismiss = { renameConv = null },
+            onConfirm = { name ->
+                controller.renameConversation(c.id, name)
+                renameConv = null
+            },
+        )
     }
 }
 
@@ -461,6 +539,7 @@ private fun ConversationRow(
     conv: Conversation,
     active: Boolean,
     onOpen: () -> Unit,
+    onRename: () -> Unit,
     onMove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -500,7 +579,21 @@ private fun ConversationRow(
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("移动到工作区…", fontSize = 13.sp) }, onClick = { menu = false; onMove() })
+            DropdownMenuItem(text = { Text("重命名", fontSize = 13.sp) }, onClick = { menu = false; onRename() })
+            if (conv.archived) {
+                DropdownMenuItem(text = { Text("取消归档", fontSize = 13.sp) }, onClick = {
+                    menu = false
+                    controller.archiveConversation(conv.id, archived = false)
+                    controller.notice = "已取消归档「${conv.title}」"
+                })
+            } else {
+                DropdownMenuItem(text = { Text("移动到工作区…", fontSize = 13.sp) }, onClick = { menu = false; onMove() })
+                DropdownMenuItem(text = { Text("归档对话", fontSize = 13.sp) }, onClick = {
+                    menu = false
+                    controller.archiveConversation(conv.id, archived = true)
+                    controller.notice = "已归档「${conv.title}」"
+                })
+            }
             DropdownMenuItem(text = { Text("删除会话", fontSize = 13.sp, color = colors.error) }, onClick = {
                 menu = false
                 controller.deleteConversation(conv.id)
@@ -510,19 +603,45 @@ private fun ConversationRow(
 }
 
 @Composable
-private fun DesktopTopBar(controller: AppController, conv: Conversation) {
+private fun DesktopTopBar(
+    controller: AppController,
+    conv: Conversation,
+    terminalOpen: Boolean,
+    onToggleTerminal: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     var showPicker by remember { mutableStateOf(false) }
+    var renaming by remember(conv.id) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().padding(start = 28.dp, end = 18.dp, top = 14.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(conv.title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                conv.title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { renaming = true },
+            )
             Spacer(Modifier.height(3.dp))
-            Text(controller.activeWorkspace().name, fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f))
+            val wsName = controller.activeWorkspace().name
+            if (conv.archived) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("$wsName · 已归档", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "取消归档", fontSize = 10.5.sp, color = colors.primary,
+                        modifier = Modifier.clickable {
+                            controller.archiveConversation(conv.id, archived = false)
+                            controller.notice = "已取消归档「${conv.title}」"
+                        },
+                    )
+                }
+            } else {
+                Text(wsName, fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f))
+            }
         }
+        ToolbarAction("终端", active = terminalOpen, onClick = onToggleTerminal)
+        Spacer(Modifier.width(2.dp))
         ToolbarControl(expanded = showPicker, onClick = { showPicker = true }) {
             Text(
                 controller.selectedModel.ifBlank { "未选择模型" },
@@ -554,6 +673,44 @@ private fun DesktopTopBar(controller: AppController, conv: Conversation) {
         }
     }
     if (showPicker) ModelPickerDialog(controller) { showPicker = false }
+    if (renaming) {
+        TextInputDialog(
+            title = "重命名对话",
+            initial = conv.title,
+            placeholder = "对话名称",
+            confirmLabel = "保存",
+            onDismiss = { renaming = false },
+            onConfirm = { name ->
+                controller.renameConversation(conv.id, name)
+                renaming = false
+            },
+        )
+    }
+}
+
+/** 顶栏无箭头文字按钮（如终端开关），active 时保持底色。 */
+@Composable
+private fun ToolbarAction(label: String, active: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        if (hovered || active) colors.surfaceContainerHigh else Color.Transparent,
+        tween(140), label = "toolbar_action_bg",
+    )
+    Row(
+        Modifier.clip(RoundedCornerShape(8.dp)).background(bg)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label, fontSize = 12.5.sp,
+            color = if (active) colors.onSurface else colors.onSurfaceVariant,
+            fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+        )
+    }
 }
 
 @Composable
@@ -625,11 +782,15 @@ private fun ToolbarControl(
 private fun AgentControl(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
+    val conv = controller.activeConversation()
+    val current = controller.agentForConversation(conv)
+    val agents = controller.agents()
     var menu by remember { mutableStateOf(false) }
     Box {
         ToolbarControl(expanded = menu, onClick = { menu = true }) {
             if (settings.agentEnabled) {
-                Text("Agent", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                Text(current.name, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 130.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(settings.agentAccessMode.label, fontSize = 11.5.sp, color = colors.onSurfaceVariant)
             } else {
@@ -637,6 +798,39 @@ private fun AgentControl(controller: AppController) {
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            agents.forEach { agent ->
+                DropdownMenuItem(
+                    text = {
+                        Column(Modifier.widthIn(max = 240.dp)) {
+                            Text(
+                                agent.name, fontSize = 13.sp,
+                                fontWeight = if (agent.id == current.id) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                            if (agent.description.isNotBlank()) {
+                                Text(agent.description, fontSize = 10.sp, color = colors.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    },
+                    trailingIcon = if (agent.id == current.id) {
+                        { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                    } else null,
+                    onClick = {
+                        menu = false
+                        controller.selectAgentForActiveConversation(agent.id)
+                    },
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
+            DropdownMenuItem(
+                text = { Text("管理智能体…", fontSize = 12.5.sp, color = colors.primary) },
+                onClick = {
+                    menu = false
+                    controller.settingsOpen = true
+                    controller.settingsTab = "agents"
+                },
+            )
+            Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
             DropdownMenuItem(text = { Text(if (settings.agentEnabled) "切换为普通对话" else "启用 Agent 模式", fontSize = 13.sp) },
                 onClick = {
                     menu = false

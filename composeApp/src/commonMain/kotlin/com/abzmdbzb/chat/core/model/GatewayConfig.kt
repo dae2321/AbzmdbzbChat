@@ -54,6 +54,46 @@ data class WorkspaceConfig(
 const val DEFAULT_WORKSPACE_ID = "default"
 const val DEFAULT_WORKSPACE_NAME = "默认工作区"
 
+/** 智能体：可复用的角色设定，绑定到会话后覆盖默认系统提示词与可选的模型选择。 */
+@Serializable
+data class AgentConfig(
+    val id: String = newId("agent"),
+    val name: String = "新智能体",
+    val description: String = "",
+    val systemPrompt: String = "",
+    /** 留空表示跟随当前选择的模型 */
+    val model: String = "",
+)
+
+val DEFAULT_AGENTS: List<AgentConfig> = listOf(
+    AgentConfig(
+        id = "general",
+        name = "通用助手",
+        description = "日常问答、写作与通用任务",
+        systemPrompt = "",
+    ),
+    AgentConfig(
+        id = "coder",
+        name = "代码工程师",
+        description = "阅读项目、直接修改代码并说明改动",
+        systemPrompt = "优先阅读现有项目结构与代码，直接完成修改，并用简洁的中文说明改了哪些文件、做了什么。",
+    ),
+    AgentConfig(
+        id = "researcher",
+        name = "资料研究员",
+        description = "查网页、核对事实并整理结论",
+        systemPrompt = "先用内置浏览器与网页工具查证事实，再给出结构清晰的结论；不确定的信息要明确标注。",
+    ),
+)
+
+/** 补齐智能体配置：首次升级时写入默认智能体，并校正当前选中的智能体 ID。 */
+fun ensureAgents(settings: AppSettings): AppSettings {
+    val list = settings.agents.ifEmpty { DEFAULT_AGENTS }
+    val active = settings.activeAgentId.takeIf { id -> list.any { it.id == id } } ?: list.first().id
+    if (list == settings.agents && active == settings.activeAgentId) return settings
+    return settings.copy(agents = list, activeAgentId = active)
+}
+
 /** 从目录路径取工作区默认名称（取最后一级目录名）。 */
 fun workspaceNameFromPath(path: String): String {
     val trimmed = path.trim().trimEnd('/', '\\')
@@ -98,6 +138,10 @@ data class AppSettings(
     val activeWorkspaceId: String = DEFAULT_WORKSPACE_ID,
     /** 当前工作区目录（与选中的工作区 path 保持一致）；Agent 工具的相对路径基于此解析 */
     val workspaceDir: String = "",
+    /** 智能体列表；为空时自动使用默认智能体 */
+    val agents: List<AgentConfig> = emptyList(),
+    /** 当前选中的智能体 ID */
+    val activeAgentId: String = "",
     /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */
     val skillsDir: String = "",
     /** 远程网关服务端地址（客户端只通过该 API 对话，不再内置网关） */

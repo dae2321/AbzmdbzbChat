@@ -58,6 +58,8 @@ private data class SettingsTabDef(val id: String, val title: String, val icon: a
 private val settingsTabs = listOf(
     SettingsTabDef("connection", "连接网关", AppIcons.Bolt),
     SettingsTabDef("general", "通用", AppIcons.Tune),
+    SettingsTabDef("agents", "智能体", AppIcons.Chat),
+    SettingsTabDef("instructions", "指令", AppIcons.Edit),
     SettingsTabDef("mcp", "MCP", AppIcons.Folder),
     SettingsTabDef("skills", "Skill", AppIcons.Spark),
     SettingsTabDef("plugins", "插件", AppIcons.More),
@@ -228,6 +230,8 @@ private fun SettingsTabContent(tab: String, controller: AppController) {
     when (tab) {
         "connection" -> ConnectionTab(controller)
         "general" -> GeneralSettingsTab(controller)
+        "agents" -> AgentsTab(controller)
+        "instructions" -> InstructionsTab(controller)
         "mcp" -> McpTab(controller)
         "skills" -> SkillsTab(controller)
         "plugins" -> PluginsTab(controller)
