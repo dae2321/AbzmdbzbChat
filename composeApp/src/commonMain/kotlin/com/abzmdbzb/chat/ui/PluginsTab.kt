@@ -57,7 +57,7 @@ private fun pluginTitle(id: String): String = when (id) {
     "ui.pages" -> "页面注册表"
     "ui.chat" -> "对话页面"
     "ui.admin" -> "网关后台页面"
-    "ui.admin.plugins" -> "插件管理页"
+    "ui.admin.plugins" -> "设置与扩展页面（MCP / Skill / 插件）"
     else -> id
 }
 

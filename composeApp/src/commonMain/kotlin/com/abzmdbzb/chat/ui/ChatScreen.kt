@@ -1048,13 +1048,35 @@ private fun ConversationDrawer(controller: AppController, close: () -> Unit) {
                 }
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant))
+            // 设置入口（通用 / MCP / Skill / 插件）
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        controller.adminOpen = false
+                        controller.settingsOpen = true
+                        close()
+                    }
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(AppIcons.Settings, null, Modifier.size(19.dp), tint = colors.primary)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("设置", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                    Text("通用 · MCP · Skill · 插件", fontSize = 11.sp, color = colors.onSurfaceVariant)
+                }
+                Icon(AppIcons.Expand, null, Modifier.size(18.dp).rotate(-90f), tint = colors.onSurfaceVariant)
+            }
             // 网关后台入口
             Row(
                 Modifier.fillMaxWidth()
-                    .padding(vertical = 10.dp)
+                    .padding(vertical = 8.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(colors.surfaceContainerHigh)
                     .clickable {
+                        controller.settingsOpen = false
                         controller.adminOpen = true
                         close()
                     }
@@ -1313,7 +1335,33 @@ private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modif
         Row(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable { controller.adminOpen = true }
+                .clickable {
+                    controller.adminOpen = false
+                    controller.settingsOpen = true
+                }
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(AppIcons.Settings, null, Modifier.size(18.dp), tint = colors.primary)
+            Spacer(Modifier.width(9.dp))
+            Column(Modifier.weight(1f)) {
+                Text("设置", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                Text("通用 · MCP · Skill · 插件", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+            }
+            Icon(
+                AppIcons.Expand,
+                null,
+                Modifier.size(17.dp).rotate(-90f),
+                tint = colors.onSurfaceVariant,
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable {
+                    controller.settingsOpen = false
+                    controller.adminOpen = true
+                }
                 .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

@@ -46,9 +46,9 @@ class PluginManagerTest {
             assertEquals(expectedTools, tools)
 
             val pages = (manager.kernel.root.get("ui.pages") as PageRegistry).rootPages.map { it.id }
-            assertEquals(listOf("chat", "admin"), pages)
+            assertEquals(listOf("chat", "admin", "settings"), pages)
             val adminTabs = (manager.kernel.root.get("ui.pages") as PageRegistry).adminTabs.map { it.id }
-            assertEquals(listOf("plugins"), adminTabs)
+            assertEquals(emptyList(), adminTabs)
         } finally {
             deleteFile(path)
         }

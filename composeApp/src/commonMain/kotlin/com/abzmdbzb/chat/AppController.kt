@@ -96,6 +96,8 @@ class AppController(private val scope: CoroutineScope) {
     var selectedModel by mutableStateOf(config.defaultModel)
         private set
     var adminOpen by mutableStateOf(false)
+    var settingsOpen by mutableStateOf(false)
+    var settingsTab by mutableStateOf("general")
     var generatingConversationId by mutableStateOf<String?>(null)
         private set
     var generatingMessageId by mutableStateOf<String?>(null)
@@ -884,6 +886,9 @@ class AppController(private val scope: CoroutineScope) {
             ticker++
             if (adminOpen && rootPages().none { it.id == "admin" }) {
                 adminOpen = false
+            }
+            if (settingsOpen && rootPages().none { it.id == "settings" }) {
+                settingsOpen = false
             }
             // 插件重载后工具注册表会重建，若 MCP 工具丢失则自动重新连接
             if (isDesktopPlatform && config.mcpServers.any { it.enabled } &&

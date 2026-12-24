@@ -99,7 +99,6 @@ fun AdminScreen(controller: AppController) {
         "keys" to "密钥池",
         "algorithms" to "算法",
         "logs" to "日志",
-        "settings" to "设置",
     )
     val pluginTabs = controller.adminTabs()
     val allTabs = baseTabs + pluginTabs.mapIndexed { i, t -> "plugin:$i" to t.title }
@@ -179,9 +178,8 @@ private fun DesktopAdminScreen(
     val colors = MaterialTheme.colorScheme
     var tab by remember { mutableStateOf("overview") }
     val pluginTabs = controller.adminTabs()
-    // 桌面端追加 Agent 能力页：MCP 与 Skill
-    val allTabs = baseTabs + listOf("mcp" to "MCP", "skills" to "Skill") +
-        pluginTabs.mapIndexed { i, t -> "plugin:$i" to t.title }
+    // 设置页（通用 / MCP / Skill / 插件）已独立为顶层页面，网关后台只保留网关相关页签
+    val allTabs = baseTabs + pluginTabs.mapIndexed { i, t -> "plugin:$i" to t.title }
     val safeTab = if (allTabs.any { it.first == tab }) tab else allTabs.first().first
     Row(Modifier.fillMaxSize().background(colors.background)) {
         Column(
@@ -268,9 +266,6 @@ private fun AdminTabContent(
         "keys" -> KeyPoolTab(controller, buckets, controller.engine.allKeyRefs(controller.config))
         "algorithms" -> AlgorithmsTab(overview.algorithms)
         "logs" -> LogsTab(logs)
-        "settings" -> SettingsTab(controller)
-        "mcp" -> McpTab(controller)
-        "skills" -> SkillsTab(controller)
         else -> if (tabId.startsWith("plugin:")) {
             val index = tabId.removePrefix("plugin:").toIntOrNull() ?: -1
             pluginTabs.getOrNull(index)?.content?.invoke(controller)
@@ -873,8 +868,9 @@ private fun LogsTab(logs: List<DispatchLogEntry>) {
     }
 }
 
+/** 通用设置（位于独立「设置」页）：外观、Agent 模式、工作区目录、流式续传、失败重试、系统提示词、上游备份导入与调度状态。 */
 @Composable
-private fun SettingsTab(controller: AppController) {
+fun GeneralSettingsTab(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
     var prompt by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }

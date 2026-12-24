@@ -45,6 +45,7 @@ fun App() {
             val pages = remember(controller.ticker) { controller.rootPages() }
             val target = when {
                 controller.adminOpen && pages.any { it.id == "admin" } -> "admin"
+                controller.settingsOpen && pages.any { it.id == "settings" } -> "settings"
                 pages.any { it.id == "chat" } -> "chat"
                 pages.isNotEmpty() -> pages.first().id
                 else -> "__missing__"
