@@ -17,10 +17,13 @@ object ContextCompactor {
 
     fun estimateChars(messages: List<ChatMessage>): Int = messages.sumOf { estimateOne(it) }
 
-    private fun estimateOne(m: ChatMessage): Int =
-        m.content.length + m.attachmentContext.length + m.attachments.size * 80 +
-            m.reasoning.length + m.toolArgs.length + m.toolName.length + 80 +
+    private fun estimateOne(m: ChatMessage): Int {
+        // 最终回答的思考过程只用于界面展示，不随请求回传；带工具调用的助手消息才携带 reasoning_content。
+        val sentReasoningChars = if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) m.reasoning.length else 0
+        return m.content.length + m.attachmentContext.length + m.attachments.size * 80 +
+            sentReasoningChars + m.toolArgs.length + m.toolName.length + 80 +
             m.toolCalls.sumOf { it.name.length + it.arguments.length + 40 }
+    }
 
     fun compact(messages: List<ChatMessage>, budgetChars: Int): Result {
         val before = estimateChars(messages)
@@ -47,10 +50,17 @@ object ContextCompactor {
             val dropGroup = groups.removeAt(0)
             dropped += dropGroup.size
         }
-        // 只剩当前轮仍超预算时，进一步压缩当前轮里的工具结果、思考内容与长文本
+        // 只剩当前轮仍超预算时，分两级压缩当前轮里的工具结果、思考内容与长文本
         if (estimateChars(currentClipped) > budget - SUMMARY_RESERVE) {
             currentClipped = currentClipped.map { m ->
-                val c = clipCurrent(m)
+                val c = clipCurrent(m, toolMax = 3000, assistantMax = 4000, userMax = 8000, attachmentMax = 12000, reasoningMax = 1500)
+                if (c !== m) clipped = true
+                c
+            }
+        }
+        if (estimateChars(currentClipped) + SUMMARY_RESERVE > budget) {
+            currentClipped = currentClipped.map { m ->
+                val c = clipCurrent(m, toolMax = 1200, assistantMax = 2000, userMax = 4000, attachmentMax = 4000, reasoningMax = 600)
                 if (c !== m) clipped = true
                 c
             }
@@ -58,8 +68,8 @@ object ContextCompactor {
         val summaryText = buildString {
             append("早期对话上下文已自动压缩")
             if (dropped > 0) append("：省略了 $dropped 条更早消息")
-            if (clipped) append("；早期工具输出与思考内容已截断")
-            append("。如需引用被省略的细节，请先重新读取文件或重新执行查询。")
+            if (clipped) append("；部分思考内容、工具输出或长文本已截断")
+            append("。如需引用被省略的细节，请先重新读取文件或重新执行查询，不要凭空补全。")
         }
         val result = ArrayList<ChatMessage>(currentClipped.size + groups.sumOf { it.size } + 1)
         if (dropped > 0 || clipped) {
@@ -103,12 +113,19 @@ object ContextCompactor {
         }
     }
 
-    private fun clipCurrent(m: ChatMessage): ChatMessage = when {
-        m.role == Role.TOOL && m.content.length > 3000 -> m.copy(content = clip(m.content, 3000))
-        m.role == Role.ASSISTANT && m.reasoning.length > 1500 -> m.copy(reasoning = clip(m.reasoning, 1500))
-        m.role == Role.ASSISTANT && m.content.length > 4000 -> m.copy(content = clip(m.content, 4000))
-        m.role == Role.USER && (m.content.length > 8000 || m.attachmentContext.length > 12000) ->
-            m.copy(content = clip(m.content, 8000), attachmentContext = clip(m.attachmentContext, 12000))
+    private fun clipCurrent(
+        m: ChatMessage,
+        toolMax: Int,
+        assistantMax: Int,
+        userMax: Int,
+        attachmentMax: Int,
+        reasoningMax: Int,
+    ): ChatMessage = when {
+        m.role == Role.TOOL && m.content.length > toolMax -> m.copy(content = clip(m.content, toolMax))
+        m.role == Role.ASSISTANT && m.reasoning.length > reasoningMax -> m.copy(reasoning = clip(m.reasoning, reasoningMax))
+        m.role == Role.ASSISTANT && m.content.length > assistantMax -> m.copy(content = clip(m.content, assistantMax))
+        m.role == Role.USER && (m.content.length > userMax || m.attachmentContext.length > attachmentMax) ->
+            m.copy(content = clip(m.content, userMax), attachmentContext = clip(m.attachmentContext, attachmentMax))
         else -> m
     }
 }

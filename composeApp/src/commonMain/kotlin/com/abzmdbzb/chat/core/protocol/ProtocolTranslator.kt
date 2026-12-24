@@ -175,6 +175,12 @@ object ProtocolTranslator {
                                 put("content", modelContent(m))
                             }
                             if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                                // DeepSeek / Kimi / MiniMax 等思考模型在工具调用循环中需要带回 reasoning_content，
+                                // 否则会丢失上一轮的思考状态，表现为工具选择变差或直接报缺少字段。
+                                // OpenAI / Azure 官方接口不接受该扩展字段，对它们保持原始协议。
+                                if (m.reasoning.isNotBlank() && !isOfficialOpenAiHost(provider.baseUrl)) {
+                                    put("reasoning_content", m.reasoning)
+                                }
                                 putJsonArray("tool_calls") {
                                     m.toolCalls.forEach { tc ->
                                         addJsonObject {
@@ -969,6 +975,16 @@ private fun modelContent(m: ChatMessage): String =
     if (m.attachmentContext.isBlank()) m.content
     else if (m.content.isBlank()) m.attachmentContext
     else m.content + "\n\n" + m.attachmentContext
+
+private fun isOfficialOpenAiHost(baseUrl: String): Boolean {
+    val text = baseUrl.trim().lowercase()
+    val host = text.substringAfter("://", text)
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+        .substringBefore(':')
+    return host == "api.openai.com" || host.endsWith(".openai.azure.com") || host.endsWith(".openai.com")
+}
 
 private fun userImageBase64(m: ChatMessage): List<String> =
     if (m.role != Role.USER) emptyList()

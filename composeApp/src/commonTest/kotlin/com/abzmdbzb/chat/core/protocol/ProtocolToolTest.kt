@@ -334,4 +334,36 @@ class ProtocolToolTest {
         assertEquals("""{"expression":"3+4"}""", call.arguments)
         assertFalse(state.finished)
     }
+
+    @Test
+    fun openAiCompatibleThinkingModelsKeepReasoningContentDuringToolLoop() {
+        val withReasoning = listOf(
+            ChatMessage(role = Role.USER, content = "帮我算 1+2"),
+            ChatMessage(
+                role = Role.ASSISTANT,
+                content = "",
+                reasoning = "先调用计算器",
+                toolCalls = listOf(ToolCallItem(id = "call_1", name = "calculator", arguments = """{"expression":"1+2"}""")),
+            ),
+            ChatMessage(role = Role.TOOL, content = "3", toolCallId = "call_1", toolName = "calculator"),
+        )
+        val nim = ProviderConfig(
+            id = "p_nim", name = "NIM", protocol = ProtocolType.OPENAI,
+            baseUrl = "https://integrate.api.nvidia.com/v1", keys = listOf(key),
+        )
+        val nimAssistant = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(nim, key, "kimi-test", withReasoning, tools = listOf(calcTool)).body
+        ).jsonObject.messages()[1].jsonObject
+        assertEquals("先调用计算器", nimAssistant["reasoning_content"]!!.jsonPrimitive.content)
+
+        val officialProvider = ProviderConfig(
+            id = "p_openai", name = "OpenAI", protocol = ProtocolType.OPENAI,
+            baseUrl = "https://api.openai.com/v1", keys = listOf(key),
+        )
+        val official = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(officialProvider, key, "gpt-test", withReasoning, tools = listOf(calcTool)).body
+        ).jsonObject.messages()[1].jsonObject
+        // api.openai.com 不接受该扩展字段
+        assertFalse(official.containsKey("reasoning_content"), official.toString())
+    }
 }

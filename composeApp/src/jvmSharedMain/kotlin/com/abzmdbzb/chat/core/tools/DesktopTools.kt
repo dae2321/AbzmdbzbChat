@@ -63,8 +63,7 @@ object DesktopTools {
     private fun argInt(args: JsonObject, key: String): Int? =
         (args[key] as? JsonPrimitive)?.content?.trim()?.toIntOrNull()
 
-    private fun truncate(text: String, max: Int = MAX_TOOL_OUTPUT): String =
-        if (text.length <= max) text else text.take(max) + "\n…（输出过长，已截断，原长 ${text.length} 字符）"
+    private fun truncate(text: String, max: Int = MAX_TOOL_OUTPUT): String = truncateToolOutput(text, max)
 
     private fun humanSize(bytes: Long): String = when {
         bytes < 1024 -> "$bytes B"

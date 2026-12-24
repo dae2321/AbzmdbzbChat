@@ -8,6 +8,7 @@ import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.chat.MobileChatPolicy
 import com.abzmdbzb.chat.core.agent.AgentRuntime
+import com.abzmdbzb.chat.core.model.AgentModelPolicy
 import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.agent.InstructionsLoader
 import com.abzmdbzb.chat.core.engine.ChatBackend
@@ -1502,17 +1503,12 @@ fun archivedConversations(): List<Conversation> =
         val modelMetaMaxOutput = modelMeta?.maxOutputTokens?.takeIf { it > 0 }
         val modelGeneration = cfg.settings.generationFor(model)
         // 上下文默认不限制（直接使用模型最大上下文）；用户调小时不会超过模型元数据上限
-        val contextWindowTokens = resolveContextWindowTokens(modelGeneration.contextWindowTokens, modelMeta?.contextLength)
-        val agentContextBudgetChars = if (contextWindowTokens > 0) {
-            (contextWindowTokens.toLong() * 3L).coerceIn(4_000L, 12_000_000L).toInt()
-        } else {
-            val modelCtx = modelMeta?.contextLength?.takeIf { it > 0 }
-            if (modelCtx != null) {
-                (modelCtx.toLong() * 3L).coerceIn(4_000L, 12_000_000L).toInt()
-            } else {
-                AgentRuntime.CONTEXT_BUDGET_CHARS
-            }
-        }
+        val configuredContextTokens = resolveContextWindowTokens(modelGeneration.contextWindowTokens, modelMeta?.contextLength)
+        // 未手动限制时按模型元数据取真实上下文；用于 Agent 预算精算和首次历史裁剪
+        val effectiveContextTokens = configuredContextTokens.takeIf { it > 0 }
+            ?: modelMeta?.contextLength?.takeIf { it > 0 }
+            ?: 0
+        val initialInputTokens = ContextWindow.initialInputTokenBudget(effectiveContextTokens, modelMetaMaxOutput)
 
         val attachmentContext = buildAttachmentContext(pastedAttachments)
         val userMsg = ChatMessage(
@@ -1539,7 +1535,7 @@ fun archivedConversations(): List<Conversation> =
                     it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
                 }
             ),
-            contextWindowTokens,
+            initialInputTokens,
         )
 
         if (useAgent) {
@@ -1556,15 +1552,22 @@ fun archivedConversations(): List<Conversation> =
                     val searchContext = if (cfg.settings.webSearchEnabled) buildWebSearchContext(text) else ""
                     val memoryContext = buildMemoryContext(text, updated.id)
                     val attachmentExtra = buildSemanticAttachmentContext(text, pastedAttachments)
-                    val runCfg = appendSystemPrompt(
-                        cfg,
-                        listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
-                    )
-                    val runtime = AgentRuntime(backend, toolRegistry!!, contextBudgetChars = agentContextBudgetChars)
+                    // 搜索/记忆/附件只作为「参考资料」传给 Agent，不混入系统提示词，避免被当成指令或挤压核心规则
+                    val referenceContext = listOf(memoryContext, attachmentExtra, searchContext)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n\n")
+                    // Agent 专用解码与思考策略：默认低温、自动思考档位取中等；用户显式配置不覆盖
+                    val agentSettings = AgentModelPolicy.applyForAgent(cfg.settings, model, modelMeta)
+                    val runCfg = cfg.copy(settings = agentSettings)
+                    val runtime = AgentRuntime(backend, toolRegistry!!, contextTokens = effectiveContextTokens)
                     val skills = if (isDesktopPlatform) {
                         SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
                     } else emptyList()
-                    val run = runtime.run(runCfg, model, history, agentTools, session, skills, accessMode, displayModel, maxOutputTokens = modelMetaMaxOutput)
+                    val run = runtime.run(
+                        runCfg, model, history, agentTools, session, skills, accessMode, displayModel,
+                        maxOutputTokens = modelMetaMaxOutput,
+                        referenceContext = referenceContext,
+                    )
                     if (!run.success && run.error != null) notice = run.error
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id)
@@ -1594,7 +1597,7 @@ fun archivedConversations(): List<Conversation> =
             (plainHistory + userMsg).filterNot {
                 it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
             },
-            contextWindowTokens,
+            initialInputTokens,
         )
         val updated = conv.copy(
             title = title,

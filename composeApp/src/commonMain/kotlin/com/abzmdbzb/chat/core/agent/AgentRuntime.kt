@@ -1,17 +1,18 @@
 package com.abzmdbzb.chat.core.agent
 
+import com.abzmdbzb.chat.core.agent.AgentLoopGuard.Action
+import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.protocol.ChatDelta
 import com.abzmdbzb.chat.core.protocol.ToolSpec
-import com.abzmdbzb.chat.core.skill.SkillCatalog
 import com.abzmdbzb.chat.core.skill.SkillInfo
 import com.abzmdbzb.chat.core.store.nowMillis
-import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.ToolOutput
 import com.abzmdbzb.chat.core.tools.ToolRegistry
+import com.abzmdbzb.chat.core.tools.truncateToolOutput
 import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.FileChange
@@ -93,7 +94,10 @@ class AgentRuntime(
     private val engine: ChatBackend,
     private val registry: ToolRegistry,
     private val maxSteps: Int = MAX_STEPS,
-    private val contextBudgetChars: Int = CONTEXT_BUDGET_CHARS,
+    /** 手动指定字符预算（测试或特殊场景）；<=0 时按 contextTokens 和提示词/工具占用自动计算。 */
+    private val contextBudgetChars: Int = 0,
+    /** 模型有效上下文 token 上限；<=0 表示未知，回退到默认字符预算。 */
+    private val contextTokens: Int = 0,
 ) {
     private data class PreparedCall(
         val call: ToolCallItem,
@@ -119,18 +123,28 @@ class AgentRuntime(
         accessMode: AgentAccessMode = AgentAccessMode.ASK,
         displayModel: String = model,
         maxOutputTokens: Int? = null,
+        referenceContext: String = "",
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
-        val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps)
+        val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps, referenceContext)
+        val toolSchemaChars = specs.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
+        val effectiveBudgetChars = if (contextBudgetChars > 0) {
+            contextBudgetChars
+        } else {
+            ContextWindow.agentMessageBudgetChars(contextTokens, maxOutputTokens, systemPrompt.length, toolSchemaChars)
+                ?: CONTEXT_BUDGET_CHARS
+        }
+        val loopGuard = AgentLoopGuard()
         var toolRuns = 0
         var lastContent = ""
         var lastReasoning = ""
         var anyCompacted = false
+        var emptyFinalRetries = 0
 
         for (step in 1..maxSteps) {
-            // 发送前压缩历史，避免长任务撑爆上下文窗口
-            val compacted = ContextCompactor.compact(llmHistory, contextBudgetChars)
+            // 发送前压缩历史，避免长任务撑爆上下文窗口（预算已扣除输出预留、系统提示词与工具定义占用）
+            val compacted = ContextCompactor.compact(llmHistory, effectiveBudgetChars)
             if (compacted.compacted) {
                 llmHistory.clear()
                 llmHistory.addAll(compacted.messages)
@@ -183,13 +197,37 @@ class AgentRuntime(
             )
             llmHistory.add(assistantMsg)
             if (calls.isEmpty()) {
+                // 个别思考模型偶尔只输出思考过程就结束回合；给一次明确提醒让它补上最终答复，避免界面出现空白回答。
+                if (result.content.isBlank() && emptyFinalRetries < 1 && step < maxSteps) {
+                    emptyFinalRetries++
+                    llmHistory.add(ChatMessage(role = Role.USER, content = "请直接输出给用户的最终答复，不要只输出思考过程。"))
+                    continue
+                }
                 return AgentRunResult(true, result.content, result.reasoning, null, step, toolRuns, anyCompacted)
             }
 
             val prepared = calls.map { prepareCall(it) }
+            val guardDecisions = prepared.map { p ->
+                val signature = if (p.argsError == null) {
+                    AgentLoopGuard.signature(p.call.name, p.argsObj)
+                } else {
+                    "${p.call.name}|raw:${p.call.arguments.trim()}"
+                }
+                loopGuard.check(signature)
+            }
+            val stopDecision = guardDecisions.firstOrNull { it.action == Action.STOP }
+            if (stopDecision != null) {
+                val stopText = stopDecision.message.ifBlank { "检测到重复调用，已停止本轮。" }
+                prepared.forEachIndexed { index, p ->
+                    session.onToolStart(p.call, p.argsObj.toString())
+                    val msg = guardDecisions[index].message.takeIf { guardDecisions[index].action == Action.STOP } ?: stopText
+                    emitToolResult(session, llmHistory, p, ToolRunOutcome(msg, false), 0)
+                }
+                return AgentRunResult(false, lastContent, lastReasoning, stopText, step, toolRuns, anyCompacted)
+            }
 
-            // 同一轮多个只读工具（非 update_plan）并行执行
-            val canRunParallel = prepared.size > 1 && prepared.all {
+            // 同一轮多个只读工具（非 update_plan）并行执行；有重复跳过项时退回顺序处理，便于逐条给出提示
+            val canRunParallel = prepared.size > 1 && guardDecisions.all { it.action == Action.ALLOW } && prepared.all {
                 it.argsError == null && it.tool != null && it.tool.readOnly && it.call.name != "update_plan"
             }
             if (canRunParallel) {
@@ -206,7 +244,7 @@ class AgentRuntime(
                 outputs.forEachIndexed { index, exec ->
                     val p = prepared[index]
                     val outcome = exec.fold(
-                        onSuccess = { out -> ToolRunOutcome(out.text.take(MAX_TOOL_RESULT), true, out.imagesBase64, out.fileChanges) },
+                        onSuccess = { out -> ToolRunOutcome(truncateToolOutput(out.text, MAX_TOOL_RESULT), true, out.imagesBase64, out.fileChanges) },
                         onFailure = { e -> ToolRunOutcome("工具执行失败：${e.message ?: e::class.simpleName ?: "未知错误"}", false) },
                     )
                     toolRuns++
@@ -215,11 +253,14 @@ class AgentRuntime(
                 continue
             }
 
-            for (p in prepared) {
+            for ((index, p) in prepared.withIndex()) {
+                val decision = guardDecisions[index]
                 val argsJson = p.argsObj.toString()
                 session.onToolStart(p.call, argsJson)
                 val started = nowMillis()
-                val outcome: ToolRunOutcome = when {
+                val outcome: ToolRunOutcome = if (decision.action == Action.SKIP) {
+                    ToolRunOutcome(decision.message, false)
+                } else when {
                     p.argsError != null -> ToolRunOutcome(p.argsError, false)
                     p.call.name == "update_plan" -> applyPlanTool(p.argsObj, session)
                     p.tool == null -> ToolRunOutcome(
@@ -231,8 +272,8 @@ class AgentRuntime(
                         false,
                     )
                     accessMode != AgentAccessMode.AUTO && p.tool.requiresApproval -> {
-                        val decision = session.requestApprovalDecision(p.tool, p.argsObj)
-                        if (decision == ApprovalDecision.REJECT) {
+                        val approval = session.requestApprovalDecision(p.tool, p.argsObj)
+                        if (approval == ApprovalDecision.REJECT) {
                             ToolRunOutcome("用户拒绝执行工具 ${p.call.name}，请换一种方式或先向用户说明。", false)
                         } else {
                             executeRegistered(p)
@@ -240,7 +281,13 @@ class AgentRuntime(
                     }
                     else -> executeRegistered(p)
                 }
-                toolRuns++
+                if (decision.action == Action.ALLOW) {
+                    toolRuns++
+                    // 成功的写/改/终端/浏览器等变更操作改变了环境，允许之后重新执行相同命令（例如改完代码再跑测试）
+                    if (outcome.ok && p.tool != null && !p.tool.readOnly && p.call.name != "update_plan") {
+                        loopGuard.onProgress()
+                    }
+                }
                 val elapsed = nowMillis() - started
                 emitToolResult(session, llmHistory, p, outcome, elapsed)
             }
@@ -251,15 +298,23 @@ class AgentRuntime(
     }
 
     private fun prepareCall(call: ToolCallItem): PreparedCall {
-        val parsed = runCatching {
-            Json.parseToJsonElement(call.arguments.ifBlank { "{}" }).jsonObject
-        }
+        val tool = registry.get(call.name)
+        val cleaned = removeTrailingCommas(stripWrappingFence(call.arguments)).ifBlank { "{}" }
+        val parsed = runCatching { Json.parseToJsonElement(cleaned).jsonObject }
         val argsObj = parsed.getOrNull() ?: JsonObject(emptyMap())
+        val error = parsed.exceptionOrNull()?.let {
+            val expected = (tool?.parameters?.get("properties") as? JsonObject)?.keys?.joinToString("、")
+            buildString {
+                append("工具 ${call.name} 的参数不是合法的 JSON 对象：${call.arguments.take(160)}。")
+                if (!expected.isNullOrBlank()) append("期望参数：$expected。")
+                append("请修正参数后重新调用。")
+            }
+        }
         return PreparedCall(
             call = call,
             argsObj = argsObj,
-            argsError = if (parsed.isFailure) "工具参数不是有效的 JSON 对象：${call.arguments.take(200)}" else null,
-            tool = registry.get(call.name),
+            argsError = error,
+            tool = tool,
         )
     }
 
@@ -267,12 +322,48 @@ class AgentRuntime(
         val executedOutput = withContext(Dispatchers.Default) { registry.executeOutput(p.call.name, p.argsObj) }
         return executedOutput.fold(
             onSuccess = { out: ToolOutput ->
-                ToolRunOutcome(out.text.take(MAX_TOOL_RESULT), true, out.imagesBase64, out.fileChanges)
+                ToolRunOutcome(truncateToolOutput(out.text, MAX_TOOL_RESULT), true, out.imagesBase64, out.fileChanges)
             },
             onFailure = { cause ->
                 ToolRunOutcome("工具执行失败：${cause.message ?: cause::class.simpleName ?: "未知错误"}", false)
             },
         )
+    }
+
+    private fun stripWrappingFence(raw: String): String {
+        val t = raw.trim()
+        if (!t.startsWith("```")) return t
+        val firstLineEnd = t.indexOf('\n')
+        val bodyStart = if (firstLineEnd >= 0) firstLineEnd + 1 else 3
+        val bodyEnd = if (t.endsWith("```") && t.length - 3 > bodyStart) t.length - 3 else t.length
+        return t.substring(bodyStart, bodyEnd).trim()
+    }
+
+    /** 修复模型常见的 JSON 尾逗号（只处理字符串外的逗号，不破坏字符串内容）。 */
+    private fun removeTrailingCommas(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var inString = false
+        var escaped = false
+        for (i in raw.indices) {
+            val c = raw[i]
+            if (inString) {
+                sb.append(c)
+                if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') inString = false
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                sb.append(c)
+                continue
+            }
+            if (c == ',') {
+                var j = i + 1
+                while (j < raw.length && raw[j].isWhitespace()) j++
+                if (j < raw.length && (raw[j] == '}' || raw[j] == ']')) continue
+            }
+            sb.append(c)
+        }
+        return sb.toString()
     }
 
     private suspend fun emitToolResult(
@@ -318,7 +409,7 @@ class AgentRuntime(
     }
 
     companion object {
-        const val MAX_STEPS = 20
+        const val MAX_STEPS = 40
         const val CONTEXT_BUDGET_CHARS = 120_000
         private const val MAX_TOOL_RESULT = 16_000
 
@@ -328,59 +419,7 @@ class AgentRuntime(
             skills: List<SkillInfo> = emptyList(),
             accessMode: AgentAccessMode = AgentAccessMode.ASK,
             maxSteps: Int = MAX_STEPS,
-        ): String {
-            val base = config.settings.systemPrompt.trim()
-            val workspace = AgentWorkspace.root.ifBlank { config.settings.workspaceDir.trim() }
-            val instructions = InstructionsLoader.load(workspace, includeGlobal = true)
-            if (tools.isEmpty() && skills.isEmpty() && instructions.isEmpty) return base
-            val toolNames = tools.map { it.name }.toSet()
-            val agent = buildString {
-                append("你是具备工具调用能力的 AI Agent，可以自主使用工具多步完成任务。\n")
-                if (workspace.isNotBlank()) append("当前工作目录：$workspace（文件工具的相对路径基于此目录）。\n")
-                if (tools.isNotEmpty()) {
-                    append("可用工具：")
-                    append(tools.joinToString("、") { it.name })
-                    append("。\n")
-                }
-                append("当前权限模式：${accessMode.label}——${accessMode.description}。\n")
-                val rule = when (accessMode) {
-                    AgentAccessMode.READ_ONLY ->
-                        "需要读取文件、浏览网页、截屏或计算时直接调用只读工具，不要尝试写文件、执行命令、操控鼠标键盘或提交表单；"
-                    AgentAccessMode.AUTO ->
-                        "工具会直接执行，不再弹窗确认，请只做用户明确要求且有把握的操作，避免破坏性命令；"
-                    AgentAccessMode.ASK ->
-                        "写文件、改文件、执行命令、操控电脑（鼠标 / 键盘 / 窗口 / 打开应用）或操作网页（点击 / 输入）前会弹窗请求用户确认，被拒绝时不要重复尝试；"
-                }
-                append(
-                    "使用规则：需要读取文件、执行命令、查网页、操控电脑或浏览器、计算时直接调用工具，不要凭空猜测文件内容或命令输出；" +
-                        "操控桌面或浏览器前先用截图 / 快照确认当前界面，操作后再次截图 / 快照确认结果；" +
-                        "修改文件前先读取相关段落，修改时优先用精确替换而不是整文件覆盖；" +
-                        rule +
-                        "每次工具返回后根据结果决定下一步，最多 $maxSteps 轮；" +
-                        "最终回答要简洁说明做了什么、改了哪些文件、运行了哪些验证以及结果，不要只给笼统结论。"
-                )
-                if ("update_plan" in toolNames) {
-                    append(
-                        "\n计划规则：预计需要 3 步以上、改多个文件或运行命令的复杂任务，先调用 update_plan 列出 3-6 个可验证的步骤；" +
-                            "推进时把当前步骤标为 in_progress，完成后标为 completed，同一时间只保留一个 in_progress；简单问答不要调用。"
-                    )
-                }
-                if ("terminal_run" in toolNames) {
-                    append(
-                        "\n终端规则：需要连续执行多条命令、跑构建/测试或依赖 cd 与已启动服务等会话状态时优先用 terminal_run（保留终端状态）；" +
-                            "一次性简单命令可用 run_command。修改代码后应尽量运行相关构建或测试验证，失败时根据输出定位并重试。"
-                    )
-                }
-                val skillIndex = SkillCatalog.indexPrompt(skills)
-                if (skillIndex.isNotBlank()) {
-                    append("\n\n").append(skillIndex)
-                }
-                if (!instructions.isEmpty) {
-                    append("\n\n项目指令（来自 AGENTS.md / CLAUDE.md，必须遵守）：\n")
-                    append(instructions.text)
-                }
-            }
-            return if (base.isEmpty()) agent else "$base\n\n$agent"
-        }
+            referenceContext: String = "",
+        ): String = AgentPrompt.build(config, tools, skills, accessMode, maxSteps, referenceContext)
     }
 }
