@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -82,6 +83,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +100,7 @@ import androidx.compose.ui.window.Dialog
 import com.abzmdbzb.chat.AppController
 import com.abzmdbzb.chat.PendingToolApproval
 import com.abzmdbzb.chat.core.catalog.ModelValidator
+import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
@@ -106,6 +114,10 @@ import kotlin.math.sin
 
 @Composable
 fun ChatScreen(controller: AppController) {
+    if (isDesktopPlatform) {
+        DesktopChatScreen(controller)
+        return
+    }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val conv = controller.activeConversation()
@@ -310,6 +322,7 @@ private fun MessageItem(
     isGenerating: Boolean,
     isLast: Boolean,
     onRetry: () -> Unit,
+    wide: Boolean = false,
 ) {
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { visible = true }
@@ -319,7 +332,7 @@ private fun MessageItem(
             slideInVertically(spring(dampingRatio = 0.85f, stiffness = 360f)) { it / 8 },
     ) {
         when (message.role) {
-            Role.USER -> UserBubble(message.content)
+            Role.USER -> UserBubble(message.content, if (wide) 520.dp else 300.dp)
             Role.TOOL -> ToolResultCard(message)
             else -> AssistantMessage(message, isGenerating, isLast, onRetry)
         }
@@ -397,13 +410,13 @@ private fun ToolResultCard(message: ChatMessage) {
 }
 
 @Composable
-private fun UserBubble(text: String) {
+private fun UserBubble(text: String, maxWidth: androidx.compose.ui.unit.Dp = 300.dp) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(
             Modifier
-                .widthIn(max = 300.dp)
+                .widthIn(max = maxWidth)
                 .clip(shape)
                 .background(colors.primaryContainer)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -1060,6 +1073,433 @@ private fun ConversationDrawer(controller: AppController, close: () -> Unit) {
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+}
+
+/** Windows / Linux / macOS 桌面布局：左侧会话侧栏 + 右侧宽幅对话区，不再复用手机的单栏抽屉布局。 */
+@Composable
+private fun DesktopChatScreen(controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    val conv = controller.activeConversation()
+    val generating = controller.generatingMessageId != null
+    Row(Modifier.fillMaxSize().background(colors.background)) {
+        DesktopSidebar(controller, Modifier.width(272.dp).fillMaxHeight())
+        Box(Modifier.weight(1f).fillMaxHeight()) {
+            Column(Modifier.fillMaxSize()) {
+                DesktopTopBar(controller, conv)
+                DesktopMessageList(controller, conv, Modifier.weight(1f))
+                DesktopComposer(controller, generating)
+            }
+            NoticePill(
+                notice = controller.notice,
+                onDismiss = { controller.notice = null },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 128.dp),
+            )
+        }
+    }
+    val approval = controller.pendingApproval
+    if (approval != null) {
+        ToolApprovalDialog(approval) { allow -> controller.resolveApproval(allow) }
+    }
+}
+
+@Composable
+private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    var themeMenu by remember { mutableStateOf(false) }
+    val themeMode = controller.config.settings.themeMode
+    val themeLabel = when (themeMode) {
+        "dark" -> "深色"
+        "light" -> "浅色"
+        else -> "跟随系统"
+    }
+    val themeIcon = when (themeMode) {
+        "dark" -> AppIcons.Moon
+        "light" -> AppIcons.Sun
+        else -> AppIcons.Auto
+    }
+    Column(modifier.background(colors.surfaceContainerLow).padding(horizontal = 12.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 6.dp, top = 18.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BrandLogo(Modifier, 30.dp)
+            Spacer(Modifier.width(9.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Abzmdbzb AI", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                Text("桌面端 · 多模型 Agent", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(colors.primaryContainer.copy(alpha = 0.7f))
+                .clickable { controller.newConversation() }
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(AppIcons.NewChat, null, Modifier.size(18.dp), tint = colors.primary)
+            Spacer(Modifier.width(8.dp))
+            Text("新对话", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = colors.primary)
+        }
+        Spacer(Modifier.height(14.dp))
+        Text(
+            "历史会话",
+            fontSize = 11.sp,
+            color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(start = 8.dp, bottom = 6.dp),
+        )
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            items(controller.store.conversations, key = { it.id }) { c ->
+                val active = c.id == controller.store.activeId
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .background(if (active) colors.surfaceContainerHigh else Color.Transparent)
+                        .clickable { controller.selectConversation(c.id) }
+                        .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            c.title,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = colors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(1.dp))
+                        Text(
+                            "${c.messages.size} 条 · ${relativeTime(c.updatedAt)}",
+                            fontSize = 10.5.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = { controller.deleteConversation(c.id) },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(AppIcons.Delete, "删除会话", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp).height(1.dp).background(colors.outlineVariant))
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { controller.adminOpen = true }
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(AppIcons.Tune, null, Modifier.size(18.dp), tint = colors.primary)
+            Spacer(Modifier.width(9.dp))
+            Column(Modifier.weight(1f)) {
+                Text("网关后台", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                Text("渠道 · 密钥池 · 16 算法调度", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+            }
+            Icon(
+                AppIcons.Expand,
+                null,
+                Modifier.size(17.dp).rotate(-90f),
+                tint = colors.onSurfaceVariant,
+            )
+        }
+        Box(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .clickable { themeMenu = true }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(themeIcon, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                    Spacer(Modifier.width(9.dp))
+                    Text("外观：$themeLabel", fontSize = 12.5.sp, color = colors.onSurfaceVariant)
+                }
+                DropdownMenu(
+                    expanded = themeMenu,
+                    onDismissRequest = { themeMenu = false },
+                    containerColor = colors.surfaceContainerHigh,
+                ) {
+                    listOf(
+                        Triple("system", "跟随系统", AppIcons.Auto),
+                        Triple("light", "浅色", AppIcons.Sun),
+                        Triple("dark", "深色", AppIcons.Moon),
+                    ).forEach { (value, label, icon) ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    label,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (themeMode == value) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (themeMode == value) colors.primary else colors.onSurface,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    icon,
+                                    null,
+                                    Modifier.size(18.dp),
+                                    tint = if (themeMode == value) colors.primary else colors.onSurfaceVariant,
+                                )
+                            },
+                            trailingIcon = if (themeMode == value) {
+                                { Icon(AppIcons.Check, null, Modifier.size(16.dp), tint = colors.primary) }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                controller.updateSettings(controller.config.settings.copy(themeMode = value))
+                                themeMenu = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+@Composable
+private fun DesktopTopBar(controller: AppController, conv: Conversation) {
+    val colors = MaterialTheme.colorScheme
+    var showPicker by remember { mutableStateOf(false) }
+    Column {
+        Row(
+            Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                conv.title.ifBlank { "新对话" },
+                modifier = Modifier.weight(1f),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (controller.config.settings.agentEnabled) {
+                Row(
+                    Modifier.clip(RoundedCornerShape(50)).background(colors.primary.copy(alpha = 0.10f))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(colors.primary))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Agent 已开启", fontSize = 11.sp, color = colors.primary)
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.surfaceContainerHigh,
+                onClick = { showPicker = true },
+                modifier = Modifier.widthIn(max = 260.dp),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(colors.primary))
+                    Spacer(Modifier.width(7.dp))
+                    val label = controller.selectedModel.ifBlank { "选择模型" }
+                    Text(
+                        if (label.length > 26) label.take(25) + "…" else label,
+                        fontSize = 12.5.sp,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Icon(AppIcons.Expand, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                }
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant))
+    }
+    if (showPicker) {
+        ModelPickerDialog(controller) { showPicker = false }
+    }
+}
+
+@Composable
+private fun DesktopMessageList(controller: AppController, conv: Conversation, modifier: Modifier = Modifier) {
+    val listState = rememberLazyListState()
+    val last = conv.messages.lastOrNull()
+    LaunchedEffect(conv.id, conv.messages.size, last?.content?.length, last?.reasoning?.length) {
+        if (conv.messages.isNotEmpty()) {
+            listState.scrollToItem(conv.messages.lastIndex)
+        }
+    }
+    if (conv.messages.isEmpty()) {
+        EmptyState(modifier)
+    } else {
+        LazyColumn(
+            state = listState,
+            modifier = modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 32.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            itemsIndexed(conv.messages, key = { _, m -> m.id }) { index, msg ->
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Box(Modifier.widthIn(max = 840.dp).fillMaxWidth()) {
+                        MessageItem(
+                            message = msg,
+                            isGenerating = controller.generatingMessageId == msg.id,
+                            isLast = index == conv.messages.lastIndex,
+                            onRetry = { controller.retryLast() },
+                            wide = true,
+                        )
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(4.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun DesktopComposer(controller: AppController, generating: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    var text by remember { mutableStateOf("") }
+    var showPicker by remember { mutableStateOf(false) }
+    val btnInteraction = remember { MutableInteractionSource() }
+    val textInteraction = remember { MutableInteractionSource() }
+    val pressed by btnInteraction.collectIsPressedAsState()
+    val focused by textInteraction.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 600f),
+        label = "desktopBtnScale",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) colors.primary.copy(alpha = 0.45f) else Color.Transparent,
+        animationSpec = tween(180),
+        label = "desktopInputBorder",
+    )
+    val generatingPulse by rememberInfiniteTransition(label = "desktopPulse").animateFloat(
+        initialValue = 0.86f,
+        targetValue = 1.16f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
+        label = "desktopPulseScale",
+    )
+
+    fun submit() {
+        if (generating) return
+        val t = text.trim()
+        if (t.isEmpty()) return
+        text = ""
+        controller.sendMessage(t)
+    }
+
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 840.dp).fillMaxWidth().padding(horizontal = 32.dp, vertical = 14.dp),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                color = colors.surfaceContainerHigh,
+                border = BorderStroke(1.dp, borderColor),
+            ) {
+                BasicTextField(
+                    value = text,
+                    onValueChange = { if (it.length <= 12000) text = it },
+                    modifier = Modifier.fillMaxWidth()
+                        .onPreviewKeyEvent { event ->
+                            if (event.key == Key.Enter && event.type == KeyEventType.KeyDown && !event.isShiftPressed) {
+                                submit()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    textStyle = TextStyle(color = colors.onSurface, fontSize = 15.sp, lineHeight = 22.sp),
+                    cursorBrush = SolidColor(colors.primary),
+                    maxLines = 8,
+                    interactionSource = textInteraction,
+                    decorationBox = { inner ->
+                        Box {
+                            if (text.isEmpty()) {
+                                Text("给 Abzmdbzb 发送消息", color = colors.onSurfaceVariant, fontSize = 15.sp)
+                            }
+                            inner()
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = colors.surfaceContainerHigh,
+                    onClick = { showPicker = true },
+                    modifier = Modifier.widthIn(max = 260.dp),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(colors.primary))
+                        Spacer(Modifier.width(6.dp))
+                        val label = controller.selectedModel.ifBlank { "选择模型" }
+                        Text(
+                            if (label.length > 22) label.take(21) + "…" else label,
+                            fontSize = 12.5.sp,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Icon(AppIcons.Expand, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "Enter 发送 · Shift+Enter 换行",
+                    fontSize = 11.sp,
+                    color = colors.onSurfaceVariant.copy(alpha = 0.75f),
+                )
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.size(42.dp), contentAlignment = Alignment.Center) {
+                    if (generating) {
+                        Box(
+                            Modifier.size(40.dp).graphicsLayer {
+                                scaleX = generatingPulse
+                                scaleY = generatingPulse
+                            }.clip(CircleShape).border(1.5.dp, colors.primary.copy(alpha = 0.35f), CircleShape),
+                        )
+                    }
+                    val canAct = generating || text.isNotBlank()
+                    Box(
+                        Modifier.size(38.dp)
+                            .graphicsLayer { scaleX = scale; scaleY = scale }
+                            .clip(CircleShape)
+                            .background(if (canAct) colors.primary else colors.surfaceContainerHigh)
+                            .clickable(
+                                enabled = canAct,
+                                interactionSource = btnInteraction,
+                                indication = null,
+                            ) {
+                                if (generating) controller.stopGeneration() else submit()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val tint = if (canAct) colors.onPrimary else colors.onSurfaceVariant
+                        if (generating) {
+                            Icon(AppIcons.Stop, "停止生成", Modifier.size(14.dp), tint = tint)
+                        } else {
+                            Icon(AppIcons.ArrowUp, "发送", Modifier.size(20.dp), tint = tint)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (showPicker) {
+        ModelPickerDialog(controller) { showPicker = false }
     }
 }
 

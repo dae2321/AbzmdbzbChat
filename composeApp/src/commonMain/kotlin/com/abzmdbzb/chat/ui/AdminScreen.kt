@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -62,13 +64,13 @@ import com.abzmdbzb.chat.core.scheduler.KeyRef
 import com.abzmdbzb.chat.core.scheduler.SchedulerOverview
 import com.abzmdbzb.chat.core.scheduler.asScore
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
+import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.ui.theme.AppColors
 import kotlinx.coroutines.delay
 
 @Composable
 fun AdminScreen(controller: AppController) {
-    var tab by remember { mutableIntStateOf(0) }
     PlatformBackHandler(enabled = true) { controller.adminOpen = false }
 
     LaunchedEffect(Unit) {
@@ -88,6 +90,12 @@ fun AdminScreen(controller: AppController) {
     val buckets = remember(tick, controller.config) { controller.engine.scheduler.snapshotBuckets(refs, now) }
     val logs = remember(tick) { controller.engine.scheduler.recentLogs(120) }
 
+    if (isDesktopPlatform) {
+        DesktopAdminScreen(controller, refs, overview, buckets, logs)
+        return
+    }
+
+    var tab by remember { mutableIntStateOf(0) }
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             Row(
@@ -140,17 +148,114 @@ fun AdminScreen(controller: AppController) {
                 }
             }
             Box(Modifier.weight(1f)) {
-                when {
-                    safeTab == 0 -> OverviewTab(controller, overview, buckets)
-                    safeTab == 1 -> ProvidersTab(controller)
-                    safeTab == 2 -> KeyPoolTab(controller, buckets, refs)
-                    safeTab == 3 -> AlgorithmsTab(overview.algorithms)
-                    safeTab == 4 -> LogsTab(logs)
-                    safeTab == 5 -> SettingsTab(controller)
-                    else -> pluginTabs.getOrNull(safeTab - baseTabs.size)?.content?.invoke(controller)
-                }
+                AdminTabContent(safeTab, pluginTabs, controller, overview, buckets, logs)
             }
         }
+    }
+}
+
+/** 桌面后台：左侧纵向导航 + 右侧宽幅内容区，与手机端 Tab 横向滚动布局区分。 */
+@Composable
+private fun DesktopAdminScreen(
+    controller: AppController,
+    refs: List<KeyRef>,
+    overview: SchedulerOverview,
+    buckets: List<BucketSnapshot>,
+    logs: List<DispatchLogEntry>,
+) {
+    val colors = MaterialTheme.colorScheme
+    var tab by remember { mutableIntStateOf(0) }
+    val baseTabs = listOf("总览", "渠道", "密钥池", "算法", "日志", "设置")
+    val pluginTabs = controller.adminTabs()
+    val titles = baseTabs + pluginTabs.map { it.title }
+    val safeTab = tab.coerceIn(0, titles.lastIndex)
+    Row(Modifier.fillMaxSize().background(colors.background)) {
+        Column(
+            Modifier.width(232.dp).fillMaxHeight().background(colors.surfaceContainerLow)
+                .padding(horizontal = 12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { controller.adminOpen = false }, modifier = Modifier.size(34.dp)) {
+                    Icon(AppIcons.Back, contentDescription = "返回对话", tint = colors.onSurface)
+                }
+                Spacer(Modifier.width(4.dp))
+                Text("网关后台", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+            }
+            Text(
+                "内置调度 · 16 算法 · ${refs.size} 个密钥",
+                fontSize = 10.5.sp,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, bottom = 12.dp),
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                titles.forEachIndexed { i, title ->
+                    val active = safeTab == i
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .background(if (active) colors.primaryContainer.copy(alpha = 0.75f) else Color.Transparent)
+                            .clickable { tab = i }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(5.dp).clip(CircleShape)
+                                .background(if (active) colors.primary else colors.outline),
+                        )
+                        Spacer(Modifier.width(9.dp))
+                        Text(
+                            title,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (active) colors.primary else colors.onSurface,
+                        )
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable {
+                        controller.engine.scheduler.tick(refs)
+                        controller.tick()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(AppIcons.Refresh, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                Spacer(Modifier.width(9.dp))
+                Text("刷新数据", fontSize = 12.5.sp, color = colors.onSurfaceVariant)
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
+        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+            Box(Modifier.widthIn(max = 1040.dp).fillMaxSize()) {
+                AdminTabContent(safeTab, pluginTabs, controller, overview, buckets, logs)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdminTabContent(
+    safeTab: Int,
+    pluginTabs: List<AdminTabEntry>,
+    controller: AppController,
+    overview: SchedulerOverview,
+    buckets: List<BucketSnapshot>,
+    logs: List<DispatchLogEntry>,
+) {
+    when {
+        safeTab == 0 -> OverviewTab(controller, overview, buckets)
+        safeTab == 1 -> ProvidersTab(controller)
+        safeTab == 2 -> KeyPoolTab(controller, buckets, controller.engine.allKeyRefs(controller.config))
+        safeTab == 3 -> AlgorithmsTab(overview.algorithms)
+        safeTab == 4 -> LogsTab(logs)
+        safeTab == 5 -> SettingsTab(controller)
+        else -> pluginTabs.getOrNull(safeTab - 6)?.content?.invoke(controller)
     }
 }
 

@@ -2,6 +2,8 @@ package com.abzmdbzb.chat.core.store
 
 import java.io.File
 
+actual val isDesktopPlatform: Boolean = true
+
 actual fun platformDataDir(): String {
     val dir = File(System.getProperty("user.home"), ".abzmdbzb-chat")
     dir.mkdirs()

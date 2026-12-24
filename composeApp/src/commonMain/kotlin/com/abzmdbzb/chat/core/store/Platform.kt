@@ -1,5 +1,8 @@
 package com.abzmdbzb.chat.core.store
 
+/** 是否为桌面端（Windows / Linux / macOS），用于启用桌面布局与窗口尺寸。 */
+expect val isDesktopPlatform: Boolean
+
 /** 应用私有数据目录（Android: filesDir；Desktop: ~/.abzmdbzb-chat）。 */
 expect fun platformDataDir(): String
 

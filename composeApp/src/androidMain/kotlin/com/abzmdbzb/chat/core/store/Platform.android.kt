@@ -3,6 +3,8 @@ package com.abzmdbzb.chat.core.store
 import com.abzmdbzb.chat.AndroidPlatform
 import java.io.File
 
+actual val isDesktopPlatform: Boolean = false
+
 actual fun platformDataDir(): String = AndroidPlatform.filesDir()
 
 actual fun defaultWorkspaceDir(): String {
