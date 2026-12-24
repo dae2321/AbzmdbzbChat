@@ -1,0 +1,23 @@
+package com.abzmdbzb.chat.core.store
+
+import com.abzmdbzb.chat.AndroidPlatform
+import java.io.File
+
+actual fun platformDataDir(): String = AndroidPlatform.filesDir()
+
+actual fun nowMillis(): Long = System.currentTimeMillis()
+
+actual fun readTextFile(path: String): String? {
+    val f = File(path)
+    return if (f.exists()) f.readText(Charsets.UTF_8) else null
+}
+
+actual fun writeTextFile(path: String, content: String) {
+    val f = File(path)
+    f.parentFile?.mkdirs()
+    f.writeText(content, Charsets.UTF_8)
+}
+
+actual fun fileExists(path: String): Boolean = File(path).exists()
+
+actual fun deleteFile(path: String): Boolean = File(path).delete()

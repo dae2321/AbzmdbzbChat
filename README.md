@@ -1,0 +1,71 @@
+# Abzmdbzb AI
+
+基于 Kotlin + Compose Multiplatform 的多模型 AI 对话客户端，支持 Android 与 Windows 桌面端。界面参考 DeepSeek 安卓版（纯白 / 炭黑 + `#4D6BFE` 蓝，支持深色、浅色、跟随系统）。
+
+## 功能
+
+- **AI 对话**：多模型选择、流式输出、Markdown 渲染、会话历史本地持久化、流式断线续传
+- **内置网关**：本地密钥池、多协议转换（OpenAI / Anthropic / Gemini）、Surge 风格调度与重试
+- **管理后台**：服务商与密钥管理、模型目录、网关参数、用量与日志
+- **Cordis 风格微内核**（`core/kernel/Kernel.kt`）
+  - Context / Service 的 provide / inject，按依赖自动启停
+  - Fiber 状态机（loading / active / inactive / error / disposed）
+  - `ctx.effect` 逆序清理、子插件级联卸载、配置热重载与 Schema 校验
+  - 事件总线：`on` / `once` / `emit` / `parallel` / `serial` / `bail` / `waterfall`
+- **插件化**：网关、模型、调度、存储、工具、页面均为插件，持久化在 `plugins.json`
+- **后台「插件」Tab**：查看状态 / 依赖 / 提供服务 / 注册的工具与页面，支持启停、重载和 JSON 配置编辑
+- **内置工具**：`current_time`、`calculator`
+
+## 工程结构
+
+```
+composeApp/src/
+├── commonMain/kotlin/com/abzmdbzb/chat/
+│   ├── App.kt / AppController.kt
+│   ├── core/
+│   │   ├── kernel/Kernel.kt          # Cordis 风格微内核
+│   │   ├── plugin/                   # 核心服务插件 + PluginManager
+│   │   ├── engine/                   # GatewayEngine
+│   │   ├── scheduler/                # SurgeScheduler
+│   │   ├── protocol/                 # 协议转换 + ProtocolAdapter
+│   │   ├── tools/                    # ToolRegistry + 内置工具
+│   │   └── store/                    # 平台存储抽象
+│   └── ui/                           # ChatScreen、AdminScreen、PluginsTab、主题、图标
+├── androidMain/                      # Android 入口与平台实现
+├── desktopMain/                      # Desktop 入口与平台实现
+└── commonTest/                       # 内核 / 插件 / 工具单元测试
+```
+
+## 构建
+
+环境：JDK 17+（推荐 21）、Android SDK（compileSdk 36）。
+
+```bash
+# 运行桌面端
+./gradlew :composeApp:run
+
+# 构建 Windows 可执行目录（输出：composeApp/build/compose/binaries/main/app/AbzmdbzbAI）
+./gradlew :composeApp:createDistributable
+
+# 构建 Android Debug APK（输出：composeApp/build/outputs/apk/debug/composeApp-debug.apk）
+./gradlew :composeApp:assembleDebug
+
+# 运行单元测试
+./gradlew :composeApp:desktopTest
+```
+
+本地配置 `local.properties` 中填写 `sdk.dir=<Android SDK 路径>`（该文件不纳入版本控制）。
+
+## 数据目录
+
+- Windows：`%USERPROFILE%\.abzmdbzb-chat`
+- Android：应用私有目录 `files/`
+
+包含 `gateway_config.json`、`conversations.json`、`plugins.json`。
+
+## 下载
+
+在 [Releases](../../releases) 页面获取：
+
+- `AbzmdbzbAI-1.0.0-windows-x64.zip`：解压后运行 `AbzmdbzbAI/AbzmdbzbAI.exe`
+- `composeApp-debug.apk`：Android 调试安装包

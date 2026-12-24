@@ -1,0 +1,549 @@
+package com.abzmdbzb.chat.core.protocol
+
+import com.abzmdbzb.chat.core.model.KeyConfig
+import com.abzmdbzb.chat.core.model.ProviderConfig
+import com.abzmdbzb.chat.core.model.ProtocolType
+import com.abzmdbzb.chat.model.ChatMessage
+import com.abzmdbzb.chat.model.Role
+import com.abzmdbzb.chat.model.UsageInfo
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+
+/** 内部统一（OpenAI 风格）的流式增量。 */
+data class ChatDelta(
+    val content: String = "",
+    val reasoning: String = "",
+    val finishReason: String? = null,
+    val usage: UsageInfo? = null,
+)
+
+data class BuiltRequest(
+    val url: String,
+    val headers: Map<String, String>,
+    val body: String,
+)
+
+data class SimpleHttpRequest(
+    val url: String,
+    val headers: Map<String, String>,
+)
+
+data class ModelInfo(
+    val id: String,
+    val ownedBy: String = "",
+)
+
+class ProtocolException(message: String) : Exception(message)
+
+/** 一条流内的解析状态（跨行保存）。 */
+class StreamParseState {
+    var sawDone: Boolean = false
+    var finished: Boolean = false
+    var anthropicInputTokens: Int = 0
+}
+
+/**
+ * 多协议转换器：Abzmdbzb 网关 translator.py 的 Kotlin 核心移植。
+ *
+ * 内部统一使用 OpenAI Chat Completions 语义（messages + 流式 delta + usage），
+ * 按上游协议（OpenAI / Anthropic / Gemini / Ollama）转换请求与响应。
+ */
+object ProtocolTranslator {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    private fun trimBase(provider: ProviderConfig): String = provider.baseUrl.trim().trimEnd('/')
+
+    // ------------------------------------------------------------------
+    // 请求构造
+    // ------------------------------------------------------------------
+
+    fun buildChatRequest(
+        provider: ProviderConfig,
+        key: KeyConfig,
+        model: String,
+        messages: List<ChatMessage>,
+        stream: Boolean = true,
+        systemPrompt: String = "",
+        temperature: Float? = null,
+    ): BuiltRequest {
+        val system = buildString {
+            if (systemPrompt.isNotBlank()) append(systemPrompt.trim())
+            messages.filter { it.role == Role.SYSTEM }.forEach {
+                if (isNotEmpty()) append("\n\n")
+                append(it.content)
+            }
+        }
+        val chatMessages = messages.filter { it.role != Role.SYSTEM }
+
+        return when (provider.protocol) {
+            ProtocolType.OPENAI -> {
+                val arr = buildJsonArray {
+                    if (system.isNotBlank()) addJsonObject {
+                        put("role", "system")
+                        put("content", system)
+                    }
+                    chatMessages.forEach { m ->
+                        addJsonObject {
+                            put("role", m.role.openAiName())
+                            put("content", m.content)
+                        }
+                    }
+                }
+                val body = buildJsonObject {
+                    put("model", model)
+                    put("messages", arr)
+                    put("stream", stream)
+                    if (temperature != null) put("temperature", temperature)
+                }.toString()
+                BuiltRequest(
+                    url = "${trimBase(provider)}/chat/completions",
+                    headers = mapOf(
+                        "Content-Type" to "application/json",
+                        "Authorization" to "Bearer ${key.apiKey}",
+                    ),
+                    body = body,
+                )
+            }
+
+            ProtocolType.ANTHROPIC -> {
+                val arr = buildJsonArray {
+                    chatMessages.forEach { m ->
+                        addJsonObject {
+                            put("role", if (m.role == Role.ASSISTANT) "assistant" else "user")
+                            put("content", m.content)
+                        }
+                    }
+                }
+                val body = buildJsonObject {
+                    put("model", model)
+                    put("max_tokens", 4096)
+                    if (system.isNotBlank()) put("system", system)
+                    put("messages", arr)
+                    put("stream", stream)
+                    if (temperature != null) put("temperature", temperature)
+                }.toString()
+                val base = trimBase(provider)
+                val url = if (base.endsWith("/v1")) "$base/messages" else "$base/v1/messages"
+                BuiltRequest(
+                    url = url,
+                    headers = mapOf(
+                        "Content-Type" to "application/json",
+                        "x-api-key" to key.apiKey,
+                        "anthropic-version" to provider.anthropicVersion,
+                    ),
+                    body = body,
+                )
+            }
+
+            ProtocolType.GEMINI -> {
+                val contents = buildJsonArray {
+                    chatMessages.forEach { m ->
+                        addJsonObject {
+                            put("role", if (m.role == Role.ASSISTANT) "model" else "user")
+                            putJsonArray("parts") {
+                                addJsonObject { put("text", m.content) }
+                            }
+                        }
+                    }
+                }
+                val body = buildJsonObject {
+                    if (system.isNotBlank()) {
+                        putJsonObject("systemInstruction") {
+                            putJsonArray("parts") { addJsonObject { put("text", system) } }
+                        }
+                    }
+                    put("contents", contents)
+                    if (temperature != null) {
+                        putJsonObject("generationConfig") { put("temperature", temperature) }
+                    }
+                }.toString()
+                val base = trimBase(provider).removeSuffix("/v1beta")
+                val action = if (stream) {
+                    "streamGenerateContent?alt=sse&key=${key.apiKey}"
+                } else {
+                    "generateContent?key=${key.apiKey}"
+                }
+                BuiltRequest(
+                    url = "$base/v1beta/models/$model:$action",
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = body,
+                )
+            }
+
+            ProtocolType.OLLAMA -> {
+                val arr = buildJsonArray {
+                    if (system.isNotBlank()) addJsonObject {
+                        put("role", "system")
+                        put("content", system)
+                    }
+                    chatMessages.forEach { m ->
+                        addJsonObject {
+                            put("role", m.role.openAiName())
+                            put("content", m.content)
+                        }
+                    }
+                }
+                val body = buildJsonObject {
+                    put("model", model)
+                    put("messages", arr)
+                    put("stream", stream)
+                    if (temperature != null) {
+                        putJsonObject("options") { put("temperature", temperature) }
+                    }
+                }.toString()
+                BuiltRequest(
+                    url = "${trimBase(provider)}/api/chat",
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = body,
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 流式解析
+    // ------------------------------------------------------------------
+
+    fun parseStreamLine(
+        protocol: ProtocolType,
+        rawLine: String,
+        state: StreamParseState,
+    ): List<ChatDelta> {
+        val line = rawLine.trim()
+        if (line.isEmpty()) return emptyList()
+        return when (protocol) {
+            ProtocolType.OPENAI -> parseOpenAiStreamLine(line, state)
+            ProtocolType.ANTHROPIC -> parseAnthropicStreamLine(line, state)
+            ProtocolType.GEMINI -> parseGeminiStreamLine(line, state)
+            ProtocolType.OLLAMA -> parseOllamaStreamLine(line, state)
+        }
+    }
+
+    private fun parseOpenAiStreamLine(line: String, state: StreamParseState): List<ChatDelta> {
+        if (!line.startsWith("data:")) return emptyList()
+        val payload = line.removePrefix("data:").trim()
+        if (payload == "[DONE]") {
+            state.sawDone = true
+            state.finished = true
+            return emptyList()
+        }
+        val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return emptyList()
+        obj["error"]?.takeIf { it !is JsonNull }?.let { throw ProtocolException(extractErrorText(it)) }
+        val choice = obj["choices"]?.let { it as? JsonArray }?.firstOrNull()?.let { it as? JsonObject } ?: return emptyList()
+        val delta = choice["delta"]?.let { it as? JsonObject }
+        val content = delta?.str("content") ?: ""
+        val reasoning = delta?.str("reasoning_content").takeIf { !it.isNullOrEmpty() } ?: delta?.str("reasoning") ?: ""
+        val finish = choice.str("finish_reason").takeIf { it.isNotEmpty() }
+        val usage = obj["usage"]?.let { it as? JsonObject }?.toUsage()
+        if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null) return emptyList()
+        return listOf(ChatDelta(content, reasoning, finish, usage))
+    }
+
+    private fun parseAnthropicStreamLine(line: String, state: StreamParseState): List<ChatDelta> {
+        if (line.startsWith("event:") || line.startsWith(":")) return emptyList()
+        if (!line.startsWith("data:")) return emptyList()
+        val payload = line.removePrefix("data:").trim()
+        val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return emptyList()
+        return when (obj.str("type")) {
+            "content_block_delta" -> {
+                val delta = obj["delta"]?.let { it as? JsonObject } ?: return emptyList()
+                when (delta.str("type")) {
+                    "text_delta" -> listOf(ChatDelta(content = delta.str("text")))
+                    "thinking_delta" -> listOf(ChatDelta(reasoning = delta.str("thinking")))
+                    else -> emptyList()
+                }
+            }
+            "message_start" -> {
+                val usage = obj["message"]?.let { it as? JsonObject }?.get("usage")?.let { it as? JsonObject }
+                state.anthropicInputTokens = usage?.int("input_tokens") ?: 0
+                emptyList()
+            }
+            "message_delta" -> {
+                val delta = obj["delta"]?.let { it as? JsonObject }
+                val finish = when (val stop = delta?.str("stop_reason")) {
+                    "end_turn", "stop_sequence" -> "stop"
+                    "max_tokens" -> "length"
+                    "tool_use" -> "tool_calls"
+                    "", null -> null
+                    else -> stop
+                }
+                val out = obj["usage"]?.let { it as? JsonObject }?.int("output_tokens") ?: 0
+                listOf(
+                    ChatDelta(
+                        finishReason = finish,
+                        usage = UsageInfo(state.anthropicInputTokens, out, state.anthropicInputTokens + out),
+                    )
+                )
+            }
+            "message_stop" -> {
+                state.sawDone = true
+                state.finished = true
+                emptyList()
+            }
+            "error" -> {
+                val err = obj["error"] ?: obj
+                throw ProtocolException(extractErrorText(err))
+            }
+            else -> emptyList()
+        }
+    }
+
+    private fun parseGeminiStreamLine(line: String, state: StreamParseState): List<ChatDelta> {
+        if (!line.startsWith("data:")) return emptyList()
+        val payload = line.removePrefix("data:").trim()
+        if (payload.isEmpty() || payload == "[DONE]") return emptyList()
+        val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return emptyList()
+        obj["error"]?.takeIf { it !is JsonNull }?.let { throw ProtocolException(extractErrorText(it)) }
+        val cand = obj["candidates"]?.let { it as? JsonArray }?.firstOrNull()?.let { it as? JsonObject } ?: return emptyList()
+        val parts = cand["content"]?.let { it as? JsonObject }?.get("parts")?.let { it as? JsonArray } ?: emptyList()
+        val content = StringBuilder()
+        val reasoning = StringBuilder()
+        parts.forEach { p ->
+            val po = p as? JsonObject ?: return@forEach
+            val text = po.str("text")
+            if (text.isNotEmpty()) {
+                if (po["thought"]?.let { (it as? JsonPrimitive)?.booleanOrNull } == true) {
+                    reasoning.append(text)
+                } else {
+                    content.append(text)
+                }
+            }
+        }
+        val finish = when (val raw = cand.str("finishReason")) {
+            "STOP" -> "stop"
+            "MAX_TOKENS" -> "length"
+            "", "FINISH_REASON_UNSPECIFIED" -> null
+            else -> raw.lowercase()
+        }
+        val usage = obj["usageMetadata"]?.let { it as? JsonObject }?.let {
+            UsageInfo(it.int("promptTokenCount"), it.int("candidatesTokenCount"), it.int("totalTokenCount"))
+        }
+        if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null) return emptyList()
+        return listOf(ChatDelta(content.toString(), reasoning.toString(), finish, usage))
+    }
+
+    private fun parseOllamaStreamLine(line: String, state: StreamParseState): List<ChatDelta> {
+        if (!line.startsWith("{")) return emptyList()
+        val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return emptyList()
+        obj["error"]?.takeIf { it !is JsonNull }?.let { throw ProtocolException(extractErrorText(it)) }
+        val msg = obj["message"]?.let { it as? JsonObject }
+        val content = msg?.str("content") ?: ""
+        val thinking = msg?.str("thinking") ?: ""
+        val done = obj["done"]?.let { (it as? JsonPrimitive)?.booleanOrNull } ?: false
+        if (done) {
+            state.sawDone = true
+            state.finished = true
+        }
+        val usage = if (done) {
+            val p = obj.int("prompt_eval_count")
+            val e = obj.int("eval_count")
+            UsageInfo(p, e, p + e)
+        } else null
+        if (content.isEmpty() && thinking.isEmpty() && !done) return emptyList()
+        return listOf(ChatDelta(content, thinking, if (done) "stop" else null, usage))
+    }
+
+    // ------------------------------------------------------------------
+    // 非流式响应解析
+    // ------------------------------------------------------------------
+
+    fun parseNonStreamResponse(protocol: ProtocolType, body: String): ChatDelta {
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            ?: throw ProtocolException("响应不是合法 JSON: ${body.take(200)}")
+        obj["error"]?.takeIf { it !is JsonNull }?.let { throw ProtocolException(extractErrorText(it)) }
+        return when (protocol) {
+            ProtocolType.OPENAI -> {
+                val choice = obj["choices"]?.let { it as? JsonArray }?.firstOrNull()?.let { it as? JsonObject }
+                val msg = choice?.get("message")?.let { it as? JsonObject }
+                ChatDelta(
+                    content = msg?.str("content") ?: "",
+                    reasoning = (msg?.str("reasoning_content") ?: "").ifEmpty { msg?.str("reasoning") ?: "" },
+                    finishReason = choice?.str("finish_reason")?.takeIf { it.isNotEmpty() } ?: "stop",
+                    usage = obj["usage"]?.let { it as? JsonObject }?.toUsage(),
+                )
+            }
+            ProtocolType.ANTHROPIC -> {
+                val content = StringBuilder()
+                val reasoning = StringBuilder()
+                obj["content"]?.let { it as? JsonArray }?.forEach { block ->
+                    val bo = block as? JsonObject ?: return@forEach
+                    when (bo.str("type")) {
+                        "text" -> content.append(bo.str("text"))
+                        "thinking" -> reasoning.append(bo.str("thinking"))
+                    }
+                }
+                val u = obj["usage"]?.let { it as? JsonObject }
+                val inTok = u?.int("input_tokens") ?: 0
+                val outTok = u?.int("output_tokens") ?: 0
+                ChatDelta(
+                    content = content.toString(),
+                    reasoning = reasoning.toString(),
+                    finishReason = when (obj.str("stop_reason")) {
+                        "max_tokens" -> "length"
+                        "tool_use" -> "tool_calls"
+                        else -> "stop"
+                    },
+                    usage = UsageInfo(inTok, outTok, inTok + outTok),
+                )
+            }
+            ProtocolType.GEMINI -> {
+                val cand = obj["candidates"]?.let { it as? JsonArray }?.firstOrNull()?.let { it as? JsonObject }
+                val parts = cand?.get("content")?.let { it as? JsonObject }?.get("parts")?.let { it as? JsonArray } ?: emptyList()
+                val content = StringBuilder()
+                val reasoning = StringBuilder()
+                parts.forEach { p ->
+                    val po = p as? JsonObject ?: return@forEach
+                    val text = po.str("text")
+                    if (po["thought"]?.let { (it as? JsonPrimitive)?.booleanOrNull } == true) reasoning.append(text)
+                    else content.append(text)
+                }
+                val um = obj["usageMetadata"]?.let { it as? JsonObject }
+                ChatDelta(
+                    content = content.toString(),
+                    reasoning = reasoning.toString(),
+                    finishReason = if (cand?.str("finishReason") == "MAX_TOKENS") "length" else "stop",
+                    usage = um?.let { UsageInfo(it.int("promptTokenCount"), it.int("candidatesTokenCount"), it.int("totalTokenCount")) },
+                )
+            }
+            ProtocolType.OLLAMA -> {
+                val msg = obj["message"]?.let { it as? JsonObject }
+                val p = obj.int("prompt_eval_count")
+                val e = obj.int("eval_count")
+                ChatDelta(
+                    content = msg?.str("content") ?: "",
+                    reasoning = msg?.str("thinking") ?: "",
+                    finishReason = "stop",
+                    usage = UsageInfo(p, e, p + e),
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 模型列表
+    // ------------------------------------------------------------------
+
+    fun buildModelsRequest(provider: ProviderConfig, key: KeyConfig): SimpleHttpRequest {
+        val base = trimBase(provider)
+        return when (provider.protocol) {
+            ProtocolType.OPENAI -> SimpleHttpRequest(
+                url = "$base/models",
+                headers = mapOf("Authorization" to "Bearer ${key.apiKey}"),
+            )
+            ProtocolType.ANTHROPIC -> {
+                val url = if (base.endsWith("/v1")) "$base/models" else "$base/v1/models"
+                SimpleHttpRequest(
+                    url = url,
+                    headers = mapOf(
+                        "x-api-key" to key.apiKey,
+                        "anthropic-version" to provider.anthropicVersion,
+                    ),
+                )
+            }
+            ProtocolType.GEMINI -> SimpleHttpRequest(
+                url = "${base.removeSuffix("/v1beta")}/v1beta/models?key=${key.apiKey}",
+                headers = emptyMap(),
+            )
+            ProtocolType.OLLAMA -> SimpleHttpRequest(url = "$base/api/tags", headers = emptyMap())
+        }
+    }
+
+    fun parseModels(protocol: ProtocolType, body: String): List<ModelInfo> {
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+        return when (protocol) {
+            ProtocolType.OPENAI, ProtocolType.ANTHROPIC -> {
+                val arr = obj["data"] as? JsonArray ?: return emptyList()
+                arr.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val id = o.str("id")
+                    if (id.isEmpty()) null else ModelInfo(id, o.str("owned_by"))
+                }
+            }
+            ProtocolType.GEMINI -> {
+                val arr = obj["models"] as? JsonArray ?: return emptyList()
+                arr.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val id = o.str("name").removePrefix("models/")
+                    if (id.isEmpty()) null else ModelInfo(id, o.str("displayName"))
+                }
+            }
+            ProtocolType.OLLAMA -> {
+                val arr = obj["models"] as? JsonArray ?: return emptyList()
+                arr.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val id = o.str("name")
+                    if (id.isEmpty()) null else ModelInfo(id, o.str("details"))
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 错误提取 / Retry-After
+    // ------------------------------------------------------------------
+
+    fun extractErrorMessage(statusCode: Int, body: String): String {
+        val parsed = runCatching { json.parseToJsonElement(body) }.getOrNull()
+        if (parsed is JsonObject) {
+            val direct = extractErrorText(parsed)
+            if (direct.isNotBlank() && direct != parsed.toString()) {
+                return "HTTP $statusCode: ${direct.take(300)}"
+            }
+        }
+        val snippet = body.trim().take(300)
+        return if (snippet.isEmpty()) "HTTP $statusCode" else "HTTP $statusCode: $snippet"
+    }
+
+    private fun extractErrorText(el: JsonElement): String {
+        if (el is JsonObject) {
+            val error = el["error"]
+            if (error is JsonObject) {
+                val msg = error.str("message")
+                if (msg.isNotEmpty()) return msg
+            }
+            if (error is JsonPrimitive && error !is JsonNull) return error.content
+            val msg = el.str("message")
+            if (msg.isNotEmpty()) return msg
+            val detail = el.str("detail")
+            if (detail.isNotEmpty()) return detail
+        }
+        return el.toString().take(300)
+    }
+
+    fun parseRetryAfter(headers: Map<String, String>): Int? {
+        val raw = headers.entries.firstOrNull { it.key.equals("retry-after", ignoreCase = true) }?.value?.trim() ?: return null
+        return raw.toIntOrNull()
+    }
+}
+
+private fun Role.openAiName(): String = when (this) {
+    Role.SYSTEM -> "system"
+    Role.USER -> "user"
+    Role.ASSISTANT -> "assistant"
+}
+
+private fun JsonObject.str(key: String): String =
+    this[key]?.let { if (it is JsonPrimitive && it !is JsonNull) it.content else "" } ?: ""
+
+private fun JsonObject.int(key: String): Int =
+    (this[key] as? JsonPrimitive)?.intOrNull ?: 0
+
+private fun JsonObject.toUsage(): UsageInfo {
+    val p = int("prompt_tokens").takeIf { it > 0 } ?: int("input_tokens")
+    val c = int("completion_tokens").takeIf { it > 0 } ?: int("output_tokens")
+    val t = int("total_tokens").takeIf { it > 0 } ?: (p + c)
+    return UsageInfo(p, c, t)
+}

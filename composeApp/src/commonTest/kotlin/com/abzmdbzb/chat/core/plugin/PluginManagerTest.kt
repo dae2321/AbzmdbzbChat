@@ -1,0 +1,164 @@
+package com.abzmdbzb.chat.core.plugin
+
+import com.abzmdbzb.chat.core.kernel.ConfigValidationException
+import com.abzmdbzb.chat.core.kernel.ConfigSchema
+import com.abzmdbzb.chat.core.kernel.FiberState
+import com.abzmdbzb.chat.core.kernel.FunctionPlugin
+import com.abzmdbzb.chat.core.store.deleteFile
+import com.abzmdbzb.chat.core.store.nowMillis
+import com.abzmdbzb.chat.core.store.platformDataDir
+import com.abzmdbzb.chat.core.tools.Calculator
+import com.abzmdbzb.chat.core.tools.ToolRegistry
+import com.abzmdbzb.chat.ui.PageRegistry
+import com.abzmdbzb.chat.ui.builtinUiPlugins
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class PluginManagerTest {
+    private fun tempStore(): Pair<PluginRowStore, String> {
+        val path = platformDataDir() + "/test_plugins_${nowMillis()}.json"
+        deleteFile(path)
+        return PluginRowStore(path) to path
+    }
+
+    @Test
+    fun bootLoadsAllBuiltinPluginsInAnyOrder() {
+        val (store, path) = tempStore()
+        try {
+            val manager = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
+            val infos = manager.infos()
+            assertTrue(infos.isNotEmpty())
+            for (info in infos) {
+                assertEquals(FiberState.ACTIVE, info.state, "插件 ${info.row.id} 应处于 ACTIVE，实际 ${info.state} / ${info.error}")
+            }
+            val services = manager.serviceNames()
+            for (expected in listOf("storage", "http", "scheduler", "models", "engine", "tools", "ui.pages")) {
+                assertTrue(expected in services, "缺少服务 $expected")
+            }
+            val tools = manager.toolRegistry!!.list().map { it.name }
+            assertEquals(listOf("current_time", "calculator"), tools)
+
+            val pages = (manager.kernel.root.get("ui.pages") as PageRegistry).rootPages.map { it.id }
+            assertEquals(listOf("chat", "admin"), pages)
+            val adminTabs = (manager.kernel.root.get("ui.pages") as PageRegistry).adminTabs.map { it.id }
+            assertEquals(listOf("plugins"), adminTabs)
+        } finally {
+            deleteFile(path)
+        }
+    }
+
+    @Test
+    fun disableProviderCascadesToDependentsAndEnableRestores() {
+        val (store, path) = tempStore()
+        try {
+            val manager = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
+            manager.setEnabled("core.models", false)
+            assertFalse(manager.rows.first { it.id == "core.models" }.enabled)
+            assertEquals(null, manager.stateOf("core.models"))
+            // core.gateway inject [http, scheduler, models] → 服务 models 消失后级联失活
+            assertEquals(FiberState.INACTIVE, manager.stateOf("core.gateway"))
+            assertTrue("engine" !in manager.serviceNames())
+
+            manager.setEnabled("core.models", true)
+            assertEquals(FiberState.ACTIVE, manager.stateOf("core.models"))
+            assertEquals(FiberState.ACTIVE, manager.stateOf("core.gateway"))
+            assertTrue("engine" in manager.serviceNames())
+        } finally {
+            deleteFile(path)
+        }
+    }
+
+    @Test
+    fun disableToolsPluginRemovesToolsAndKeepsRegistry() {
+        val (store, path) = tempStore()
+        try {
+            val manager = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
+            assertEquals(2, manager.toolRegistry!!.list().size)
+            manager.setEnabled("tools.builtin", false)
+            assertEquals(0, manager.toolRegistry!!.list().size)
+            assertEquals(FiberState.ACTIVE, manager.stateOf("core.tools"))
+            manager.setEnabled("tools.builtin", true)
+            assertEquals(2, manager.toolRegistry!!.list().size)
+        } finally {
+            deleteFile(path)
+        }
+    }
+
+    @Test
+    fun persistedRowsSurviveRestartAndNewPluginsAreAppended() {
+        val (store, path) = tempStore()
+        try {
+            val manager = PluginManager(builtinCorePlugins(), store)
+            manager.setEnabled("tools.builtin", false)
+
+            val manager2 = PluginManager(builtinCorePlugins(), store)
+            val row = manager2.rows.first { it.id == "tools.builtin" }
+            assertFalse(manager2.rows.first { it.id == "tools.builtin" }.enabled)
+            assertEquals(null, manager2.stateOf("tools.builtin"))
+            // 新插件自动追加默认启用
+            val manager3 = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
+            assertTrue(manager3.rows.any { it.id == "ui.chat" && it.enabled })
+        } finally {
+            deleteFile(path)
+        }
+    }
+
+    @Test
+    fun configValidationRejectsBadUpdateAndKeepsRowUnchanged() {
+        val (store, path) = tempStore()
+        try {
+            val schema = ConfigSchema(
+                mapOf("limit" to com.abzmdbzb.chat.core.kernel.ConfigField.IntNum(min = 1, max = 5, default = 3))
+            )
+            var observed = 0
+            val plugin = FunctionPlugin("cfg.test", schema = schema, provides = listOf("cfg")) { ctx, cfg ->
+                observed = (cfg["limit"] as kotlinx.serialization.json.JsonPrimitive).content.toInt()
+                ctx.provide("cfg", observed)
+            }
+            val manager = PluginManager(listOf(plugin), store)
+            assertEquals(3, observed)
+
+            val bad = manager.updateConfig("cfg.test", buildJsonObject { put("limit", 99) })
+            assertTrue(bad.isFailure)
+            assertTrue(bad.exceptionOrNull() is ConfigValidationException)
+            assertEquals(3, observed)
+            assertEquals(3, (manager.kernel.root.get("cfg") as Int))
+
+            val good = manager.updateConfig("cfg.test", buildJsonObject { put("limit", 4) })
+            assertTrue(good.isSuccess)
+            assertEquals(4, observed)
+            assertEquals(4, (manager.kernel.root.get("cfg") as Int))
+        } finally {
+            deleteFile(path)
+        }
+    }
+
+    @Test
+    fun calculatorEvaluatesExpressionsSafely() {
+        assertEquals(7.0, Calculator.eval("1+2*3"))
+        assertEquals(9.0, Calculator.eval("(1+2)*3"))
+        assertEquals(-2.5, Calculator.eval("5 / -2"))
+        assertEquals(14.0, Calculator.eval("2 * (3 + 4)"))
+        assertTrue(runCatching { Calculator.eval("1/0") }.isFailure)
+        assertTrue(runCatching { Calculator.eval("1+") }.isFailure)
+        assertTrue(runCatching { Calculator.eval("2+abc") }.isFailure)
+    }
+
+    @Test
+    fun builtinToolsExecuteThroughRegistry() {
+        val registry = ToolRegistry()
+        for (t in com.abzmdbzb.chat.core.tools.BuiltinTools.all) registry.register(t)
+        assertNotNull(registry.get("calculator"))
+        val ok = registry.execute("calculator", buildJsonObject { put("expression", "(6+4)*5") }).getOrThrow()
+        assertEquals("(6+4)*5 = 50", ok)
+        val time = registry.execute("current_time", buildJsonObject {}).getOrThrow()
+        assertTrue(time.contains("当前时间戳"))
+        assertTrue(registry.execute("calculator", buildJsonObject {}).isFailure)
+        assertTrue(registry.execute("unknown", buildJsonObject {}).isFailure)
+    }
+}
