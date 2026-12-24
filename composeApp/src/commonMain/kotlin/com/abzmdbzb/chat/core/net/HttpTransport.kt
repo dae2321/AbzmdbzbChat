@@ -41,6 +41,11 @@ interface HttpTransport {
     suspend fun download(request: HttpRequest, destPath: String): Long {
         throw UnsupportedOperationException("当前传输层不支持文件下载")
     }
+
+    /** 下载二进制内容到内存（图片 / 视频生成结果），返回字节数组。 */
+    suspend fun downloadBytes(request: HttpRequest): ByteArray {
+        throw UnsupportedOperationException("当前传输层不支持二进制下载")
+    }
 }
 
 expect fun createHttpTransport(): HttpTransport

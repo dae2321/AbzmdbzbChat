@@ -137,6 +137,14 @@ class OkHttpTransport(proxyUrl: String = "") : HttpTransport {
             file.length()
         }
     }
+
+    override suspend fun downloadBytes(request: HttpRequest): ByteArray = withContext(Dispatchers.IO) {
+        val resp = timeoutClient(callClient, request.readTimeoutMs).newCall(buildRequest(request)).execute()
+        resp.use {
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code, resp.body?.string().orEmpty(), resp.headers.toFlatMap())
+            resp.body?.bytes() ?: ByteArray(0)
+        }
+    }
 }
 
 actual fun createHttpTransport(): HttpTransport = OkHttpTransport()

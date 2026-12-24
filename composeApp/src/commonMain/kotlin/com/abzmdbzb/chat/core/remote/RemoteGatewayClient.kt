@@ -47,17 +47,21 @@ class RemoteGatewayClient(private val transport: HttpTransport) : ChatBackend {
         if (token.isNotBlank()) put("Authorization", "Bearer ${token.trim()}")
     }
 
+    private fun extractErrorMessage(body: String): String? = runCatching {
+        val root = json.parseToJsonElement(body).jsonObject
+        root["message"]?.jsonPrimitive?.contentOrNull
+            ?: (root["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
+            ?: (root["error"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
     private fun friendlyError(t: Throwable): String = when (t) {
         is HttpStatusException -> when (t.code) {
-            400 -> runCatching {
-                val root = json.parseToJsonElement(t.responseBody).jsonObject
-                root["message"]?.jsonPrimitive?.contentOrNull
-                    ?: (root["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { "网关拒绝：$it" }
+            400 -> extractErrorMessage(t.responseBody)?.let { "网关拒绝：$it" }
                 ?: "网关请求参数有误（HTTP 400）"
             401, 403 -> "网关鉴权失败（HTTP ${t.code}）"
             404 -> "网关接口不存在（HTTP 404），请确认服务端版本"
-            else -> "网关返回 HTTP ${t.code}：${t.responseBody.take(200)}"
+            else -> extractErrorMessage(t.responseBody)?.let { "网关返回错误（HTTP ${t.code}）：$it" }
+                ?: "网关返回 HTTP ${t.code}：${t.responseBody.take(200)}"
         }
         else -> {
             val msg = t.message ?: "连接失败"
@@ -107,6 +111,149 @@ class RemoteGatewayClient(private val transport: HttpTransport) : ChatBackend {
         } catch (t: Throwable) {
             Result.failure(IllegalStateException(friendlyError(t)))
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 图片 / 视频生成
+    // ------------------------------------------------------------------
+
+    private fun normalizeBase(baseUrl: String): String =
+        baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+
+    suspend fun mediaModels(baseUrl: String, token: String): Result<RemoteMediaModelsResponse> {
+        val url = normalizeBase(baseUrl)
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/media/models",
+                    method = "GET",
+                    headers = mapOf("Accept" to "application/json").let { h ->
+                        if (token.isBlank()) h else h + ("Authorization" to "Bearer ${token.trim()}")
+                    },
+                    readTimeoutMs = 20_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteMediaModelsResponse>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun generateImage(baseUrl: String, token: String, req: RemoteImageRequest): Result<RemoteImageResult> {
+        val url = normalizeBase(baseUrl)
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/media/images",
+                    method = "POST",
+                    headers = headers(token),
+                    body = json.encodeToString(req),
+                    readTimeoutMs = 360_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteImageResult>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun createVideoTask(baseUrl: String, token: String, req: RemoteVideoRequest): Result<RemoteVideoTask> {
+        val url = normalizeBase(baseUrl)
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/media/video/tasks",
+                    method = "POST",
+                    headers = headers(token),
+                    body = json.encodeToString(req),
+                    readTimeoutMs = 90_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteVideoTask>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun videoTask(baseUrl: String, token: String, taskId: String): Result<RemoteVideoTask> {
+        val url = normalizeBase(baseUrl)
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/media/video/tasks/${taskId.trim()}",
+                    method = "GET",
+                    headers = mapOf("Accept" to "application/json").let { h ->
+                        if (token.isBlank()) h else h + ("Authorization" to "Bearer ${token.trim()}")
+                    },
+                    readTimeoutMs = 30_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteVideoTask>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun cancelVideoTask(baseUrl: String, token: String, taskId: String): Result<RemoteVideoTask> {
+        val url = normalizeBase(baseUrl)
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/media/video/tasks/${taskId.trim()}",
+                    method = "DELETE",
+                    headers = mapOf("Accept" to "application/json").let { h ->
+                        if (token.isBlank()) h else h + ("Authorization" to "Bearer ${token.trim()}")
+                    },
+                    readTimeoutMs = 30_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteVideoTask>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    private fun mediaRequest(baseUrl: String, token: String, fileUrlOrUrl: String, readTimeoutMs: Long): HttpRequest {
+        val path = fileUrlOrUrl.trim()
+        val gatewayFile = path.startsWith("/")
+        val sameGateway = !gatewayFile && path.startsWith(normalizeBase(baseUrl))
+        val url = if (gatewayFile) normalizeBase(baseUrl) + path else path
+        val headers = buildMap {
+            put("Accept", "*/*")
+            if ((gatewayFile || sameGateway) && token.isNotBlank()) put("Authorization", "Bearer ${token.trim()}")
+        }
+        return HttpRequest(url = url, method = "GET", headers = headers, readTimeoutMs = readTimeoutMs)
+    }
+
+    suspend fun downloadMediaBytes(baseUrl: String, token: String, fileUrlOrUrl: String): Result<ByteArray> = try {
+        Result.success(transport.downloadBytes(mediaRequest(baseUrl, token, fileUrlOrUrl, 360_000)))
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(IllegalStateException(friendlyError(t)))
+    }
+
+    suspend fun downloadMediaToFile(baseUrl: String, token: String, fileUrlOrUrl: String, destPath: String): Result<Long> = try {
+        Result.success(transport.download(mediaRequest(baseUrl, token, fileUrlOrUrl, 360_000), destPath))
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(IllegalStateException(friendlyError(t)))
     }
 
     /**

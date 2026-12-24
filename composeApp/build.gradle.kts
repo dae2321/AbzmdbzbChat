@@ -67,8 +67,8 @@ android {
         applicationId = "com.abzmdbzb.chat"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = libs.versions.androidTargetSdk.get().toInt()
-        versionCode = 18
-        versionName = "1.4.0"
+        versionCode = 19
+        versionName = "1.5.0"
     }
 
     packaging {
@@ -95,7 +95,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "AbzmdbzbAI"
-            packageVersion = "1.4.0"
+            packageVersion = "1.5.0"
             description = "Abzmdbzb AI — 远程网关多模型桌面客户端"
             vendor = "Abzmdbzb"
             windows {

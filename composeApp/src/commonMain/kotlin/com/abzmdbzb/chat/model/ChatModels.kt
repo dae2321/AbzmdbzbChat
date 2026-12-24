@@ -37,6 +37,25 @@ data class ChatAttachment(
     val imageBase64: String = "",
 )
 
+/** 生成式媒体结果（图片 / 视频）：图片以 base64 内嵌，视频保留网关文件路径与上游兜底 URL。 */
+@Serializable
+data class ChatMedia(
+    /** image / video */
+    val kind: String = "image",
+    /** 网关媒体文件路径（如 /api/media/files/xxx），下载需要网关令牌 */
+    val fileUrl: String = "",
+    /** 上游原始地址（兜底） */
+    val url: String = "",
+    /** 图片内嵌 base64，便于离线回看 */
+    val base64: String = "",
+    val mime: String = "image/png",
+    val aspectRatio: String = "1:1",
+    val durationSec: Int = 0,
+    val prompt: String = "",
+    val model: String = "",
+    val provider: String = "",
+)
+
 @Serializable
 data class ChatMessage(
     val id: String = newId("msg"),
@@ -67,6 +86,16 @@ data class ChatMessage(
     val attachmentContext: String = "",
     /** 用户消息：是否是在任务运行过程中注入的「引导」指令 */
     val guidance: Boolean = false,
+    /** 助手消息：生成的图片 / 视频结果 */
+    val media: List<ChatMedia> = emptyList(),
+    /** 媒体生成模式：用户消息记录本次请求 image/video，助手消息记录对应模式 */
+    val mediaMode: String = "",
+    val mediaAspectRatio: String = "",
+    val mediaSize: String = "",
+    val mediaSeconds: Int = 0,
+    /** 助手消息：媒体生成状态 queued / in_progress / completed / failed / canceled */
+    val mediaStatus: String = "",
+    val mediaProgress: Int = 0,
 )
 
 @Serializable

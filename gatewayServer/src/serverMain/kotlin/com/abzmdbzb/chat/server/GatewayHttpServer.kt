@@ -10,7 +10,12 @@ import com.abzmdbzb.chat.core.remote.RemoteChatRequest
 import com.abzmdbzb.chat.core.remote.RemoteDeltaEvent
 import com.abzmdbzb.chat.core.remote.RemoteDoneEvent
 import com.abzmdbzb.chat.core.remote.RemoteHealth
+import com.abzmdbzb.chat.core.remote.RemoteImageRequest
+import com.abzmdbzb.chat.core.remote.RemoteMediaModel
+import com.abzmdbzb.chat.core.remote.RemoteMediaModelsResponse
 import com.abzmdbzb.chat.core.remote.RemoteModelsResponse
+import com.abzmdbzb.chat.core.remote.RemoteVideoRequest
+import com.abzmdbzb.chat.core.remote.RemoteVideoTask
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.model.ChatAttachment
 import com.abzmdbzb.chat.model.ChatMessage
@@ -44,6 +49,7 @@ import kotlinx.serialization.json.putJsonObject
 import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.util.Base64
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
@@ -83,6 +89,15 @@ class GatewayHttpServer(
         srv.createContext("/api/automation/status") { ex -> handle(ex) { handleAutomationStatus(ex) } }
         srv.createContext("/api/automation/run") { ex -> handle(ex) { handleAutomationRun(ex) } }
         srv.createContext("/api/automation/test-email") { ex -> handle(ex) { handleAutomationTestEmail(ex) } }
+        srv.createContext("/api/media/models") { ex -> handle(ex) { handleMediaModels(ex) } }
+        srv.createContext("/api/media/images") { ex -> handle(ex) { handleMediaImages(ex) } }
+        srv.createContext("/api/media/video/tasks") { ex -> handle(ex) { handleMediaVideoTasks(ex) } }
+        srv.createContext("/api/media/files") { ex -> handle(ex) { handleMediaFile(ex) } }
+        srv.createContext("/v1/images/generations") { ex -> handle(ex) { handleOpenAiImages(ex) } }
+        srv.createContext("/v1/images/models") { ex -> handle(ex) { handleMediaModels(ex, openAiStyle = true) } }
+        srv.createContext("/v1/video/generations") { ex -> handle(ex) { handleOpenAiVideo(ex) } }
+        srv.createContext("/v1/video/results") { ex -> handle(ex) { handleOpenAiVideoResult(ex) } }
+        srv.createContext("/v1/video/models") { ex -> handle(ex) { handleMediaModels(ex, openAiStyle = true) } }
         srv.createContext("/v1/models") { ex -> handle(ex) { handleOpenAiModels(ex) } }
         srv.createContext("/v1/embeddings") { ex -> handle(ex) { handleEmbeddings(ex) } }
         srv.createContext("/api/embeddings") { ex -> handle(ex) { handleEmbeddings(ex) } }
@@ -92,7 +107,7 @@ class GatewayHttpServer(
             if (ex.requestURI.path == "/") {
                 sendJson(
                     ex, 200,
-                    """{"name":"Abzmdbzb Gateway","version":"${VERSION}","api":["/api/health","/api/models","/api/auto-route","/api/chat","/api/embeddings","/api/automation/status","/api/automation/run","/api/automation/test-email","/v1/models","/v1/embeddings","/v1/chat/completions","/v1/messages"]}""",
+                    """{"name":"Abzmdbzb Gateway","version":"${VERSION}","api":["/api/health","/api/models","/api/auto-route","/api/chat","/api/embeddings","/api/automation/status","/api/automation/run","/api/automation/test-email","/api/media/models","/api/media/images","/api/media/video/tasks","/v1/models","/v1/embeddings","/v1/chat/completions","/v1/messages","/v1/images/generations","/v1/images/models","/v1/video/generations","/v1/video/results","/v1/video/models"]}""",
                 )
             } else {
                 sendJson(ex, 404, """{"error":"not_found"}""")
@@ -1414,8 +1429,298 @@ class GatewayHttpServer(
         }
     }
 
+    // ------------------------------------------------------------------
+    // 图片 / 视频生成 API
+    // ------------------------------------------------------------------
+
+    private fun handleMediaModels(ex: HttpExchange, openAiStyle: Boolean = false) {
+        if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val catalog = controller.media.catalog()
+        if (!openAiStyle) {
+            sendJson(ex, 200, json.encodeToString(catalog))
+            return
+        }
+        val data = buildJsonArray {
+            for (m in catalog.models) addJsonObject {
+                put("id", m.id)
+                put("object", "model")
+                put("owned_by", m.provider.ifBlank { "abzmdbzb" })
+                put("media_type", m.kind)
+                putJsonObject("capabilities") {
+                    put(if (m.kind == "image") "text-to-image" else "text-to-video", true)
+                }
+                putJsonArray("sizes") { m.sizes.forEach { add(it) } }
+                putJsonArray("aspect_ratios") { m.aspectRatios.forEach { add(it) } }
+            }
+        }
+        sendJson(ex, 200, buildJsonObject {
+            put("object", "list")
+            put("data", data)
+        }.toString())
+    }
+
+    private fun handleMediaImages(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val req = runCatching { json.decodeFromString<RemoteImageRequest>(raw) }.getOrNull()
+            ?: return sendMediaError(ex, 400, "请求 JSON 无法解析")
+        val result = runBlocking { controller.media.generateImage(req) }
+        result.fold(
+            onSuccess = { sendJson(ex, 200, json.encodeToString(it)) },
+            onFailure = { t ->
+                val msg = t.message ?: "图片生成失败"
+                sendMediaError(ex, mediaErrorStatus(msg), msg)
+            },
+        )
+    }
+
+    private fun handleOpenAiImages(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+            ?: return sendMediaError(ex, 400, "请求 JSON 无法解析", openAiStyle = true)
+        val model = obj.str("model").trim()
+        val prompt = obj.str("prompt").trim()
+        if (model.isBlank() || prompt.isBlank()) {
+            return sendMediaError(ex, 400, "model 与 prompt 不能为空", openAiStyle = true)
+        }
+        val req = RemoteImageRequest(
+            model = model,
+            prompt = prompt,
+            aspectRatio = obj.str("aspect_ratio").ifBlank { "1:1" },
+            size = obj.str("size").ifBlank { "1K" },
+            n = obj["n"]?.jsonPrimitive?.intOrNull ?: 1,
+        )
+        val wantB64 = obj.str("response_format") == "b64_json"
+        val result = runBlocking { controller.media.generateImage(req) }
+        result.fold(
+            onSuccess = { res ->
+                val origin = originOf(ex)
+                val data = buildJsonArray {
+                    for (img in res.images) addJsonObject {
+                        if (wantB64) {
+                            val file = controller.media.resolveMediaFile(img.id)
+                            if (file != null) put("b64_json", Base64.getEncoder().encodeToString(file.readBytes()))
+                        } else {
+                            put("url", origin + img.fileUrl)
+                        }
+                        put("mime_type", img.mime)
+                    }
+                }
+                sendJson(ex, 200, buildJsonObject {
+                    put("created", nowMillis() / 1000)
+                    put("model", res.model)
+                    put("data", data)
+                }.toString())
+            },
+            onFailure = { t ->
+                val msg = t.message ?: "图片生成失败"
+                sendMediaError(ex, mediaErrorStatus(msg), msg, openAiStyle = true)
+            },
+        )
+    }
+
+    private fun handleMediaVideoTasks(ex: HttpExchange) {
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val suffix = ex.requestURI.path.removePrefix("/api/media/video/tasks").trim('/')
+        if (suffix.isEmpty()) {
+            if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+            val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+            val req = runCatching { json.decodeFromString<RemoteVideoRequest>(raw) }.getOrNull()
+                ?: return sendMediaError(ex, 400, "请求 JSON 无法解析")
+            val result = runBlocking { controller.media.createVideoTask(req) }
+            result.fold(
+                onSuccess = { sendJson(ex, 200, json.encodeToString(it)) },
+                onFailure = { t ->
+                    val msg = t.message ?: "视频任务创建失败"
+                    sendMediaError(ex, mediaErrorStatus(msg), msg)
+                },
+            )
+            return
+        }
+        val taskId = suffix.substringBefore('/')
+        when (ex.requestMethod) {
+            "GET" -> {
+                val task = controller.media.videoTask(taskId)
+                    ?: return sendMediaError(ex, 404, "视频任务不存在或已过期")
+                sendJson(ex, 200, json.encodeToString(task))
+            }
+            "DELETE" -> {
+                val task = controller.media.videoTask(taskId)
+                    ?: return sendMediaError(ex, 404, "视频任务不存在或已过期")
+                controller.media.cancelVideoTask(taskId)
+                sendJson(ex, 200, json.encodeToString(controller.media.videoTask(taskId) ?: task.copy(status = "canceled")))
+            }
+            else -> methodNotAllowed(ex, "GET, DELETE")
+        }
+    }
+
+    private fun handleOpenAiVideo(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+            ?: return sendMediaError(ex, 400, "请求 JSON 无法解析", openAiStyle = true)
+        val model = obj.str("model").trim()
+        val prompt = obj.str("prompt").trim()
+        if (model.isBlank() || prompt.isBlank()) {
+            return sendMediaError(ex, 400, "model 与 prompt 不能为空", openAiStyle = true)
+        }
+        val req = RemoteVideoRequest(
+            model = model,
+            prompt = prompt,
+            mode = obj.str("mode").ifBlank { "text" },
+            seconds = obj.str("seconds").ifBlank { "5" },
+            size = obj.str("size").ifBlank { "720P" },
+            aspectRatio = obj.str("aspect_ratio").ifBlank { "16:9" },
+        )
+        val created = runBlocking { controller.media.createVideoTask(req) }.getOrElse { t ->
+            return sendMediaError(ex, mediaErrorStatus(t.message ?: ""), t.message ?: "视频任务创建失败", openAiStyle = true)
+        }
+        val done = runBlocking { controller.media.awaitVideo(created.id) } ?: created
+        if (done.status != "completed") {
+            return sendMediaError(ex, 502, done.error ?: "视频生成失败", openAiStyle = true)
+        }
+        val origin = originOf(ex)
+        val url = if (done.fileUrl.isNotBlank()) origin + done.fileUrl else done.url
+        sendJson(ex, 200, buildJsonObject {
+            put("created", nowMillis() / 1000)
+            put("model", done.model)
+            put("object", "video.generation")
+            putJsonArray("data") {
+                addJsonObject {
+                    put("url", url)
+                    put("video_id", done.id)
+                    put("status", done.status)
+                    put("model", done.model)
+                }
+            }
+        }.toString())
+    }
+
+    private fun handleOpenAiVideoResult(ex: HttpExchange) {
+        if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val id = ex.requestURI.path.removePrefix("/v1/video/results").trim('/').substringBefore('/')
+        val task = controller.media.videoTask(id)
+            ?: return sendMediaError(ex, 404, "视频任务不存在或已过期", openAiStyle = true)
+        val origin = originOf(ex)
+        val url = if (task.fileUrl.isNotBlank()) origin + task.fileUrl else task.url
+        sendJson(ex, 200, buildJsonObject {
+            put("video_id", task.id)
+            put("model", task.model)
+            put("status", task.status)
+            put("progress", task.progress)
+            put("elapsed_seconds", task.elapsedSec)
+            task.error?.let { put("error", JsonObject(mapOf("message" to JsonPrimitive(it)))) }
+            putJsonArray("data") {
+                addJsonObject {
+                    put("url", url)
+                    put("video_id", task.id)
+                    put("status", task.status)
+                    put("model", task.model)
+                }
+            }
+        }.toString())
+    }
+
+    private fun handleMediaFile(ex: HttpExchange) {
+        if (ex.requestMethod != "GET" && ex.requestMethod != "HEAD") return methodNotAllowed(ex, "GET")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val fileId = ex.requestURI.path.removePrefix("/api/media/files").trim('/').substringBefore('/')
+        val file = controller.media.resolveMediaFile(fileId)
+            ?: return sendMediaError(ex, 404, "媒体文件不存在或已过期")
+        val total = file.length()
+        val mime = controller.media.contentTypeOf(file)
+        var start = 0L
+        var end = if (total > 0) total - 1 else 0L
+        var partial = false
+        val rangeHeader = ex.requestHeaders.getFirst("Range")
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+            val spec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
+            val parts = spec.split("-")
+            if (parts.size == 2) {
+                val s = parts[0].trim().toLongOrNull()
+                val e = parts[1].trim().toLongOrNull()
+                if (s != null && total > 0) {
+                    start = s.coerceIn(0, total - 1)
+                    end = (e ?: (total - 1)).coerceIn(start, total - 1)
+                    partial = true
+                } else if (e != null && total > 0) {
+                    start = (total - e).coerceAtLeast(0)
+                    end = total - 1
+                    partial = true
+                }
+            }
+        }
+        val length = if (total == 0L) 0L else end - start + 1
+        ex.responseHeaders.set("Content-Type", mime)
+        ex.responseHeaders.set("Accept-Ranges", "bytes")
+        ex.responseHeaders.set("Cache-Control", "private, max-age=3600")
+        if (partial) ex.responseHeaders.set("Content-Range", "bytes $start-$end/$total")
+        ex.sendResponseHeaders(if (partial) 206 else 200, if (ex.requestMethod == "HEAD") -1 else length)
+        if (ex.requestMethod == "HEAD") {
+            ex.close()
+            return
+        }
+        ex.responseBody.use { out ->
+            file.inputStream().use { input ->
+                var skipped = 0L
+                while (skipped < start) {
+                    val skippedNow = input.skip(start - skipped)
+                    if (skippedNow <= 0) break
+                    skipped += skippedNow
+                }
+                var remain = length
+                val buf = ByteArray(64 * 1024)
+                while (remain > 0) {
+                    val read = input.read(buf, 0, minOf(buf.size.toLong(), remain).toInt())
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    remain -= read
+                }
+            }
+        }
+    }
+
+    private fun mediaErrorStatus(message: String): Int =
+        if (message.contains("不能为空") || message.contains("缺少") || message.contains("不能用于") ||
+            message.contains("没有可用") || message.contains("请求 JSON")
+        ) 400 else 502
+
+    private fun sendMediaError(ex: HttpExchange, code: Int, message: String, openAiStyle: Boolean = false) {
+        val body = if (openAiStyle) {
+            buildJsonObject {
+                putJsonObject("error") {
+                    put("message", message)
+                    put("type", "media_generation_error")
+                }
+            }
+        } else {
+            buildJsonObject {
+                put("success", false)
+                put("error", message)
+                put("message", message)
+            }
+        }
+        sendJson(ex, code, body.toString())
+    }
+
+    private fun originOf(ex: HttpExchange): String {
+        val proto = ex.requestHeaders.getFirst("X-Forwarded-Proto")?.substringBefore(',')?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: "http"
+        val host = ex.requestHeaders.getFirst("X-Forwarded-Host")?.substringBefore(',')?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: ex.requestHeaders.getFirst("Host")?.trim()
+            ?: "127.0.0.1:${settings.port}"
+        return "$proto://$host"
+    }
+
     companion object {
-        const val VERSION = "1.1.1"
+        const val VERSION = "1.1.2"
     }
 }
 

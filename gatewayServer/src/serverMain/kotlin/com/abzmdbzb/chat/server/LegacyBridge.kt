@@ -479,7 +479,7 @@ class LegacyBridge(legacyDirOverride: String? = null) {
                         val provider = rs.getString(1).orEmpty()
                         val modelId = rs.getString(2).orEmpty()
                         if (modelId.isBlank()) continue
-                        if (!isChatModel(modelId)) {
+                        if (!isChatModel(modelId) && !isMediaModel(modelId)) {
                             skippedModels++
                             continue
                         }
@@ -620,6 +620,30 @@ class LegacyBridge(legacyDirOverride: String? = null) {
             if (NON_CHAT_MODEL_IDS.any { it.equals(id, ignoreCase = true) }) return false
             return NON_CHAT_KEYWORDS.none { lower.contains(it) }
         }
+
+        /** 识别图片 / 视频生成模型（这些模型不进入对话模型列表，但保留在渠道模型里供媒体生成服务使用）。 */
+        fun mediaKind(modelId: String): String {
+            val id = modelId.trim().lowercase()
+            if (id.isBlank()) return ""
+            if (id in DEPRECATED_AGNES_MODELS) return ""
+            if (id.contains("detector") || id.contains("understanding") || id.contains("embed") ||
+                id.contains("rerank") || id.contains("guard") || id.contains("safety")
+            ) return ""
+            if (id.startsWith("agnes-image-")) return "image"
+            if (id.startsWith("agnes-video-")) return "video"
+            val imageKeywords = listOf(
+                "flux", "stable-diffusion", "sdxl", "dall-e", "gpt-image", "seedream", "seededit",
+                "qwen-image", "kolors", "imagen", "recraft", "midjourney",
+            )
+            if (imageKeywords.any { id.contains(it) }) return "image"
+            val videoKeywords = listOf("sora", "veo-", "kling", "wan2", "seedance", "runway", "pika", "luma", "video-gen")
+            if (videoKeywords.any { id.contains(it) }) return "video"
+            return ""
+        }
+
+        fun isMediaModel(modelId: String): Boolean = mediaKind(modelId).isNotEmpty()
+
+        fun isSupportedModel(modelId: String): Boolean = isChatModel(modelId) || isMediaModel(modelId)
 
         /** 按环境变量 ABZ_LEGACY_DIR → 系统属性 → 常见桌面路径顺序查找旧网关目录。 */
         fun discoverLegacyDir(override: String?): File? {

@@ -214,6 +214,15 @@ data class AppSettings(
     val checkUpdatesOnLaunch: Boolean = true,
     /** 插件市场索引地址；默认指向 AbzmdbzbPluginMarket 仓库 */
     val pluginMarketUrl: String = com.abzmdbzb.chat.DEFAULT_PLUGIN_MARKET_URL,
+    /** 图片生成：选中的模型与参数（模型为空时使用网关默认生图模型） */
+    val imageModel: String = "",
+    val imageAspectRatio: String = "1:1",
+    val imageSize: String = "1K",
+    /** 视频生成：选中的模型与参数（模型为空时使用网关默认生视频模型） */
+    val videoModel: String = "",
+    val videoAspectRatio: String = "16:9",
+    val videoSize: String = "720P",
+    val videoSeconds: Int = 5,
 )
 
 /** 通用对话场景公认最平衡的默认采样温度。 */

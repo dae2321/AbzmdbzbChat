@@ -75,6 +75,7 @@ class ServerController(
     override val catalog: ModelCatalog = ModelCatalog(dataDir)
     override val engine: GatewayEngine = GatewayEngine(createHttpTransport())
     val embedding: EmbeddingService = EmbeddingService(engine)
+    val media: MediaGenerationService = MediaGenerationService(this, dataDir)
     private val configStore = ConfigStore(dataDir)
     val legacy: LegacyBridge = LegacyBridge()
 
@@ -402,6 +403,7 @@ class ServerController(
 
     fun shutdown() {
         runCatching { if (autoStartEnabled) automation.stop() }
+        runCatching { media.shutdown() }
         stopServerInternal()
     }
 

@@ -100,6 +100,84 @@ data class RemoteModelsResponse(
     val defaultModel: String = "",
 )
 
+/** 图片 / 视频生成模型信息（与对话模型分开展示、分开选择）。 */
+@Serializable
+data class RemoteMediaModel(
+    val id: String,
+    val provider: String = "",
+    /** image 或 video */
+    val kind: String = "image",
+    val sizes: List<String> = emptyList(),
+    val aspectRatios: List<String> = emptyList(),
+    val minSeconds: Int = 0,
+    val maxSeconds: Int = 0,
+    val defaultSize: String = "",
+    val defaultAspectRatio: String = "",
+)
+
+@Serializable
+data class RemoteMediaModelsResponse(
+    val models: List<RemoteMediaModel> = emptyList(),
+    val defaultImageModel: String = "",
+    val defaultVideoModel: String = "",
+)
+
+@Serializable
+data class RemoteImageRequest(
+    val model: String,
+    val prompt: String,
+    val aspectRatio: String = "1:1",
+    val size: String = "1K",
+    val n: Int = 1,
+)
+
+@Serializable
+data class RemoteGeneratedImage(
+    val id: String = "",
+    /** 网关媒体文件接口路径（如 /api/media/files/xxx），需要携带网关令牌下载 */
+    val fileUrl: String = "",
+    /** 上游返回的原始 URL（可能过期，仅作兜底） */
+    val url: String = "",
+    val mime: String = "image/png",
+)
+
+@Serializable
+data class RemoteImageResult(
+    val success: Boolean = false,
+    val model: String = "",
+    val providerName: String = "",
+    val images: List<RemoteGeneratedImage> = emptyList(),
+    val error: String? = null,
+    val elapsedMs: Long = 0,
+)
+
+@Serializable
+data class RemoteVideoRequest(
+    val model: String,
+    val prompt: String,
+    /** text / image；首版客户端使用 text 文生视频 */
+    val mode: String = "text",
+    val seconds: String = "5",
+    val size: String = "720P",
+    val aspectRatio: String = "16:9",
+)
+
+@Serializable
+data class RemoteVideoTask(
+    val id: String = "",
+    /** queued / in_progress / completed / failed / canceled */
+    val status: String = "queued",
+    val progress: Int = 0,
+    val url: String = "",
+    /** 网关缓存后的视频文件接口路径 */
+    val fileUrl: String = "",
+    val error: String? = null,
+    val model: String = "",
+    val providerName: String = "",
+    val elapsedSec: Double = 0.0,
+    val createdAt: Long = 0,
+)
+
 /** 客户端调用网关 /api/embeddings 的结果（网关内部按 OpenAI 格式返回，这里做轻量封装）。 */
 data class RemoteEmbeddingResult(
     val vectors: List<List<Float>> = emptyList(),

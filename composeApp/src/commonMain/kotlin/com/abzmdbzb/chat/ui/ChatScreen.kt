@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -89,6 +90,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.abzmdbzb.chat.AppController
 import com.abzmdbzb.chat.ActiveToolRun
 import com.abzmdbzb.chat.GatewayConnectionState
@@ -97,9 +99,11 @@ import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.ModelMetaFormat
 import com.abzmdbzb.chat.core.model.WorkspaceConfig
 import com.abzmdbzb.chat.core.model.generationFor
+import com.abzmdbzb.chat.core.remote.RemoteMediaModel
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatAttachment
+import com.abzmdbzb.chat.model.ChatMedia
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.FileChange
@@ -214,7 +218,11 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
             )
         }
     }
-    if (showModelPicker) ModelPickerDialog(controller) { showModelPicker = false }
+    if (showModelPicker) {
+        ModelPickerDialog(controller, mediaKind = controller.composerMode.takeIf { it != "chat" }.orEmpty()) {
+            showModelPicker = false
+        }
+    }
     if (renaming) {
         TextInputDialog(
             title = "重命名对话",
@@ -1026,12 +1034,276 @@ private fun ToolbarControl(
 @Composable
 private fun ModelControl(controller: AppController, onClick: () -> Unit, maxWidth: Dp = 240.dp) {
     val colors = MaterialTheme.colorScheme
+    val mode = controller.composerMode
+    val label = if (mode == "chat") {
+        controller.modelLabel(controller.selectedModel)
+    } else {
+        controller.effectiveMediaModel(mode)?.id ?: "选择模型"
+    }
     ToolbarControl(expanded = false, onClick = onClick) {
         Text(
-            controller.modelLabel(controller.selectedModel),
+            label,
             fontSize = 12.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = maxWidth),
         )
+    }
+}
+
+private fun mediaModeLabel(mode: String): String = when (mode) {
+    "image" -> "图片"
+    "video" -> "视频"
+    else -> "对话"
+}
+
+private fun mediaModeIcon(mode: String) = when (mode) {
+    "image" -> AppIcons.Image
+    "video" -> AppIcons.Video
+    else -> AppIcons.Chat
+}
+
+/** 输入框左下角的模式切换：文本对话 / 图片生成 / 视频生成。 */
+@Composable
+private fun ComposerModeControl(controller: AppController, compact: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val mode = controller.composerMode
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        ToolbarControl(expanded = menu, onClick = { menu = true }) {
+            if (!compact) Icon(mediaModeIcon(mode), null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+            if (!compact) Spacer(Modifier.width(5.dp))
+            Text(
+                mediaModeLabel(mode),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.onSurface,
+                maxLines = 1,
+            )
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            listOf(
+                Triple("chat", "对话", "文本对话与 Agent 任务"),
+                Triple("image", "图片生成", "用提示词生成图片"),
+                Triple("video", "视频生成", "用提示词生成短视频"),
+            ).forEach { (value, label, desc) ->
+                val selected = mode == value
+                DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(mediaModeIcon(value), null, Modifier.size(16.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant)
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    label, fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) colors.primary else colors.onSurface,
+                                )
+                                Text(desc, fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+                            }
+                        }
+                    },
+                    trailingIcon = if (selected) {
+                        { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                    } else null,
+                    onClick = {
+                        menu = false
+                        controller.selectComposerMode(value)
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** 生成参数：桌面端以内联下拉呈现，移动端压缩为一个“参数”按钮弹出面板。 */
+@Composable
+private fun MediaParamControl(controller: AppController, desktop: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val mode = controller.composerMode
+    val model = controller.effectiveMediaModel(mode)
+    if (model == null) {
+        ToolbarControl(expanded = false, onClick = { controller.refreshMediaModels() }) {
+            Icon(AppIcons.Refresh, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+            Spacer(Modifier.width(4.dp))
+            Text("刷新生成模型", fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1)
+        }
+        return
+    }
+    if (desktop) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (mode == "image") {
+                ParamOptionChip("比例", controller.imageAspectRatio(), model.aspectRatios.ifEmpty { listOf("1:1", "3:4", "4:3", "16:9", "9:16") }) {
+                    controller.setImageAspectRatio(it)
+                }
+                ParamOptionChip("画质", controller.imageSize(), model.sizes.ifEmpty { listOf("1K", "2K", "3K", "4K") }) {
+                    controller.setImageSize(it)
+                }
+            } else {
+                ParamOptionChip("比例", controller.videoAspectRatio(), model.aspectRatios.ifEmpty { listOf("1:1", "3:4", "4:3", "16:9", "9:16") }) {
+                    controller.setVideoAspectRatio(it)
+                }
+                ParamOptionChip("清晰度", controller.videoSize(), model.sizes.ifEmpty { listOf("720P", "1080P", "1K", "2K") }) {
+                    controller.setVideoSize(it)
+                }
+                ParamChip(
+                    "时长",
+                    "${controller.videoSeconds()}s",
+                    videoDurationOptions(controller.videoSeconds(), model).map { "${it}s" to "${it}" },
+                ) { value ->
+                    value.toIntOrNull()?.let { controller.setVideoSeconds(it) }
+                }
+            }
+        }
+        return
+    }
+    var show by remember { mutableStateOf(false) }
+    ToolbarControl(expanded = show, onClick = { show = true }) {
+        Text("参数", fontSize = 12.sp, color = colors.onSurface, maxLines = 1)
+    }
+    if (show) {
+        StudioDialog(
+            title = if (mode == "image") "图片生成参数" else "视频生成参数",
+            subtitle = model.id,
+            onDismiss = { show = false },
+            width = 380.dp,
+            icon = mediaModeIcon(mode),
+            footer = {
+                Spacer(Modifier.weight(1f))
+                StudioButton("完成", onClick = { show = false }, primary = true, compact = true)
+            },
+        ) {
+            MediaParamEditor(controller, mode)
+        }
+    }
+}
+
+private fun videoDurationOptions(selected: Int, model: RemoteMediaModel): List<Int> {
+    val min = model.minSeconds.takeIf { it > 0 } ?: 4
+    val max = model.maxSeconds.takeIf { it > 0 } ?: 12
+    val standard = listOf(4, 5, 6, 8, 10, 12).filter { it in min..max }.toMutableList()
+    if (standard.isEmpty()) standard.addAll(min..max)
+    if (selected in min..max && selected !in standard) standard.add(selected)
+    return standard.sorted()
+}
+
+@Composable
+private fun ParamChip(
+    title: String,
+    current: String,
+    options: List<Pair<String, String>>,
+    onSelect: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        ToolbarControl(expanded = menu, onClick = { menu = true }) {
+            Text("$title $current", fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            Text(
+                title,
+                fontSize = 11.sp, color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+            options.forEach { (label, value) ->
+                val selected = label == current
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            label, fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) colors.primary else colors.onSurface,
+                        )
+                    },
+                    trailingIcon = if (selected) {
+                        { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                    } else null,
+                    onClick = {
+                        menu = false
+                        onSelect(value)
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** 简单选项组：options 为展示文案，回调直接回传选中的文案。 */
+@Composable
+private fun ParamOptionChip(
+    title: String,
+    current: String,
+    options: List<String>,
+    onSelect: (String) -> Unit,
+) {
+    ParamChip(title, current, options.map { it to it }, onSelect)
+}
+
+@Composable
+private fun MediaParamEditor(controller: AppController, mode: String) {
+    val colors = MaterialTheme.colorScheme
+    val model = controller.effectiveMediaModel(mode) ?: return
+    val ratios = model.aspectRatios.ifEmpty { listOf("1:1", "3:4", "4:3", "16:9", "9:16") }
+    if (mode == "image") {
+        ParamSectionLabel("画面比例")
+        ChoiceGrid(ratios, controller.imageAspectRatio()) { controller.setImageAspectRatio(it) }
+        ParamSectionLabel("画质")
+        ChoiceGrid(model.sizes.ifEmpty { listOf("1K", "2K", "3K", "4K") }, controller.imageSize()) { controller.setImageSize(it) }
+    } else {
+        ParamSectionLabel("画面比例")
+        ChoiceGrid(ratios, controller.videoAspectRatio()) { controller.setVideoAspectRatio(it) }
+        ParamSectionLabel("清晰度")
+        ChoiceGrid(model.sizes.ifEmpty { listOf("720P", "1080P", "1K", "2K") }, controller.videoSize()) { controller.setVideoSize(it) }
+        val selectedSeconds = controller.videoSeconds()
+        ParamSectionLabel("时长")
+        ChoiceGrid(
+            videoDurationOptions(selectedSeconds, model).map { "${it}s" },
+            "${selectedSeconds}s",
+        ) { label ->
+            controller.setVideoSeconds(label.removeSuffix("s").toIntOrNull() ?: selectedSeconds)
+        }
+    }
+}
+
+@Composable
+private fun ParamSectionLabel(text: String) {
+    Text(
+        text,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+}
+
+@Composable
+private fun ChoiceGrid(options: List<String>, selected: String, columns: Int = 4, onSelect: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        options.chunked(columns).forEach { rowItems ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                rowItems.forEach { option ->
+                    val isSelected = option == selected
+                    Box(
+                        Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) colors.primary.copy(alpha = 0.14f) else colors.surfaceContainerHigh)
+                            .border(1.dp, if (isSelected) colors.primary.copy(alpha = 0.7f) else colors.outlineVariant, RoundedCornerShape(10.dp))
+                            .clickable { onSelect(option) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            option,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) colors.primary else colors.onSurface,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                repeat((columns - rowItems.size).coerceAtLeast(0)) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
     }
 }
 
@@ -1229,7 +1501,7 @@ private fun MessageList(
         }
     }
     if (conv.messages.isEmpty()) {
-        EmptyState(modifier, onSuggestion, controller.activeWorkspace().name)
+        EmptyState(modifier, onSuggestion, controller.activeWorkspace().name, controller.composerMode)
     } else {
         LazyColumn(
             state = listState,
@@ -1294,15 +1566,32 @@ private val mobileSuggestions = listOf(
     ),
 )
 
+private val imageSuggestions = listOf(
+    SuggestionItem("01", "电影感画面", "霓虹、雨夜、强光影对比", "生成一张电影感画面：雨夜霓虹街道，人物撑着透明雨伞，冷暖光影对比"),
+    SuggestionItem("02", "产品静物", "干净背景与柔和棚拍光", "生成一张产品静物图：白色陶瓷咖啡杯放在浅灰石台上，柔和侧光，极简背景"),
+    SuggestionItem("03", "治愈系插画", "温暖配色与手绘质感", "生成一张治愈系插画：窗边晒太阳的橘猫，暖色阳光，手绘水彩质感"),
+)
+
+private val videoSuggestions = listOf(
+    SuggestionItem("01", "海浪与礁石", "自然风光，镜头缓慢推进", "海浪拍打礁石，夕阳逆光，镜头缓慢向前推进，电影质感"),
+    SuggestionItem("02", "城市夜景", "霓虹街道，延时摄影感", "雨后的城市夜景，霓虹倒映在湿润路面，车流缓慢驶过，镜头平稳横移"),
+    SuggestionItem("03", "萌宠日常", "柔软光线与自然动作", "一只金毛犬在草地上朝镜头奔跑，阳光透过树叶洒下，镜头低角度跟拍"),
+)
+
 @Composable
 private fun EmptyState(
     modifier: Modifier = Modifier,
     onSuggestion: (String) -> Unit = {},
     workspaceName: String = "",
+    mode: String = "chat",
 ) {
     val colors = MaterialTheme.colorScheme
     val mobile = !isDesktopPlatform
-    val suggestions = if (mobile) mobileSuggestions else emptySuggestions
+    val suggestions = when (mode) {
+        "image" -> imageSuggestions
+        "video" -> videoSuggestions
+        else -> if (mobile) mobileSuggestions else emptySuggestions
+    }
     val wsName = workspaceName.ifBlank { "默认工作区" }
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
@@ -1320,7 +1609,11 @@ private fun EmptyState(
             HeroEmblem()
             Spacer(Modifier.height(24.dp))
             Text(
-                if (mobile) "今天想聊点什么？" else "今天要处理什么？",
+                when (mode) {
+                    "image" -> if (mobile) "想生成什么画面？" else "想生成什么图片？"
+                    "video" -> if (mobile) "想生成什么视频？" else "想生成什么视频？"
+                    else -> if (mobile) "今天想聊点什么？" else "今天要处理什么？"
+                },
                 fontSize = if (mobile) 28.sp else 32.sp,
                 fontWeight = FontWeight.Medium,
                 fontFamily = appDisplayFont(),
@@ -1330,10 +1623,14 @@ private fun EmptyState(
             )
             Spacer(Modifier.height(10.dp))
             Text(
-                if (mobile) "提问、写作、翻译、查资料，直接说就好。" else "直接读写当前工作区文件、运行命令，或调用浏览器与电脑工具。",
+                when (mode) {
+                    "image" -> "描述画面、风格和光影，直接生成图片。"
+                    "video" -> "描述场景和镜头运动，生成一段短视频。"
+                    else -> if (mobile) "提问、写作、翻译、查资料，直接说就好。" else "直接读写当前工作区文件、运行命令，或调用浏览器与电脑工具。"
+                },
                 fontSize = 13.sp, color = colors.onSurfaceVariant, lineHeight = 21.sp, textAlign = TextAlign.Center,
             )
-            if (!mobile) {
+            if (!mobile && mode == "chat") {
                 Spacer(Modifier.height(10.dp))
                 Box(
                     Modifier.clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainerLow)
@@ -1492,6 +1789,20 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
                         Text("运行中引导", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
                     }
                 }
+                if (msg.mediaMode.isNotBlank()) {
+                    Row(
+                        Modifier.clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainerHigh)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(mediaModeIcon(msg.mediaMode), null, tint = colors.onSurfaceVariant, modifier = Modifier.size(11.dp))
+                        Text(
+                            if (msg.mediaMode == "video") "生成视频" else "生成图片",
+                            fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
                 if (msg.attachments.isNotEmpty()) {
                     val images = msg.attachments.filter { it.kind == "image" }
                     val files = msg.attachments.filter { it.kind != "image" }
@@ -1587,7 +1898,7 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
                     Text(msg.model, fontSize = 10.5.sp, fontFamily = appMonoFont(), color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 260.dp))
                 }
-                if (generating && msg.content.isBlank()) {
+                if (generating && msg.content.isBlank() && msg.mediaMode.isBlank()) {
                     Spacer(Modifier.width(2.dp))
                     TypingDots(alpha = 0.8f)
                 }
@@ -1595,9 +1906,24 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
             if (msg.reasoning.isNotBlank()) {
                 ReasoningPanel(msg.reasoning, thinking = generating && msg.content.isBlank())
             }
+            if (msg.mediaMode.isNotBlank()) {
+                if (msg.media.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        msg.media.forEachIndexed { index, media ->
+                            GeneratedMediaCard(controller, conv.id, msg.id, index, media)
+                        }
+                    }
+                }
+                if (msg.mediaStatus == "queued" || msg.mediaStatus == "in_progress") {
+                    MediaProgressCard(msg)
+                }
+                if (msg.mediaStatus == "canceled" && msg.media.isEmpty()) {
+                    Text("已取消生成", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                }
+            }
             if (msg.content.isNotBlank()) {
                 MarkdownContent(msg.content)
-            } else if (generating && msg.error == null) {
+            } else if (generating && msg.error == null && msg.mediaMode.isBlank()) {
                 TypingDots()
             }
             if (msg.toolCalls.isNotEmpty()) {
@@ -1656,7 +1982,7 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
                     }
                 }
             }
-            if (msg.content.isNotBlank() || msg.usage != null) {
+            if (msg.content.isNotBlank() || msg.usage != null || msg.media.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     msg.usage?.let { u ->
                         if (u.totalTokens > 0) {
@@ -1677,6 +2003,207 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
                     }
                 }
             }
+        }
+    }
+}
+
+private fun aspectRatioValue(label: String): Float {
+    val parts = label.split(":")
+    val w = parts.getOrNull(0)?.trim()?.toFloatOrNull()
+    val h = parts.getOrNull(1)?.trim()?.toFloatOrNull()
+    return if (w != null && h != null && w > 0f && h > 0f) (w / h).coerceIn(0.4f, 2.5f) else 1f
+}
+
+@Composable
+private fun GeneratedMediaCard(
+    controller: AppController,
+    convId: String,
+    msgId: String,
+    index: Int,
+    media: ChatMedia,
+) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(16.dp)
+    val ratio = remember(media.aspectRatio) { aspectRatioValue(media.aspectRatio) }
+    var preview by remember(msgId, index) { mutableStateOf(false) }
+    if (media.kind == "video") {
+        val seconds = media.durationSec.takeIf { it > 0 } ?: 0
+        Column(
+            Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(ratio).clip(shape)
+                    .background(Brush.linearGradient(listOf(colors.surfaceContainerHigh, colors.surfaceContainerLow)))
+                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), shape)
+                    .clickable { controller.openGeneratedMedia(convId, msgId, index) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier.size(56.dp).clip(CircleShape).background(colors.primary.copy(alpha = 0.92f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(AppIcons.Play, "播放视频", Modifier.size(26.dp), tint = Color.White)
+                }
+                Row(
+                    Modifier.align(Alignment.BottomStart).padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = 0.5f))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(AppIcons.Video, null, Modifier.size(11.dp), tint = Color.White)
+                    Text(
+                        if (seconds > 0) "视频 · ${seconds}s" else "视频",
+                        fontSize = 10.5.sp, color = Color.White,
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    listOfNotNull(
+                        media.model.takeIf { it.isNotBlank() },
+                        media.aspectRatio.takeIf { it.isNotBlank() },
+                    ).joinToString(" · "),
+                    fontSize = 10.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                MediaActionChip("播放", AppIcons.Play) { controller.openGeneratedMedia(convId, msgId, index) }
+                MediaActionChip("保存", AppIcons.Download) { controller.saveGeneratedMedia(convId, msgId, index) }
+            }
+        }
+        return
+    }
+    val bitmap = remember(media.base64) { if (media.base64.isNotBlank()) decodeImageBase64(media.base64) else null }
+    Column(
+        Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(ratio).clip(shape)
+                .background(colors.surfaceContainerLow)
+                .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), shape)
+                .clickable {
+                    if (bitmap != null) preview = true else controller.openGeneratedMedia(convId, msgId, index)
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "生成的图片",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(AppIcons.Image, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
+                    Text("点击打开图片", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                listOfNotNull(
+                    media.model.takeIf { it.isNotBlank() },
+                    media.aspectRatio.takeIf { it.isNotBlank() },
+                ).joinToString(" · "),
+                fontSize = 10.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            MediaActionChip("查看", AppIcons.Expand) {
+                if (bitmap != null) preview = true else controller.openGeneratedMedia(convId, msgId, index)
+            }
+            MediaActionChip("保存", AppIcons.Download) { controller.saveGeneratedMedia(convId, msgId, index) }
+        }
+    }
+    if (preview && bitmap != null) {
+        MediaPreviewDialog(
+            bitmap = bitmap,
+            onDismiss = { preview = false },
+            onSave = { controller.saveGeneratedMedia(convId, msgId, index) },
+        )
+    }
+}
+
+@Composable
+private fun MediaActionChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(icon, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+        Text(label, fontSize = 11.5.sp, color = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun MediaPreviewDialog(
+    bitmap: androidx.compose.ui.graphics.ImageBitmap,
+    onDismiss: () -> Unit,
+    onSave: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.9f)).padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier.widthIn(max = 920.dp).fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "图片预览",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 660.dp).clip(RoundedCornerShape(12.dp)),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    StudioButton("保存到本地", onClick = onSave, primary = true)
+                    StudioButton("关闭", onClick = onDismiss)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaProgressCard(msg: ChatMessage) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(14.dp)
+    val isVideo = msg.mediaMode == "video"
+    val progress = when {
+        msg.mediaStatus == "queued" -> 0.06f
+        msg.mediaProgress > 0 -> (msg.mediaProgress.coerceIn(0, 100) / 100f)
+        else -> 0.2f
+    }
+    val statusText = when {
+        msg.mediaStatus == "queued" -> if (isVideo) "视频任务排队中…" else "准备生成图片…"
+        !isVideo && msg.mediaProgress >= 90 -> "正在保存图片…"
+        isVideo -> if (msg.mediaProgress > 0) "正在生成视频 ${msg.mediaProgress.coerceIn(0, 100)}%" else "正在生成视频…"
+        else -> "正在生成图片…"
+    }
+    Column(
+        Modifier.widthIn(max = 420.dp).fillMaxWidth().clip(shape)
+            .background(colors.surfaceContainerLow)
+            .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(mediaModeIcon(msg.mediaMode), null, Modifier.size(15.dp), tint = colors.primary)
+            Spacer(Modifier.width(8.dp))
+            Text(statusText, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+        }
+        Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(colors.outlineVariant)) {
+            Box(Modifier.fillMaxWidth(progress).height(4.dp).background(colors.primary))
+        }
+        if (isVideo) {
+            Text("通常需要 1–3 分钟，期间可以继续输入下一条内容排队", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
         }
     }
 }
@@ -1791,9 +2318,18 @@ private fun DesktopComposer(
     val picker = rememberAttachmentPicker { picked ->
         onAttachmentsChange((attachments + picked).take(MAX_PENDING_ATTACHMENTS))
     }
-    val canGuide = generating && controller.guidanceAvailable
+    val mode = controller.composerMode
+    val canGuide = generating && controller.guidanceAvailable && mode == "chat"
     fun submit() {
         val t = text.trim()
+        if (mode == "image" || mode == "video") {
+            if (t.isNotEmpty()) {
+                controller.generateMedia(t, mode)
+                onTextChange("")
+                onAttachmentsChange(emptyList())
+            }
+            return
+        }
         if (t.isNotEmpty() || attachments.isNotEmpty()) {
             controller.sendMessage(t, attachments)
             onTextChange("")
@@ -1841,6 +2377,15 @@ private fun MobileComposer(controller: AppController, generating: Boolean) {
     }
     fun submit() {
         val t = text.trim()
+        val mode = controller.composerMode
+        if (mode == "image" || mode == "video") {
+            if (t.isNotEmpty()) {
+                controller.generateMedia(t, mode)
+                text = ""
+                attachments = emptyList()
+            }
+            return
+        }
         if (t.isNotEmpty() || attachments.isNotEmpty()) {
             controller.sendMessage(t, attachments)
             text = ""
@@ -1860,7 +2405,11 @@ private fun MobileComposer(controller: AppController, generating: Boolean) {
         onPickAttachment = { picker.launch() },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).navigationBarsPadding(),
     )
-    if (showModelPicker) ModelPickerDialog(controller) { showModelPicker = false }
+    if (showModelPicker) {
+        ModelPickerDialog(controller, mediaKind = controller.composerMode.takeIf { it != "chat" }.orEmpty()) {
+            showModelPicker = false
+        }
+    }
 }
 
 @Composable
@@ -1880,8 +2429,10 @@ private fun ComposerField(
 ) {
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
+    val mode = controller.composerMode
+    val isChatMode = mode == "chat"
     val shape = RoundedCornerShape(18.dp)
-    val hasContent = text.isNotBlank() || attachments.isNotEmpty()
+    val hasContent = text.isNotBlank() || (isChatMode && attachments.isNotEmpty())
     val borderColor by animateColorAsState(
         if (focused) colors.primary.copy(alpha = 0.5f) else colors.outlineVariant,
         tween(180), label = "composer_border",
@@ -1896,7 +2447,7 @@ private fun ComposerField(
             .clip(shape).background(containerColor).border(1.dp, borderColor, shape)
             .padding(start = 18.dp, end = 12.dp, top = 13.dp, bottom = 10.dp),
     ) {
-        if (attachments.isNotEmpty()) {
+        if (attachments.isNotEmpty() && isChatMode) {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1916,7 +2467,7 @@ private fun ComposerField(
                 .onFocusChanged { focused = it.isFocused }
                 .let { m ->
                     if (desktop) m.onPreviewKeyEvent { e ->
-                        if (e.type == KeyEventType.KeyDown && (e.isCtrlPressed || e.isMetaPressed) && e.key == Key.V) {
+                        if (e.type == KeyEventType.KeyDown && isChatMode && (e.isCtrlPressed || e.isMetaPressed) && e.key == Key.V) {
                             val pasted = readClipboardAttachments()
                             if (pasted.isNotEmpty()) {
                                 onAttachmentsChange((attachments + pasted).take(MAX_PENDING_ATTACHMENTS))
@@ -1939,6 +2490,8 @@ private fun ComposerField(
                     if (text.isEmpty()) {
                         Text(
                             when {
+                                mode == "image" -> "描述想生成的图片，例如：雪地里奔跑的橘猫，电影感光影…"
+                                mode == "video" -> "描述想生成的视频画面与动作，例如：海浪拍打礁石，镜头缓慢推进…"
                                 !desktop -> if (generating) "生成中：输入消息将排队发送…" else "给 Abzmdbzb 发送消息…"
                                 generating && onSubmitGuidance != null -> "生成中：Enter 排队，Ctrl+Enter 立即引导…"
                                 generating -> "生成中：Enter 排队，当前回复结束后自动发送…"
@@ -1954,30 +2507,45 @@ private fun ComposerField(
         )
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (onPickAttachment != null) {
+            if (isChatMode && onPickAttachment != null) {
                 StudioIconButton(AppIcons.Paperclip, "添加文件或图片", onClick = onPickAttachment, size = if (desktop) 28.dp else 30.dp)
                 Spacer(Modifier.width(if (desktop) 4.dp else 2.dp))
             }
+            ComposerModeControl(controller, compact = !desktop)
+            Spacer(Modifier.width(if (desktop) 2.dp else 2.dp))
+            ModelControl(
+                controller,
+                onOpenModels,
+                maxWidth = when {
+                    desktop && isChatMode -> 240.dp
+                    desktop -> 210.dp
+                    else -> 96.dp
+                },
+            )
+            Spacer(Modifier.width(if (desktop) 4.dp else 2.dp))
             if (desktop) {
-                ModelControl(controller, onOpenModels)
-                Spacer(Modifier.width(4.dp))
                 Box(Modifier.width(1.dp).height(13.dp).background(colors.outlineVariant))
                 Spacer(Modifier.width(4.dp))
-                AgentControl(controller)
-                Spacer(Modifier.width(4.dp))
+            }
+            if (isChatMode) {
+                if (desktop) {
+                    AgentControl(controller)
+                    Spacer(Modifier.width(4.dp))
+                }
                 GenerationParamControl(controller)
+            } else {
+                MediaParamControl(controller, desktop = desktop)
+            }
+            if (desktop) {
                 Spacer(Modifier.weight(1f))
-                Text("Shift+Enter 换行", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.5f))
+                Text(if (isChatMode) "Shift+Enter 换行" else "Enter 生成", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.5f))
                 Spacer(Modifier.width(12.dp))
             } else {
-                ModelControl(controller, onOpenModels, maxWidth = 132.dp)
-                Spacer(Modifier.width(2.dp))
-                GenerationParamControl(controller)
                 Spacer(Modifier.weight(1f))
                 Spacer(Modifier.width(6.dp))
             }
             if (generating) {
-                if (hasContent && onSubmitGuidance != null) {
+                if (hasContent && onSubmitGuidance != null && isChatMode) {
                     onSubmitGuidance?.let { guide ->
                         Row(
                             Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
@@ -2094,7 +2662,11 @@ private fun PendingAttachmentChip(item: PastedAttachment, onRemove: () -> Unit) 
 }
 
 @Composable
-private fun ModelPickerDialog(controller: AppController, onDismiss: () -> Unit) {
+private fun ModelPickerDialog(controller: AppController, mediaKind: String = "", onDismiss: () -> Unit) {
+    if (mediaKind.isNotBlank()) {
+        MediaModelPickerDialog(controller, mediaKind, onDismiss)
+        return
+    }
     val colors = MaterialTheme.colorScheme
     var keyword by remember { mutableStateOf("") }
     val options = controller.availableModelOptions()
@@ -2199,6 +2771,111 @@ private fun ModelPickerDialog(controller: AppController, onDismiss: () -> Unit) 
                             }
                             if (selected) Icon(AppIcons.Check, null, Modifier.size(16.dp), tint = colors.primary)
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaModelPickerDialog(controller: AppController, kind: String, onDismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var keyword by remember { mutableStateOf("") }
+    val options = controller.availableMediaModels(kind)
+    val filtered = options.filter {
+        keyword.isBlank() || it.id.contains(keyword, true) || it.provider.contains(keyword, true)
+    }
+    val defaultId = if (kind == "image") controller.defaultImageModel else controller.defaultVideoModel
+    val kindLabel = if (kind == "image") "图片" else "视频"
+
+    StudioDialog(
+        title = if (kind == "image") "选择生图模型" else "选择生视频模型",
+        subtitle = "网关已配置的${kindLabel}生成模型",
+        onDismiss = onDismiss,
+        width = 460.dp,
+        icon = mediaModeIcon(kind),
+        footer = {
+            StudioButton(
+                if (controller.gatewayRefreshing) "刷新中…" else "刷新生成模型",
+                onClick = { controller.refreshMediaModels() },
+                compact = true,
+                leadingIcon = AppIcons.Refresh,
+            )
+            Spacer(Modifier.weight(1f))
+            StudioButton("完成", onClick = onDismiss, primary = true, compact = true)
+        },
+    ) {
+        StudioTextField(
+            value = keyword,
+            onValueChange = { keyword = it },
+            placeholder = "搜索模型名称、服务商…",
+            leadingIcon = { Icon(AppIcons.Search, null, Modifier.size(16.dp)) },
+            trailingIcon = {
+                if (keyword.isNotEmpty()) StudioIconButton(AppIcons.Close, "清空", onClick = { keyword = "" }, size = 28.dp)
+            },
+        )
+        if (filtered.isEmpty()) {
+            StudioNotice(
+                text = when {
+                    keyword.isNotBlank() -> "没有匹配「$keyword」的模型"
+                    options.isEmpty() && controller.gatewayState == GatewayConnectionState.ONLINE ->
+                        "网关未返回${kindLabel}生成模型：请确认服务端已配置 Agnes 通道"
+                    options.isEmpty() && controller.gatewayState == GatewayConnectionState.CHECKING -> "正在连接网关，请稍候…"
+                    options.isEmpty() -> "暂无可用${kindLabel}生成模型：请先连接网关"
+                    else -> "没有匹配的模型"
+                },
+                ok = if (options.isEmpty()) false else null,
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                filtered.forEach { m ->
+                    val selected = controller.effectiveMediaModel(kind)?.id == m.id
+                    val itemInteraction = remember(m.id) { MutableInteractionSource() }
+                    val itemHovered by itemInteraction.collectIsHoveredAsState()
+                    val itemBg by animateColorAsState(
+                        when {
+                            selected -> colors.primaryContainer.copy(alpha = 0.62f)
+                            itemHovered -> studioElevatedHover()
+                            else -> Color.Transparent
+                        },
+                        tween(130), label = "mediaModelRowBg",
+                    )
+                    val brief = buildList {
+                        if (m.provider.isNotBlank()) add(m.provider)
+                        if (m.sizes.isNotEmpty()) add(m.sizes.joinToString(" / "))
+                        if (kind == "video" && m.minSeconds > 0 && m.maxSeconds > 0) add("${m.minSeconds}–${m.maxSeconds}s")
+                        if (m.aspectRatios.isNotEmpty()) add("${m.aspectRatios.size} 种比例")
+                    }.joinToString(" · ")
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
+                            .background(itemBg)
+                            .hoverable(itemInteraction)
+                            .clickable(interactionSource = itemInteraction, indication = null) {
+                                controller.chooseMediaModel(m.id)
+                                onDismiss()
+                            }.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(mediaModeIcon(kind), null, Modifier.size(17.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    m.id, fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                                if (m.id == defaultId) StudioBadge("默认", color = AppColors.Accent)
+                            }
+                            if (brief.isNotBlank()) {
+                                Text(
+                                    brief, fontSize = 10.5.sp, color = colors.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (selected) Icon(AppIcons.Check, null, Modifier.size(16.dp), tint = colors.primary)
                     }
                 }
             }

@@ -45,7 +45,11 @@ import com.abzmdbzb.chat.core.model.migrateLegacyGatewayUrl
 import com.abzmdbzb.chat.core.model.withGenerationFor
 import com.abzmdbzb.chat.core.remote.RemoteAutoRouteInfo
 import com.abzmdbzb.chat.core.remote.RemoteAutoRouteSaveRequest
+import com.abzmdbzb.chat.core.remote.RemoteImageRequest
+import com.abzmdbzb.chat.core.remote.RemoteMediaModel
+import com.abzmdbzb.chat.core.remote.RemoteMediaModelsResponse
 import com.abzmdbzb.chat.core.remote.RemoteModelReasoning
+import com.abzmdbzb.chat.core.remote.RemoteVideoRequest
 import com.abzmdbzb.chat.core.skill.SkillCatalog
 import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
@@ -84,6 +88,7 @@ import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.previewFileChange
 import com.abzmdbzb.chat.core.tools.restoreFileChange
 import com.abzmdbzb.chat.model.ApprovalDecision
+import com.abzmdbzb.chat.model.ChatMedia
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.ConversationStoreData
@@ -99,14 +104,21 @@ import com.abzmdbzb.chat.ui.PastedAttachment
 import com.abzmdbzb.chat.ui.RootPage
 import com.abzmdbzb.chat.ui.buildAttachmentContext
 import com.abzmdbzb.chat.ui.builtinUiPlugins
+import com.abzmdbzb.chat.ui.mediaCacheDir
+import com.abzmdbzb.chat.ui.openLocalMedia
+import com.abzmdbzb.chat.ui.saveMediaToDownloads
 import com.abzmdbzb.chat.ui.toChatAttachment
+import com.abzmdbzb.chat.ui.writeMediaCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.io.encoding.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -133,12 +145,23 @@ data class ActiveToolRun(
     val startedAt: Long,
 )
 
+private data class RemoteGatewaySnapshot(
+    val health: RemoteHealth,
+    val models: List<RemoteModelInfo>,
+    val media: RemoteMediaModelsResponse?,
+)
+
 /** 生成过程中用户发送的消息，会按顺序排队，当前轮结束后自动发出。 */
 data class QueuedOutgoingMessage(
     val id: String = newId("queued"),
     val conversationId: String,
     val text: String,
     val attachments: List<PastedAttachment> = emptyList(),
+    /** 非空表示这是一条图片 / 视频生成请求（image / video） */
+    val mediaMode: String = "",
+    val mediaAspectRatio: String = "",
+    val mediaSize: String = "",
+    val mediaSeconds: Int = 0,
 )
 
 /** 语义搜索命中的一条历史对话片段。 */
@@ -243,6 +266,15 @@ class AppController(private val scope: CoroutineScope) {
         private set
     var remoteModels by mutableStateOf<List<RemoteModelInfo>>(emptyList())
         private set
+    var mediaModels by mutableStateOf<List<RemoteMediaModel>>(emptyList())
+        private set
+    var defaultImageModel by mutableStateOf("")
+        private set
+    var defaultVideoModel by mutableStateOf("")
+        private set
+    /** 输入框模式：chat 对话 / image 图片生成 / video 视频生成 */
+    var composerMode by mutableStateOf("chat")
+        private set
     var gatewayRefreshing by mutableStateOf(false)
         private set
     private var gatewayRefreshJob: Job? = null
@@ -284,6 +316,7 @@ class AppController(private val scope: CoroutineScope) {
         private set
     private var activeAgentSession: ChatAgentSession? = null
     private var chatJob: Job? = null
+    private var activeVideoTaskId: String? = null
 
     fun queuedMessagesFor(conversationId: String): List<QueuedOutgoingMessage> =
         queuedMessages.filter { it.conversationId == conversationId }
@@ -711,6 +744,145 @@ fun archivedConversations(): List<Conversation> =
     fun availableModels(): List<Pair<String, String>> =
         availableModelOptions().map { it.key to it.group }
 
+    // ------------------------------------------------------------------
+    // 图片 / 视频生成：模型目录与参数
+    // ------------------------------------------------------------------
+
+    fun selectComposerMode(mode: String) {
+        val next = if (mode == "image" || mode == "video") mode else "chat"
+        if (composerMode == next) return
+        composerMode = next
+        if (next != "chat" && mediaModels.isEmpty() && gatewayState == GatewayConnectionState.ONLINE) {
+            refreshMediaModels()
+        }
+        ticker++
+    }
+
+    private fun applyMediaCatalog(catalog: com.abzmdbzb.chat.core.remote.RemoteMediaModelsResponse) {
+        mediaModels = catalog.models
+        defaultImageModel = catalog.defaultImageModel
+        defaultVideoModel = catalog.defaultVideoModel
+        ticker++
+    }
+
+    private var mediaRefreshJob: Job? = null
+
+    fun refreshMediaModels() {
+        val url = config.settings.gatewayUrl
+        val token = config.settings.gatewayToken
+        mediaRefreshJob?.cancel()
+        mediaRefreshJob = scope.launch {
+            val res = withContext(Dispatchers.Default) { remoteGateway.mediaModels(url, token) }
+            res.onSuccess { applyMediaCatalog(it) }
+        }
+    }
+
+    fun availableMediaModels(kind: String): List<RemoteMediaModel> =
+        mediaModels.filter { it.kind == kind }
+
+    fun effectiveMediaModel(kind: String): RemoteMediaModel? {
+        val list = availableMediaModels(kind)
+        if (list.isEmpty()) return null
+        val settings = config.settings
+        val stored = if (kind == "image") settings.imageModel else settings.videoModel
+        val preferred = if (kind == "image") defaultImageModel else defaultVideoModel
+        return list.firstOrNull { it.id == stored }
+            ?: list.firstOrNull { it.id == preferred }
+            ?: list.first()
+    }
+
+    fun chooseMediaModel(modelId: String) {
+        val model = mediaModels.firstOrNull { it.id == modelId } ?: return
+        val settings = config.settings
+        val next = if (model.kind == "image") {
+            settings.copy(
+                imageModel = model.id,
+                imageAspectRatio = settings.imageAspectRatio.takeIf { it in model.aspectRatios }
+                    ?: model.defaultAspectRatio.ifBlank { model.aspectRatios.firstOrNull().orEmpty() },
+                imageSize = settings.imageSize.takeIf { it in model.sizes }
+                    ?: model.defaultSize.ifBlank { model.sizes.firstOrNull().orEmpty() },
+            )
+        } else {
+            settings.copy(
+                videoModel = model.id,
+                videoAspectRatio = settings.videoAspectRatio.takeIf { it in model.aspectRatios }
+                    ?: model.defaultAspectRatio.ifBlank { model.aspectRatios.firstOrNull().orEmpty() },
+                videoSize = settings.videoSize.takeIf { it in model.sizes }
+                    ?: model.defaultSize.ifBlank { model.sizes.firstOrNull().orEmpty() },
+                videoSeconds = clampSeconds(settings.videoSeconds, model),
+            )
+        }
+        updateSettings(next)
+        tick()
+    }
+
+    private fun clampSeconds(value: Int, model: RemoteMediaModel?): Int {
+        val min = model?.minSeconds?.takeIf { it > 0 } ?: 4
+        val max = model?.maxSeconds?.takeIf { it > 0 } ?: 12
+        return value.coerceIn(min, max)
+    }
+
+    fun imageAspectRatio(): String {
+        val model = effectiveMediaModel("image") ?: return config.settings.imageAspectRatio.ifBlank { "1:1" }
+        val stored = config.settings.imageAspectRatio
+        return stored.takeIf { model.aspectRatios.isEmpty() || it in model.aspectRatios }
+            ?: model.defaultAspectRatio.ifBlank { model.aspectRatios.firstOrNull().orEmpty() }.ifBlank { "1:1" }
+    }
+
+    fun imageSize(): String {
+        val model = effectiveMediaModel("image") ?: return config.settings.imageSize.ifBlank { "1K" }
+        val stored = config.settings.imageSize
+        return stored.takeIf { model.sizes.isEmpty() || it in model.sizes }
+            ?: model.defaultSize.ifBlank { model.sizes.firstOrNull().orEmpty() }.ifBlank { "1K" }
+    }
+
+    fun videoAspectRatio(): String {
+        val model = effectiveMediaModel("video") ?: return config.settings.videoAspectRatio.ifBlank { "16:9" }
+        val stored = config.settings.videoAspectRatio
+        return stored.takeIf { model.aspectRatios.isEmpty() || it in model.aspectRatios }
+            ?: model.defaultAspectRatio.ifBlank { model.aspectRatios.firstOrNull().orEmpty() }.ifBlank { "16:9" }
+    }
+
+    fun videoSize(): String {
+        val model = effectiveMediaModel("video") ?: return config.settings.videoSize.ifBlank { "720P" }
+        val stored = config.settings.videoSize
+        return stored.takeIf { model.sizes.isEmpty() || it in model.sizes }
+            ?: model.defaultSize.ifBlank { model.sizes.firstOrNull().orEmpty() }.ifBlank { "720P" }
+    }
+
+    fun videoSeconds(): Int = clampSeconds(config.settings.videoSeconds, effectiveMediaModel("video"))
+
+    fun setImageAspectRatio(value: String) {
+        if (value.isBlank()) return
+        updateSettings(config.settings.copy(imageAspectRatio = value))
+        tick()
+    }
+
+    fun setImageSize(value: String) {
+        if (value.isBlank()) return
+        updateSettings(config.settings.copy(imageSize = value))
+        tick()
+    }
+
+    fun setVideoAspectRatio(value: String) {
+        if (value.isBlank()) return
+        updateSettings(config.settings.copy(videoAspectRatio = value))
+        tick()
+    }
+
+    fun setVideoSize(value: String) {
+        if (value.isBlank()) return
+        updateSettings(config.settings.copy(videoSize = value))
+        tick()
+    }
+
+    fun setVideoSeconds(value: Int) {
+        val next = clampSeconds(value, effectiveMediaModel("video"))
+        if (next == config.settings.videoSeconds) return
+        updateSettings(config.settings.copy(videoSeconds = next))
+        tick()
+    }
+
     /** 直接请求第三方 API 的模型列表（/models 等），用于设置页拉取模型 / 测试连接。 */
     fun fetchDirectModels(provider: DirectProviderConfig, onResult: (Result<List<String>>) -> Unit) {
         scope.launch {
@@ -779,14 +951,24 @@ fun archivedConversations(): List<Conversation> =
             try {
                 val result = withContext(Dispatchers.Default) {
                     val h = remoteGateway.health(url, token)
-                    if (h.isFailure) return@withContext Result.failure<Pair<RemoteHealth, List<RemoteModelInfo>>>(h.exceptionOrNull() ?: IllegalStateException("连接失败"))
+                    if (h.isFailure) return@withContext Result.failure<RemoteGatewaySnapshot>(h.exceptionOrNull() ?: IllegalStateException("连接失败"))
                     val m = remoteGateway.listModels(url, token)
-                    if (m.isFailure) return@withContext Result.failure<Pair<RemoteHealth, List<RemoteModelInfo>>>(m.exceptionOrNull() ?: IllegalStateException("获取模型失败"))
-                    Result.success(h.getOrThrow() to m.getOrThrow().models)
+                    if (m.isFailure) return@withContext Result.failure<RemoteGatewaySnapshot>(m.exceptionOrNull() ?: IllegalStateException("获取模型失败"))
+                    val media = remoteGateway.mediaModels(url, token).getOrNull()
+                    Result.success(RemoteGatewaySnapshot(h.getOrThrow(), m.getOrThrow().models, media))
                 }
-                result.onSuccess { (health, models) ->
+                result.onSuccess { snapshot ->
+                    val health = snapshot.health
+                    val models = snapshot.models
                     gatewayHealth = health
                     remoteModels = models
+                    if (snapshot.media != null) {
+                        applyMediaCatalog(snapshot.media)
+                    } else {
+                        mediaModels = emptyList()
+                        defaultImageModel = ""
+                        defaultVideoModel = ""
+                    }
                     gatewayState = GatewayConnectionState.ONLINE
                     gatewayError = null
                     val ids = models.map { it.id }
@@ -1727,6 +1909,330 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** 用户在当前回复生成过程中发送补充/纠正指令：桌面端 Agent 会在下一步模型调用前立即生效。 */
+    // ------------------------------------------------------------------
+    // 图片 / 视频生成
+    // ------------------------------------------------------------------
+
+    fun generateMedia(
+        raw: String,
+        mode: String,
+        aspectRatio: String = "",
+        size: String = "",
+        seconds: Int = 0,
+        targetConversationId: String? = null,
+        activate: Boolean = true,
+    ) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        val kind = if (mode == "video") "video" else if (mode == "image") "image" else return
+        val conv = if (targetConversationId != null) {
+            store.conversations.firstOrNull { it.id == targetConversationId } ?: return
+        } else activeConversation()
+        if (generatingConversationId != null) {
+            if (queuedMessages.size >= 20) {
+                notice = "排队消息已达上限（20 条），请等待当前回复完成"
+                return
+            }
+            queuedMessages = queuedMessages + QueuedOutgoingMessage(
+                conversationId = conv.id,
+                text = text,
+                mediaMode = kind,
+                mediaAspectRatio = aspectRatio,
+                mediaSize = size,
+                mediaSeconds = seconds,
+            )
+            notice = "已加入排队，将在当前生成完成后开始"
+            return
+        }
+        if (gatewayState == GatewayConnectionState.OFFLINE) {
+            notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」检查服务端"}，暂时无法生成${if (kind == "image") "图片" else "视频"}"
+            return
+        }
+        val model = effectiveMediaModel(kind)
+        if (model == null) {
+            notice = if (kind == "image") {
+                "网关暂未提供图片生成模型，请确认服务端已升级并配置 Agnes AI 渠道"
+            } else {
+                "网关暂未提供视频生成模型，请确认服务端已升级并配置 Agnes AI 渠道"
+            }
+            refreshMediaModels()
+            return
+        }
+        val effectiveRatio = when {
+            kind == "image" -> aspectRatio.takeIf { it.isNotBlank() && (model.aspectRatios.isEmpty() || it in model.aspectRatios) } ?: imageAspectRatio()
+            else -> aspectRatio.takeIf { it.isNotBlank() && (model.aspectRatios.isEmpty() || it in model.aspectRatios) } ?: videoAspectRatio()
+        }
+        val effectiveSize = when {
+            kind == "image" -> size.takeIf { it.isNotBlank() && (model.sizes.isEmpty() || it in model.sizes) } ?: imageSize()
+            else -> size.takeIf { it.isNotBlank() && (model.sizes.isEmpty() || it in model.sizes) } ?: videoSize()
+        }
+        val effectiveSeconds = if (kind == "video") clampSeconds(seconds.takeIf { it > 0 } ?: videoSeconds(), model) else 0
+        val url = config.settings.gatewayUrl
+        val token = config.settings.gatewayToken
+        val isFirstUser = conv.messages.none { it.role == Role.USER }
+        val title = if (isFirstUser) text.replace("\n", " ").take(24) else conv.title
+        val userMsg = ChatMessage(
+            role = Role.USER,
+            content = text,
+            mediaMode = kind,
+            mediaAspectRatio = effectiveRatio,
+            mediaSize = effectiveSize,
+            mediaSeconds = effectiveSeconds,
+        )
+        val assistantMsg = ChatMessage(
+            role = Role.ASSISTANT,
+            content = "",
+            model = model.id,
+            mediaMode = kind,
+            mediaStatus = "queued",
+            mediaProgress = 0,
+            mediaAspectRatio = effectiveRatio,
+            mediaSize = effectiveSize,
+            mediaSeconds = effectiveSeconds,
+        )
+        val updated = conv.copy(
+            title = title,
+            messages = conv.messages + userMsg + assistantMsg,
+            updatedAt = nowMillis(),
+            model = model.id,
+        )
+        store = store.copy(
+            conversations = store.conversations.map { if (it.id == conv.id) updated else it },
+            activeId = if (activate) conv.id else store.activeId,
+        )
+        conversationStore.save(store)
+        val convId = updated.id
+        val msgId = assistantMsg.id
+        generatingConversationId = convId
+        generatingMessageId = msgId
+        activeVideoTaskId = null
+        notice = null
+        chatJob = scope.launch {
+            try {
+                updateMessage(convId, msgId, persist = false) {
+                    it.copy(mediaStatus = "in_progress", mediaProgress = 8, error = null)
+                }
+                if (kind == "image") {
+                    val req = RemoteImageRequest(
+                        model = model.id,
+                        prompt = text,
+                        aspectRatio = effectiveRatio,
+                        size = effectiveSize,
+                        n = 1,
+                    )
+                    val res = withContext(Dispatchers.Default) { remoteGateway.generateImage(url, token, req) }
+                        .getOrElse { error(it.message ?: "图片生成失败") }
+                    if (!res.success || res.images.isEmpty()) error(res.error ?: "图片生成失败")
+                    val mediaList = ArrayList<ChatMedia>()
+                    for (img in res.images) {
+                        updateMessage(convId, msgId, persist = false) {
+                            it.copy(mediaStatus = "in_progress", mediaProgress = 70)
+                        }
+                        var bytes: ByteArray? = null
+                        if (img.fileUrl.isNotBlank()) {
+                            bytes = withContext(Dispatchers.Default) { remoteGateway.downloadMediaBytes(url, token, img.fileUrl) }.getOrNull()
+                        }
+                        if ((bytes == null || bytes.isEmpty()) && img.url.isNotBlank()) {
+                            bytes = withContext(Dispatchers.Default) { remoteGateway.downloadMediaBytes(url, token, img.url) }.getOrNull()
+                        }
+                        if (bytes == null || bytes.isEmpty()) continue
+                        mediaList.add(
+                            ChatMedia(
+                                kind = "image",
+                                fileUrl = img.fileUrl,
+                                url = img.url,
+                                base64 = Base64.Default.encode(bytes),
+                                mime = img.mime.ifBlank { "image/png" },
+                                aspectRatio = effectiveRatio,
+                                prompt = text,
+                                model = res.model.ifBlank { model.id },
+                                provider = res.providerName,
+                            )
+                        )
+                    }
+                    if (mediaList.isEmpty()) error("图片生成完成，但下载图片失败")
+                    updateMessage(convId, msgId, persist = true) {
+                        it.copy(
+                            media = mediaList,
+                            mediaStatus = "completed",
+                            mediaProgress = 100,
+                            model = res.model.ifBlank { model.id },
+                            error = null,
+                        )
+                    }
+                } else {
+                    val req = RemoteVideoRequest(
+                        model = model.id,
+                        prompt = text,
+                        mode = "text",
+                        seconds = effectiveSeconds.toString(),
+                        size = effectiveSize,
+                        aspectRatio = effectiveRatio,
+                    )
+                    val created = withContext(Dispatchers.Default) { remoteGateway.createVideoTask(url, token, req) }
+                        .getOrElse { error(it.message ?: "视频任务创建失败") }
+                    activeVideoTaskId = created.id
+                    updateMessage(convId, msgId, persist = false) {
+                        it.copy(mediaStatus = created.status, mediaProgress = created.progress.coerceAtLeast(5), error = null)
+                    }
+                    var task = created
+                    var transientFailures = 0
+                    while (task.status == "queued" || task.status == "in_progress") {
+                        delay(2000)
+                        val polled = withContext(Dispatchers.Default) { remoteGateway.videoTask(url, token, created.id) }
+                        if (polled.isFailure) {
+                            transientFailures++
+                            if (transientFailures >= 5) error(polled.exceptionOrNull()?.message ?: "查询视频任务失败")
+                            continue
+                        }
+                        transientFailures = 0
+                        task = polled.getOrThrow()
+                        updateMessage(convId, msgId, persist = false) {
+                            it.copy(
+                                mediaStatus = task.status,
+                                mediaProgress = task.progress.coerceIn(5, 99),
+                                error = null,
+                            )
+                        }
+                    }
+                    activeVideoTaskId = null
+                    when (task.status) {
+                        "completed" -> {
+                            val media = ChatMedia(
+                                kind = "video",
+                                fileUrl = task.fileUrl,
+                                url = task.url,
+                                mime = "video/mp4",
+                                aspectRatio = effectiveRatio,
+                                durationSec = effectiveSeconds,
+                                prompt = text,
+                                model = task.model.ifBlank { model.id },
+                                provider = task.providerName,
+                            )
+                            updateMessage(convId, msgId, persist = true) {
+                                it.copy(
+                                    media = listOf(media),
+                                    mediaStatus = "completed",
+                                    mediaProgress = 100,
+                                    model = task.model.ifBlank { model.id },
+                                    error = null,
+                                )
+                            }
+                        }
+                        "canceled" -> updateMessage(convId, msgId, persist = true) {
+                            it.copy(mediaStatus = "canceled", error = "已取消生成")
+                        }
+                        else -> error(task.error ?: "视频生成失败")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                val taskId = activeVideoTaskId
+                activeVideoTaskId = null
+                if (taskId != null) {
+                    withContext(NonCancellable) {
+                        runCatching { remoteGateway.cancelVideoTask(url, token, taskId) }
+                    }
+                }
+                updateMessage(convId, msgId, persist = true) { m ->
+                    m.copy(mediaStatus = "canceled", error = if (m.media.isEmpty()) "已停止生成" else null)
+                }
+            } catch (t: Throwable) {
+                val taskId = activeVideoTaskId
+                activeVideoTaskId = null
+                if (taskId != null) {
+                    withContext(NonCancellable) {
+                        runCatching { remoteGateway.cancelVideoTask(url, token, taskId) }
+                    }
+                }
+                val msg = t.message ?: "生成失败"
+                updateMessage(convId, msgId, persist = true) { m ->
+                    m.copy(mediaStatus = "failed", error = msg)
+                }
+                notice = msg
+            } finally {
+                activeVideoTaskId = null
+                if (generatingMessageId == msgId) generatingMessageId = null
+                if (generatingConversationId == convId) generatingConversationId = null
+                conversationStore.save(store)
+                scheduleMemoryIndex(convId)
+                dispatchNextQueuedMessage()
+            }
+        }
+    }
+
+    /** 生成媒体缓存文件名：同一结果重复打开 / 保存时复用同一个缓存文件。 */
+    private fun mediaCacheName(media: ChatMedia): String {
+        val key = media.fileUrl.ifBlank { media.url }.ifBlank { media.base64.take(48) }
+        val hash = key.hashCode().toUInt().toString(16)
+        val ext = when {
+            media.mime.contains("png") -> "png"
+            media.mime.contains("jpeg") || media.mime.contains("jpg") -> "jpg"
+            media.mime.contains("webp") -> "webp"
+            media.mime.contains("webm") -> "webm"
+            media.kind == "video" -> "mp4"
+            else -> "png"
+        }
+        return "gen-$hash.$ext"
+    }
+
+    private suspend fun mediaBytes(media: ChatMedia): Result<ByteArray> {
+        if (media.base64.isNotBlank()) {
+            val decoded = runCatching { Base64.Default.decode(media.base64) }.getOrNull()
+            if (decoded != null && decoded.isNotEmpty()) return Result.success(decoded)
+        }
+        val url = config.settings.gatewayUrl
+        val token = config.settings.gatewayToken
+        val source = media.fileUrl.ifBlank { media.url }
+        if (source.isNotBlank()) {
+            val first = withContext(Dispatchers.Default) { remoteGateway.downloadMediaBytes(url, token, source) }
+            if (first.isSuccess) return first
+            if (media.url.isNotBlank() && media.url != source) {
+                return withContext(Dispatchers.Default) { remoteGateway.downloadMediaBytes(url, token, media.url) }
+            }
+            return first
+        }
+        return Result.failure(IllegalStateException("没有可下载的媒体地址"))
+    }
+
+    /** 用系统播放器打开生成的视频（先下载到本地缓存）。 */
+    fun openGeneratedMedia(convId: String, msgId: String, index: Int = 0) {
+        val msg = store.conversations.firstOrNull { it.id == convId }?.messages?.firstOrNull { it.id == msgId } ?: return
+        val media = msg.media.getOrNull(index) ?: return
+        scope.launch {
+            val fileName = mediaCacheName(media)
+            val bytes = mediaBytes(media).getOrElse {
+                notice = "下载${if (media.kind == "video") "视频" else "图片"}失败：${it.message}"
+                return@launch
+            }
+            val path = writeMediaCache(fileName, bytes)
+            if (path == null) {
+                notice = "无法写入本地缓存"
+                return@launch
+            }
+            val mime = media.mime.ifBlank { if (media.kind == "video") "video/mp4" else "image/png" }
+            if (!openLocalMedia(path, mime)) {
+                notice = "无法调用系统播放器，请尝试保存到本地后打开"
+            }
+        }
+    }
+
+    /** 保存生成的图片 / 视频到系统相册或下载目录。 */
+    fun saveGeneratedMedia(convId: String, msgId: String, index: Int = 0) {
+        val msg = store.conversations.firstOrNull { it.id == convId }?.messages?.firstOrNull { it.id == msgId } ?: return
+        val media = msg.media.getOrNull(index) ?: return
+        scope.launch {
+            val bytes = mediaBytes(media).getOrElse {
+                notice = "下载${if (media.kind == "video") "视频" else "图片"}失败：${it.message}"
+                return@launch
+            }
+            val ext = mediaCacheName(media).substringAfterLast('.', "png")
+            val fileName = "abzmdbzb-${if (media.kind == "video") "video" else "image"}-${nowMillis()}.$ext"
+            val mime = media.mime.ifBlank { if (media.kind == "video") "video/mp4" else "image/png" }
+            val saved = saveMediaToDownloads(fileName, mime, bytes)
+            notice = if (saved != null) "已保存到 $saved" else "保存失败，请检查存储权限"
+        }
+    }
+
     fun sendGuidance(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()) {
         val text = raw.trim()
         if (text.isEmpty() && pastedAttachments.isEmpty()) return
@@ -1755,7 +2261,19 @@ fun archivedConversations(): List<Conversation> =
         val activeId = store.activeId
         val next = queuedMessages.firstOrNull { it.conversationId == activeId } ?: queuedMessages.firstOrNull() ?: return
         queuedMessages = queuedMessages.filterNot { it.id == next.id }
-        sendMessage(next.text, next.attachments, targetConversationId = next.conversationId, activate = false)
+        if (next.mediaMode.isNotBlank()) {
+            generateMedia(
+                raw = next.text,
+                mode = next.mediaMode,
+                aspectRatio = next.mediaAspectRatio,
+                size = next.mediaSize,
+                seconds = next.mediaSeconds,
+                targetConversationId = next.conversationId,
+                activate = false,
+            )
+        } else {
+            sendMessage(next.text, next.attachments, targetConversationId = next.conversationId, activate = false)
+        }
     }
 
     fun stopGeneration() {
@@ -2005,11 +2523,22 @@ fun archivedConversations(): List<Conversation> =
         val conv = activeConversation()
         val lastUserIdx = conv.messages.indexOfLast { it.role == Role.USER }
         if (lastUserIdx < 0) return
-        val userText = conv.messages[lastUserIdx].content
+        val lastUser = conv.messages[lastUserIdx]
+        val userText = lastUser.content
         val kept = conv.messages.take(lastUserIdx)
         val trimmedConv = conv.copy(messages = kept, plan = emptyList(), updatedAt = nowMillis())
         store = store.copy(conversations = store.conversations.map { if (it.id == conv.id) trimmedConv else it })
-        sendMessage(userText)
+        if (lastUser.mediaMode.isNotBlank()) {
+            generateMedia(
+                raw = userText,
+                mode = lastUser.mediaMode,
+                aspectRatio = lastUser.mediaAspectRatio,
+                size = lastUser.mediaSize,
+                seconds = lastUser.mediaSeconds,
+            )
+        } else {
+            sendMessage(userText)
+        }
     }
 
     // ------------------------------------------------------------------

@@ -205,7 +205,7 @@ class GatewayAutomation(private val controller: ServerController) {
         val enabledProviders = cfg.providers.filter { it.enabled }
         val enabledIds = enabledProviders.map { it.id }.toSet()
         val usableProviders = enabledProviders.map { p ->
-            p.copy(models = p.models.filter { LegacyBridge.isChatModel(it) && it !in droppedIds })
+            p.copy(models = p.models.filter { LegacyBridge.isSupportedModel(it) && it !in droppedIds })
         }
         synchronized(lock) {
             // 被禁用或已删除渠道的模型不应继续显示为 active
@@ -329,12 +329,14 @@ class GatewayAutomation(private val controller: ServerController) {
                 val parsedMeta = rawParsedMeta.mapKeys { (id, _) -> normalizeModelId(id) }
                 val parsedAliases = rawParsedMeta.mapKeys { (id, _) -> normalizeModelId(id) }
                     .mapValues { (id, meta) -> meta.aliases.map(::normalizeModelId).filter { it != id } }
-                val upstreamChatIds = ids.map { normalizeModelId(it) }
-                    .filter { LegacyBridge.isChatModel(it) && it !in droppedIds }
+                val upstreamSupportedIds = ids.map { normalizeModelId(it) }
+                    .filter { LegacyBridge.isSupportedModel(it) && it !in droppedIds }
                     .toSet()
+                val upstreamChatIds = upstreamSupportedIds.filter { LegacyBridge.isChatModel(it) }.toSet()
                 val now = nowMillis()
                 val added = LinkedHashSet<String>()
-                val cleanedModels = provider.models.filter { LegacyBridge.isChatModel(it) && it !in droppedIds }
+                var newMediaIds: List<String> = emptyList()
+                val cleanedModels = provider.models.filter { LegacyBridge.isSupportedModel(it) && it !in droppedIds }
 
                 synchronized(lock) {
                     val activeKnown = records.values
@@ -344,6 +346,9 @@ class GatewayAutomation(private val controller: ServerController) {
                         .toSet()
                     val known = cleanedModels.toSet() + activeKnown
                     val newIds = upstreamChatIds.filter { it !in known }.sorted()
+                    newMediaIds = upstreamSupportedIds
+                        .filter { LegacyBridge.isMediaModel(it) && it !in known }
+                        .sorted()
                     val restoredIds = records.values
                         .filter { it.providerId == provider.id && !it.active && it.modelId in upstreamChatIds }
                         .map { it.modelId }
@@ -404,8 +409,9 @@ class GatewayAutomation(private val controller: ServerController) {
                         recovered.add(id)
                         added.add(id)
                     }
-                    // 同步已有模型的元数据（只补缺，不覆盖已学习/旧库结论）并刷新 lastSeenAt
+                    // 同步已有模型的元数据（只补缺，不覆盖已学习/旧库结论）并刷新 lastSeenAt（仅 chat 模型）
                     for (id in provider.models) {
+                        if (!LegacyBridge.isChatModel(id)) continue
                         val cur = records[id]
                         val meta = metaWithAliases(id, parsedMeta[id])
                         if (cur == null) {
@@ -446,8 +452,8 @@ class GatewayAutomation(private val controller: ServerController) {
                         }
                     }
                 }
-                if (added.isNotEmpty() || cleanedModels != provider.models) {
-                    providerUpdates[provider.id] = (cleanedModels + added).distinct()
+                if (added.isNotEmpty() || newMediaIds.isNotEmpty() || cleanedModels != provider.models) {
+                    providerUpdates[provider.id] = (cleanedModels + added + newMediaIds).distinct()
                 }
             }
 
