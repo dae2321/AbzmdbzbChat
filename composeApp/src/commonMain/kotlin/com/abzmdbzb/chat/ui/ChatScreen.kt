@@ -152,7 +152,6 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
                 controller, conv, terminalOpen,
                 onToggleTerminal = { terminalOpen = !terminalOpen },
                 onRename = { renaming = true },
-                onOpenModels = { showModelPicker = true },
             )
             NoticeBar(controller.notice) { controller.notice = null }
             MessageList(controller, conv, Modifier.weight(1f), onSuggestion = { draft = it })
@@ -180,6 +179,7 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
             DesktopComposer(
                 controller, controller.generatingConversationId == conv.id, draft, { draft = it },
                 pendingAttachments, { pendingAttachments = it },
+                onOpenModels = { showModelPicker = true },
             )
         }
     }
@@ -718,7 +718,6 @@ private fun DesktopTopBar(
     terminalOpen: Boolean,
     onToggleTerminal: () -> Unit,
     onRename: () -> Unit,
-    onOpenModels: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
@@ -750,16 +749,6 @@ private fun DesktopTopBar(
             }
         }
         ToolbarAction("终端", active = terminalOpen, onClick = onToggleTerminal)
-        Spacer(Modifier.width(2.dp))
-        ToolbarControl(expanded = false, onClick = onOpenModels) {
-            Text(
-                controller.selectedModel.ifBlank { "未选择模型" },
-                fontSize = 12.5.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 210.dp),
-            )
-        }
-        Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(14.dp).background(colors.outlineVariant))
-        AgentControl(controller)
         Spacer(Modifier.width(4.dp))
         if (controller.generatingConversationId == null && conv.messages.isNotEmpty()) {
             val refreshInteraction = remember { MutableInteractionSource() }
@@ -874,6 +863,18 @@ private fun ToolbarControl(
 }
 
 @Composable
+private fun ModelControl(controller: AppController, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    ToolbarControl(expanded = false, onClick = onClick) {
+        Text(
+            controller.selectedModel.ifBlank { "未选择模型" },
+            fontSize = 12.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 170.dp),
+        )
+    }
+}
+
+@Composable
 private fun AgentControl(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
@@ -884,12 +885,12 @@ private fun AgentControl(controller: AppController) {
     Box {
         ToolbarControl(expanded = menu, onClick = { menu = true }) {
             if (settings.agentEnabled) {
-                Text(current.name, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 130.dp))
+                Text(current.name, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 112.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(settings.agentAccessMode.label, fontSize = 11.5.sp, color = colors.onSurfaceVariant)
+                Text(settings.agentAccessMode.label, fontSize = 11.sp, color = colors.onSurfaceVariant)
             } else {
-                Text("普通对话", fontSize = 12.5.sp, color = colors.onSurfaceVariant)
+                Text("普通对话", fontSize = 12.sp, color = colors.onSurfaceVariant)
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -1383,6 +1384,7 @@ private fun DesktopComposer(
     onTextChange: (String) -> Unit,
     attachments: List<PastedAttachment>,
     onAttachmentsChange: (List<PastedAttachment>) -> Unit,
+    onOpenModels: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     fun submit() {
@@ -1406,6 +1408,7 @@ private fun DesktopComposer(
             generating = generating,
             onSubmit = { submit() },
             desktop = true,
+            onOpenModels = onOpenModels,
             modifier = Modifier.widthIn(max = 820.dp).fillMaxWidth(),
         )
         Spacer(Modifier.height(7.dp))
@@ -1445,6 +1448,7 @@ private fun ComposerField(
     modifier: Modifier = Modifier,
     attachments: List<PastedAttachment> = emptyList(),
     onAttachmentsChange: (List<PastedAttachment>) -> Unit = {},
+    onOpenModels: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
@@ -1525,11 +1529,16 @@ private fun ComposerField(
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (desktop) {
+                ModelControl(controller, onOpenModels)
+                Spacer(Modifier.width(6.dp))
+                Box(Modifier.width(1.dp).height(12.dp).background(colors.outlineVariant))
+                Spacer(Modifier.width(2.dp))
+                AgentControl(controller)
+                Spacer(Modifier.weight(1f))
                 Text(
-                    "Ctrl+V 粘贴图片/文件 · Ctrl+K 指令 · Enter 发送 · Shift+Enter 换行",
+                    "Ctrl+K · Enter 发送",
                     fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.6f),
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(10.dp))
             } else {
