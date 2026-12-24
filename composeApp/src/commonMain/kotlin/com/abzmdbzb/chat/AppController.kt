@@ -13,7 +13,12 @@ import com.abzmdbzb.chat.core.mcp.McpRuntime
 import com.abzmdbzb.chat.core.mcp.createMcpRuntime
 import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.AppSettings
+import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_ID
+import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_NAME
 import com.abzmdbzb.chat.core.model.GatewayConfig
+import com.abzmdbzb.chat.core.model.WorkspaceConfig
+import com.abzmdbzb.chat.core.model.ensureWorkspaces
+import com.abzmdbzb.chat.core.model.workspaceNameFromPath
 import com.abzmdbzb.chat.core.model.McpServerConfig
 import com.abzmdbzb.chat.core.model.McpServerStatus
 import com.abzmdbzb.chat.core.model.McpSyncResult
@@ -84,7 +89,7 @@ class AppController(private val scope: CoroutineScope) {
     /** 当前生效的网关引擎；core.gateway 插件未启用时退回空引擎（仅用于后台展示，聊天会提示启用） */
     val engine: GatewayEngine get() = pluginManager.engineService?.engine ?: fallbackEngine
 
-    var config by mutableStateOf(configStore.load())
+    var config by mutableStateOf(loadConfig())
         private set
     var store by mutableStateOf(initStore())
         private set
@@ -112,10 +117,19 @@ class AppController(private val scope: CoroutineScope) {
     var mcpSyncing by mutableStateOf(false)
         private set
 
+    private fun loadConfig(): GatewayConfig {
+        val loaded = configStore.load()
+        val settings = ensureWorkspaces(loaded.settings, defaultWorkspaceDir())
+        if (settings == loaded.settings) return loaded
+        val updated = loaded.copy(settings = settings)
+        configStore.save(updated)
+        return updated
+    }
+
     private fun initStore(): ConversationStoreData {
         val loaded = conversationStore.load()
         if (loaded.conversations.isNotEmpty()) return loaded
-        val c = Conversation(model = config.defaultModel)
+        val c = Conversation(model = config.defaultModel, workspaceId = activeWorkspaceId())
         val data = ConversationStoreData(conversations = listOf(c), activeId = c.id)
         conversationStore.save(data)
         return data
@@ -152,6 +166,96 @@ class AppController(private val scope: CoroutineScope) {
 
     fun updateSettings(settings: AppSettings) {
         updateConfig(config.copy(settings = settings))
+    }
+
+    // ------------------------------------------------------------------
+    // 工作区（桌面端会话分组）
+    // ------------------------------------------------------------------
+
+    fun workspaces(): List<WorkspaceConfig> = config.settings.workspaces
+
+    fun activeWorkspaceId(): String =
+        config.settings.activeWorkspaceId.takeIf { id -> workspaces().any { it.id == id } }
+            ?: workspaces().firstOrNull()?.id
+            ?: DEFAULT_WORKSPACE_ID
+
+    fun activeWorkspace(): WorkspaceConfig {
+        val id = activeWorkspaceId()
+        return workspaces().firstOrNull { it.id == id } ?: WorkspaceConfig(
+            id = DEFAULT_WORKSPACE_ID,
+            name = DEFAULT_WORKSPACE_NAME,
+            path = effectiveWorkspaceDir(),
+        )
+    }
+
+    /** 会话所属工作区；旧会话或失效的工作区 ID 归入默认工作区。 */
+    fun workspaceFor(conv: Conversation): WorkspaceConfig {
+        val list = workspaces()
+        val id = conv.workspaceId.ifBlank { DEFAULT_WORKSPACE_ID }
+        return list.firstOrNull { it.id == id }
+            ?: list.firstOrNull { it.id == DEFAULT_WORKSPACE_ID }
+            ?: list.firstOrNull()
+            ?: WorkspaceConfig(id = DEFAULT_WORKSPACE_ID, name = DEFAULT_WORKSPACE_NAME, path = effectiveWorkspaceDir())
+    }
+
+    fun conversationsInWorkspace(workspaceId: String): List<Conversation> =
+        store.conversations.filter { workspaceFor(it).id == workspaceId }
+
+    private fun syncActiveWorkspaceWithConversation(conv: Conversation) {
+        val ws = workspaceFor(conv)
+        if (config.settings.activeWorkspaceId != ws.id || config.settings.workspaceDir != ws.path) {
+            updateSettings(config.settings.copy(activeWorkspaceId = ws.id, workspaceDir = ws.path))
+        }
+    }
+
+    /** 选择工作区：切换 Agent 工作目录，并切到该工作区最近的会话（没有则新建一个）。 */
+    fun selectWorkspace(id: String) {
+        val ws = workspaces().firstOrNull { it.id == id } ?: return
+        if (generatingMessageId != null) stopGeneration()
+        if (config.settings.activeWorkspaceId != ws.id || config.settings.workspaceDir != ws.path) {
+            updateSettings(config.settings.copy(activeWorkspaceId = ws.id, workspaceDir = ws.path))
+        }
+        val current = activeConversation()
+        if (store.conversations.any { it.id == store.activeId } && workspaceFor(current).id == ws.id) return
+        val target = conversationsInWorkspace(ws.id).firstOrNull()
+        if (target != null) {
+            store = store.copy(activeId = target.id)
+            conversationStore.save(store)
+        } else {
+            newConversation(ws.id)
+        }
+    }
+
+    /** 新增工作区并立即选中；路径已存在时直接选中已有工作区。 */
+    fun createWorkspace(path: String): WorkspaceConfig? {
+        val raw = path.trim()
+        if (raw.isEmpty()) return null
+        fun normalize(p: String): String = p.trim().trimEnd('/', '\\').lowercase()
+        val existing = workspaces().firstOrNull { normalize(it.path) == normalize(raw) }
+        if (existing != null) {
+            selectWorkspace(existing.id)
+            return existing
+        }
+        val baseName = workspaceNameFromPath(raw)
+        val usedNames = workspaces().map { it.name }.toMutableSet()
+        var name = baseName
+        var seq = 2
+        while (!usedNames.add(name)) {
+            name = "$baseName ($seq)"
+            seq++
+        }
+        val ws = WorkspaceConfig(id = newId("ws"), name = name, path = raw)
+        updateSettings(config.settings.copy(workspaces = workspaces() + ws))
+        selectWorkspace(ws.id)
+        return ws
+    }
+
+    /** 后台设置页手动修改当前工作区目录时保持工作区记录与 workspaceDir 同步。 */
+    fun updateActiveWorkspacePath(path: String) {
+        val target = path.trim().ifBlank { defaultWorkspaceDir() }
+        val activeId = activeWorkspaceId()
+        val list = workspaces().map { if (it.id == activeId) it.copy(path = target) else it }
+        updateSettings(config.settings.copy(workspaces = list, activeWorkspaceId = activeId, workspaceDir = target))
     }
 
     fun chooseModel(model: String) {
@@ -224,32 +328,43 @@ class AppController(private val scope: CoroutineScope) {
     fun activeConversation(): Conversation =
         store.conversations.firstOrNull { it.id == store.activeId }
             ?: store.conversations.firstOrNull()
-            ?: Conversation(model = selectedModel)
+            ?: Conversation(model = selectedModel, workspaceId = activeWorkspaceId())
 
-    fun newConversation() {
+    fun newConversation(workspaceId: String = activeWorkspaceId()) {
         if (generatingMessageId != null) stopGeneration()
-        val c = Conversation(model = selectedModel)
+        val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
+        val c = Conversation(model = selectedModel, workspaceId = targetWorkspaceId)
         store = store.copy(conversations = listOf(c) + store.conversations, activeId = c.id)
         conversationStore.save(store)
     }
 
     fun selectConversation(id: String) {
+        val conv = store.conversations.firstOrNull { it.id == id } ?: return
         if (id == store.activeId) return
         if (generatingMessageId != null) stopGeneration()
+        syncActiveWorkspaceWithConversation(conv)
         store = store.copy(activeId = id)
         conversationStore.save(store)
     }
 
     fun deleteConversation(id: String) {
-        if (store.activeId == id && generatingMessageId != null) stopGeneration()
+        val activeDeleted = store.activeId == id
+        if (activeDeleted && generatingMessageId != null) stopGeneration()
+        val deleted = store.conversations.firstOrNull { it.id == id }
+        val fallbackWorkspaceId = deleted?.let { workspaceFor(it).id } ?: activeWorkspaceId()
         val remaining = store.conversations.filterNot { it.id == id }.let {
-            if (it.isEmpty()) listOf(Conversation(model = selectedModel)) else it
+            if (it.isEmpty()) {
+                listOf(Conversation(model = selectedModel, workspaceId = fallbackWorkspaceId))
+            } else {
+                it
+            }
         }
         store = store.copy(
             conversations = remaining,
-            activeId = if (store.activeId == id) remaining.first().id else store.activeId,
+            activeId = if (activeDeleted) remaining.first().id else store.activeId,
         )
         conversationStore.save(store)
+        if (activeDeleted) syncActiveWorkspaceWithConversation(activeConversation())
     }
 
     fun renameConversation(id: String, title: String) {
@@ -703,6 +818,7 @@ class AppController(private val scope: CoroutineScope) {
         (pluginManager.kernel.root.get("ui.pages") as? PageRegistry)?.adminTabs ?: emptyList()
 
     init {
+        syncActiveWorkspaceWithConversation(activeConversation())
         syncWorkspace(config)
         refreshMcpServers()
         // 内核状态变化（插件启停/重载/配置更新/服务上下线）时刷新界面

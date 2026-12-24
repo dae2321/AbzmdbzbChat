@@ -55,6 +55,8 @@ data class Conversation(
     val createdAt: Long = nowMillis(),
     val updatedAt: Long = nowMillis(),
     val model: String = "",
+    /** 所属工作区（分组）ID；旧数据为空时归入默认工作区 */
+    val workspaceId: String = "",
 )
 
 @Serializable

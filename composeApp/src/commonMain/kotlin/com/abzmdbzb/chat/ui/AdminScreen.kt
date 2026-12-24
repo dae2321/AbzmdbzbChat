@@ -881,7 +881,7 @@ private fun SettingsTab(controller: AppController) {
     var showBackup by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     var workspace by remember(settings.workspaceDir) { mutableStateOf(settings.workspaceDir) }
-    var workspaceMsg by remember { mutableStateOf<String?>(null) }
+    var workspaceMsg by remember(controller.activeWorkspaceId()) { mutableStateOf<String?>(null) }
     val instructionFiles = remember(settings.workspaceDir, controller.ticker) {
         InstructionsLoader.load(controller.effectiveWorkspaceDir()).files
     }
@@ -968,7 +968,7 @@ private fun SettingsTab(controller: AppController) {
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("工作目录", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                Text("当前工作区目录（${controller.activeWorkspace().name}）", fontSize = 12.sp, color = colors.onSurfaceVariant)
                 Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
                     value = workspace,
@@ -983,7 +983,7 @@ private fun SettingsTab(controller: AppController) {
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "工具的相对路径基于此目录；留空使用默认目录：${defaultWorkspaceDir()}",
+                    "工具的相对路径基于此目录；留空恢复默认目录：${defaultWorkspaceDir()}",
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                     color = colors.onSurfaceVariant,
@@ -992,7 +992,7 @@ private fun SettingsTab(controller: AppController) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Button(
                         onClick = {
-                            controller.updateSettings(settings.copy(workspaceDir = workspace.trim()))
+                            controller.updateActiveWorkspacePath(workspace)
                             workspaceMsg = "已保存，当前工作目录：${controller.effectiveWorkspaceDir()}"
                         },
                         shape = RoundedCornerShape(50),

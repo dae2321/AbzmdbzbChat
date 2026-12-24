@@ -43,6 +43,45 @@ enum class AgentAccessMode(val label: String, val description: String) {
     AUTO("自动", "所有工具自动执行，不再弹窗确认，请确认工作目录与 MCP Server 可信"),
 }
 
+/** 桌面端工作区（分组）：每个工作区对应一个本地目录，会话按工作区分组，Agent 工具在该目录下运行。 */
+@Serializable
+data class WorkspaceConfig(
+    val id: String = newId("ws"),
+    val name: String = "",
+    val path: String = "",
+)
+
+const val DEFAULT_WORKSPACE_ID = "default"
+const val DEFAULT_WORKSPACE_NAME = "默认工作区"
+
+/** 从目录路径取工作区默认名称（取最后一级目录名）。 */
+fun workspaceNameFromPath(path: String): String {
+    val trimmed = path.trim().trimEnd('/', '\\')
+    val name = trimmed.substringAfterLast('/').substringAfterLast('\\').trim()
+    return name.ifBlank { "工作区" }
+}
+
+/**
+ * 补齐 / 校正工作区配置：
+ * - 始终包含「默认工作区」；旧版本没有 workspaces 字段时，用此前手动设置的 workspaceDir 迁移为默认工作区目录；
+ * - activeWorkspaceId 无效时回落到默认工作区；
+ * - workspaceDir 始终与当前选中的工作区目录保持一致。
+ */
+fun ensureWorkspaces(settings: AppSettings, fallbackDir: String): AppSettings {
+    val fallback = fallbackDir.trim().ifBlank { "." }
+    val list = settings.workspaces.map { ws ->
+        val path = ws.path.trim().ifBlank { fallback }
+        ws.copy(path = path, name = ws.name.trim().ifBlank { workspaceNameFromPath(path) })
+    }.toMutableList()
+    if (list.none { it.id == DEFAULT_WORKSPACE_ID }) {
+        val defaultPath = if (list.isEmpty()) settings.workspaceDir.trim().ifBlank { fallback } else fallback
+        list.add(0, WorkspaceConfig(id = DEFAULT_WORKSPACE_ID, name = DEFAULT_WORKSPACE_NAME, path = defaultPath))
+    }
+    val activeId = settings.activeWorkspaceId.takeIf { id -> list.any { it.id == id } } ?: DEFAULT_WORKSPACE_ID
+    val activePath = list.first { it.id == activeId }.path
+    return settings.copy(workspaces = list, activeWorkspaceId = activeId, workspaceDir = activePath)
+}
+
 @Serializable
 data class AppSettings(
     val themeMode: String = "system", // dark / light / system
@@ -53,7 +92,11 @@ data class AppSettings(
     val agentEnabled: Boolean = true,
     /** Agent 权限模式：READ_ONLY / ASK / AUTO */
     val agentAccessMode: AgentAccessMode = AgentAccessMode.ASK,
-    /** Agent 工作目录（相对路径基于此解析）；留空使用平台默认目录 */
+    /** 桌面端工作区（分组）列表；始终包含「默认工作区」 */
+    val workspaces: List<WorkspaceConfig> = emptyList(),
+    /** 当前选中的工作区 ID */
+    val activeWorkspaceId: String = DEFAULT_WORKSPACE_ID,
+    /** 当前工作区目录（与选中的工作区 path 保持一致）；Agent 工具的相对路径基于此解析 */
     val workspaceDir: String = "",
     /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */
     val skillsDir: String = "",

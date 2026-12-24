@@ -1142,46 +1142,118 @@ private fun DesktopSidebar(controller: AppController, modifier: Modifier = Modif
             Text("新对话", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = colors.primary)
         }
         Spacer(Modifier.height(14.dp))
-        Text(
-            "历史会话",
-            fontSize = 11.sp,
-            color = colors.onSurfaceVariant,
-            modifier = Modifier.padding(start = 8.dp, bottom = 6.dp),
-        )
+        val workspaceGroups = controller.workspaces().map { it to controller.conversationsInWorkspace(it.id) }
+        val activeWorkspaceId = controller.activeWorkspaceId()
+        Row(
+            Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("工作区", fontSize = 11.sp, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
+            IconButton(
+                onClick = {
+                    when (val res = pickDirectoryDialog("选择工作区文件夹")) {
+                        is PickDirectoryResult.Picked -> {
+                            val ws = controller.createWorkspace(res.path)
+                            if (ws != null) controller.notice = "已切换到工作区：${ws.name}"
+                        }
+                        is PickDirectoryResult.Failed -> controller.notice = "创建工作区失败：${res.message}"
+                        else -> Unit
+                    }
+                },
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(AppIcons.Add, "新建工作区", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+            }
+        }
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            items(controller.store.conversations, key = { it.id }) { c ->
-                val active = c.id == controller.store.activeId
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(if (active) colors.surfaceContainerHigh else Color.Transparent)
-                        .clickable { controller.selectConversation(c.id) }
-                        .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            c.title,
-                            fontSize = 13.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            color = colors.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+            workspaceGroups.forEachIndexed { index, (ws, convs) ->
+                val activeWs = ws.id == activeWorkspaceId
+                item(key = "workspace-${ws.id}") {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(top = if (index == 0) 0.dp else 6.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (activeWs) colors.primary.copy(alpha = 0.08f) else Color.Transparent)
+                            .clickable { controller.selectWorkspace(ws.id) }
+                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            AppIcons.Folder,
+                            null,
+                            Modifier.size(16.dp),
+                            tint = if (activeWs) colors.primary else colors.onSurfaceVariant,
                         )
-                        Spacer(Modifier.height(1.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                ws.name,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (activeWs) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (activeWs) colors.primary else colors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                ws.path,
+                                fontSize = 10.sp,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (activeWs) {
+                            Icon(AppIcons.Check, "当前工作区", Modifier.size(14.dp), tint = colors.primary)
+                        } else {
+                            Text("${convs.size}", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+                        }
+                    }
+                }
+                if (convs.isEmpty()) {
+                    item(key = "empty-${ws.id}") {
                         Text(
-                            "${c.messages.size} 条 · ${relativeTime(c.updatedAt)}",
-                            fontSize = 10.5.sp,
-                            color = colors.onSurfaceVariant,
+                            "暂无会话",
+                            fontSize = 11.sp,
+                            color = colors.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(start = 30.dp, top = 2.dp, bottom = 4.dp),
                         )
                     }
-                    IconButton(
-                        onClick = { controller.deleteConversation(c.id) },
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(AppIcons.Delete, "删除会话", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                } else {
+                    items(convs, key = { "conv-${it.id}" }) { c ->
+                        val active = c.id == controller.store.activeId
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 14.dp).clip(RoundedCornerShape(10.dp))
+                                .background(if (active) colors.surfaceContainerHigh else Color.Transparent)
+                                .clickable { controller.selectConversation(c.id) }
+                                .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    c.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(1.dp))
+                                Text(
+                                    "${c.messages.size} 条 · ${relativeTime(c.updatedAt)}",
+                                    fontSize = 10.5.sp,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(
+                                onClick = { controller.deleteConversation(c.id) },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(AppIcons.Delete, "删除会话", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             }
@@ -1279,6 +1351,24 @@ private fun DesktopTopBar(controller: AppController, conv: Conversation) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            val workspace = controller.workspaceFor(conv)
+            Row(
+                Modifier.clip(RoundedCornerShape(50)).background(colors.surfaceContainerHigh)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(AppIcons.Folder, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    workspace.name,
+                    fontSize = 11.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 140.dp),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
             if (controller.config.settings.agentEnabled) {
                 Row(
                     Modifier.clip(RoundedCornerShape(50)).background(colors.primary.copy(alpha = 0.10f))
