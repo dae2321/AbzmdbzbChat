@@ -56,6 +56,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.abzmdbzb.chat.AppController
+import com.abzmdbzb.chat.core.agent.InstructionsLoader
+import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.scheduler.AlgorithmInfo
@@ -880,6 +882,9 @@ private fun SettingsTab(controller: AppController) {
     var showImport by remember { mutableStateOf(false) }
     var workspace by remember(settings.workspaceDir) { mutableStateOf(settings.workspaceDir) }
     var workspaceMsg by remember { mutableStateOf<String?>(null) }
+    val instructionFiles = remember(settings.workspaceDir, controller.ticker) {
+        InstructionsLoader.load(controller.effectiveWorkspaceDir()).files
+    }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(14.dp),
@@ -902,8 +907,8 @@ private fun SettingsTab(controller: AppController) {
                     Column(Modifier.weight(1f)) {
                         Text("工具调用（多步 Agent）", fontSize = 13.5.sp, color = colors.onSurface)
                         Text(
-                            "模型可自主调用工具多步完成任务。桌面端提供文件读写、修改、终端命令、网页抓取；" +
-                                "写文件、改文件、执行命令前会弹窗请求你确认。",
+                            "模型可自主调用工具多步完成任务。桌面端提供文件读写、修改、终端命令、网页抓取、内置浏览器与 MCP / Skill 工具；" +
+                                "哪些操作需要弹窗确认由下方「权限模式」决定。",
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
                             color = colors.onSurfaceVariant,
@@ -914,6 +919,53 @@ private fun SettingsTab(controller: AppController) {
                         checked = settings.agentEnabled,
                         onCheckedChange = { controller.updateSettings(settings.copy(agentEnabled = it)) },
                     )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("权限模式", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AgentAccessMode.values().forEach { mode ->
+                        EditorChip(mode.label, selected = settings.agentAccessMode == mode) {
+                            controller.updateSettings(settings.copy(agentAccessMode = mode))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    settings.agentAccessMode.description,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "对齐 Codex 的三档权限：只读模式仅向模型提供只读工具；询问模式对写文件、改文件、执行命令、浏览器点击输入与未标注只读的 MCP 工具逐次确认；自动模式全部放行。",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("项目指令（AGENTS.md / CLAUDE.md）", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "自动读取全局 ${InstructionsLoader.globalPath()}，以及工作目录所在 Git 仓库从根到工作目录每一层的 AGENTS.override.md > AGENTS.md > CLAUDE.md，并注入 Agent 系统提示词。",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                if (instructionFiles.isEmpty()) {
+                    Text("当前未发现项目指令文件。", fontSize = 11.sp, color = colors.onSurfaceVariant)
+                } else {
+                    instructionFiles.forEach { f ->
+                        Text(
+                            "· ${f.path}",
+                            fontSize = 10.5.sp,
+                            lineHeight = 15.sp,
+                            color = colors.primary,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                 }
                 Spacer(Modifier.height(10.dp))
                 Text("工作目录", fontSize = 12.sp, color = colors.onSurfaceVariant)

@@ -1,6 +1,7 @@
 package com.abzmdbzb.chat.core.agent
 
 import com.abzmdbzb.chat.core.engine.GatewayEngine
+import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.protocol.ChatDelta
 import com.abzmdbzb.chat.core.protocol.ToolSpec
@@ -68,10 +69,11 @@ class AgentRuntime(
         tools: List<ToolDef>,
         session: AgentSession,
         skills: List<SkillInfo> = emptyList(),
+        accessMode: AgentAccessMode = AgentAccessMode.ASK,
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
-        val systemPrompt = buildSystemPrompt(config, tools, skills)
+        val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode)
         var toolRuns = 0
         var lastContent = ""
         var lastReasoning = ""
@@ -134,7 +136,9 @@ class AgentRuntime(
                 val (resultText, ok) = when {
                     parsedArgs.isFailure -> "工具参数不是有效的 JSON 对象：${call.arguments.take(200)}" to false
                     tool == null -> "未知工具：${call.name}（可用工具：${registry.list().joinToString("、") { it.name }}）" to false
-                    tool.requiresApproval && !session.requestApproval(tool, argsObj) ->
+                    accessMode == AgentAccessMode.READ_ONLY && !tool.readOnly ->
+                        "当前为只读模式，工具 ${call.name} 不可用。请只使用只读工具完成任务，或提示用户切换 Agent 权限模式。" to false
+                    accessMode != AgentAccessMode.AUTO && tool.requiresApproval && !session.requestApproval(tool, argsObj) ->
                         "用户拒绝执行工具 ${call.name}，请换一种方式或先向用户说明。" to false
                     else -> {
                         // 工具可能包含阻塞的文件/进程/网络操作（桌面工具、MCP 调用），放到后台线程避免阻塞界面
@@ -170,11 +174,13 @@ class AgentRuntime(
             config: GatewayConfig,
             tools: List<ToolDef>,
             skills: List<SkillInfo> = emptyList(),
+            accessMode: AgentAccessMode = AgentAccessMode.ASK,
             maxSteps: Int = MAX_STEPS,
         ): String {
             val base = config.settings.systemPrompt.trim()
-            if (tools.isEmpty() && skills.isEmpty()) return base
             val workspace = AgentWorkspace.root.ifBlank { config.settings.workspaceDir.trim() }
+            val instructions = InstructionsLoader.load(workspace, includeGlobal = true)
+            if (tools.isEmpty() && skills.isEmpty() && instructions.isEmpty) return base
             val agent = buildString {
                 append("你是具备工具调用能力的 AI Agent，可以自主使用工具多步完成任务。\n")
                 if (workspace.isNotBlank()) append("当前工作目录：$workspace（文件工具的相对路径基于此目录）。\n")
@@ -183,14 +189,27 @@ class AgentRuntime(
                     append(tools.joinToString("、") { it.name })
                     append("。\n")
                 }
+                append("当前权限模式：${accessMode.label}——${accessMode.description}。\n")
+                val rule = when (accessMode) {
+                    AgentAccessMode.READ_ONLY ->
+                        "需要读取文件、浏览网页或计算时直接调用只读工具，不要尝试写文件、执行命令或提交表单；"
+                    AgentAccessMode.AUTO ->
+                        "工具会直接执行，不再弹窗确认，请只做用户明确要求且有把握的操作，避免破坏性命令；"
+                    AgentAccessMode.ASK ->
+                        "写文件、改文件、执行命令、点击或输入网页前会弹窗请求用户确认，被拒绝时不要重复尝试；"
+                }
                 append(
                     "使用规则：需要读取文件、执行命令、查网页或计算时直接调用工具，不要凭空猜测文件内容或命令输出；" +
-                        "写文件和执行命令前用户会弹窗确认，被拒绝时不要重复尝试；" +
+                        rule +
                         "每次工具返回后根据结果决定下一步，最多 $maxSteps 轮；完成后用简洁的中文给出最终结果。"
                 )
                 val skillIndex = SkillCatalog.indexPrompt(skills)
                 if (skillIndex.isNotBlank()) {
                     append("\n\n").append(skillIndex)
+                }
+                if (!instructions.isEmpty) {
+                    append("\n\n项目指令（来自 AGENTS.md / CLAUDE.md，必须遵守）：\n")
+                    append(instructions.text)
                 }
             }
             return if (base.isEmpty()) agent else "$base\n\n$agent"

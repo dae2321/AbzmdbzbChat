@@ -34,7 +34,10 @@ class DesktopToolsTest {
     @Test
     fun registersDesktopToolsWithApprovalFlags() {
         assertEquals(
-            setOf("list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch", "load_skill"),
+            setOf(
+                "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch", "load_skill",
+                "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_screenshot", "browser_close",
+            ),
             tools.keys,
         )
         assertTrue(tools.getValue("write_file").requiresApproval)
@@ -44,6 +47,19 @@ class DesktopToolsTest {
         assertFalse(tools.getValue("list_dir").requiresApproval)
         assertFalse(tools.getValue("web_fetch").requiresApproval)
         assertFalse(tools.getValue("load_skill").requiresApproval)
+        // 只读标记：写文件 / 改文件 / 执行命令 / 浏览器交互不是只读，其余默认只读
+        assertFalse(tools.getValue("write_file").readOnly)
+        assertFalse(tools.getValue("replace_in_file").readOnly)
+        assertFalse(tools.getValue("run_command").readOnly)
+        assertTrue(tools.getValue("read_file").readOnly)
+        assertTrue(tools.getValue("web_fetch").readOnly)
+        assertTrue(tools.getValue("browser_open").readOnly)
+        assertTrue(tools.getValue("browser_snapshot").readOnly)
+        assertFalse(tools.getValue("browser_click").readOnly)
+        assertFalse(tools.getValue("browser_type").readOnly)
+        assertTrue(tools.getValue("browser_click").requiresApproval)
+        assertTrue(tools.getValue("browser_type").requiresApproval)
+        assertFalse(tools.getValue("browser_close").requiresApproval)
     }
 
     @Test

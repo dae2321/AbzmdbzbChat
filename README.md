@@ -19,10 +19,22 @@
 - **扩展能力（Windows 桌面端）**：MCP 客户端（stdio / Streamable HTTP）与 Skill 技能包，详见下方
 - **Agent 模式（Windows 桌面端）**
   - 多步工具调用循环：模型可连续调用工具、读取结果后继续推理，直到给出最终回答（默认最多 12 轮）
-  - 内置桌面工具：`list_dir`、`read_file`、`write_file`、`replace_in_file`、`run_command`、`web_fetch`、`load_skill`
-  - 写文件、替换内容、执行命令前弹出审批对话框，可选择允许或拒绝；停止生成会中断当前 Agent 运行
-  - 工具调用支持 OpenAI / Anthropic / Gemini / Ollama 协议；对话中以卡片展示每次工具调用与结果
+  - 内置桌面工具：`list_dir`、`read_file`、`write_file`、`replace_in_file`、`run_command`、`web_fetch`、`load_skill`，以及下面 7 个内置浏览器工具
+  - 审批策略对齐 Codex 三档权限模式（后台「设置 → Agent 模式 → 权限模式」）：
+    - **只读**：只向模型提供只读工具，写文件、改文件、执行命令、浏览器点击/输入与未标注只读的 MCP 工具不可用
+    - **询问**（默认）：只读工具自动执行；写文件、替换内容、执行命令、浏览器点击/输入在每次调用前弹窗确认
+    - **自动**：所有工具自动执行，不再弹窗（请确认工作目录与 MCP Server 可信）
+  - 项目指令自动加载（对齐 Codex 的 AGENTS.md 机制，并兼容 CLAUDE.md）：
+    - 全局指令：`<数据目录>/AGENTS.md`（Windows 为 `%USERPROFILE%\.abzmdbzb-chat\AGENTS.md`）
+    - 项目指令：从工作目录向上找到最近的 Git 仓库根（含 `.git` 的目录，找不到则只读工作目录自身），从仓库根依次向下到工作目录，每层只取一个文件，优先级 `AGENTS.override.md` > `AGENTS.md` > `CLAUDE.md`；越靠近工作目录的规则越后出现
+    - 单文件最多 24000 字符、总计最多 48000 字符，超出自动截断；后台设置页会列出当前已加载的指令文件
+  - 停止生成会中断当前 Agent 运行；工具调用支持 OpenAI / Anthropic / Gemini / Ollama 协议；对话中以卡片展示每次工具调用与结果
   - 后台「设置 → Agent 模式」可开关 Agent 并配置工作目录（默认用户主目录），工具相对路径基于该目录解析
+- **内置浏览器（Windows 桌面端，对齐 Codex 浏览器工具）**
+  - 按需启动独立的无头 Chromium 内核进程（自动查找本机 Edge / Chrome / Chromium，无需额外安装依赖），通过 Chrome DevTools Protocol 操作页面，使用独立数据目录 `<数据目录>/browser-profile`
+  - 7 个浏览器工具：`browser_open`（打开网址并返回页面快照）、`browser_snapshot`（页面标题 / 地址 / 可交互元素编号 / 正文）、`browser_click`（按编号点击并返回新快照）、`browser_type`（按编号输入，可回车提交）、`browser_scroll`、`browser_screenshot`（截图保存到 `<数据目录>/browser-screenshots`）、`browser_close`
+  - 页面里的 alert / confirm / prompt 会自动取消，避免阻塞 Agent；应用退出时自动结束浏览器进程
+  - 权限：打开 / 快照 / 滚动 / 截图 / 关闭为只读免审批；点击与输入不是只读工具，在询问模式下每次确认，只读模式下不可用
 - **MCP 客户端（Windows 桌面端）**
   - 后台「MCP」Tab 添加、编辑、启停、测试与删除 MCP Server，配置随 `gateway_config.json` 的 `mcpServers` 持久化
   - 支持两种传输：本地进程 stdio（命令 + 每行一个参数 + 环境变量 + 工作目录）与远程 Streamable HTTP（URL + 可选 Bearer Token + `Mcp-Session-Id` + SSE 响应）
@@ -48,10 +60,10 @@ composeApp/src/
 │   │   ├── engine/                   # GatewayEngine
 │   │   ├── scheduler/                # SurgeScheduler
 │   │   ├── protocol/                 # 协议转换 + ProtocolAdapter
-│   │   ├── agent/                    # AgentRuntime 多步工具调用循环
+│   │   ├── agent/                    # AgentRuntime 多步循环 + InstructionsLoader 项目指令
 │   │   ├── mcp/                      # MCP 运行时接口（桌面端 stdio + Streamable HTTP 实现）
 │   │   ├── skill/                    # SkillCatalog 扫描与解析
-│   │   ├── tools/                    # ToolRegistry + 内置工具 + 桌面工具 + load_skill
+│   │   ├── tools/                    # ToolRegistry + 内置工具 + 桌面工具 + load_skill + 浏览器工具
 │   │   └── store/                    # 平台存储抽象
 │   └── ui/                           # ChatScreen、AdminScreen、PluginsTab、主题、图标
 ├── androidMain/                      # Android 入口与平台实现
@@ -84,7 +96,7 @@ composeApp/src/
 - Windows：`%USERPROFILE%\.abzmdbzb-chat`
 - Android：应用私有目录 `files/`
 
-包含 `gateway_config.json`、`conversations.json`、`plugins.json`。
+包含 `gateway_config.json`、`conversations.json`、`plugins.json`；桌面端内置浏览器会使用 `browser-profile/`（浏览器配置）与 `browser-screenshots/`（页面截图）。
 
 ## 下载
 

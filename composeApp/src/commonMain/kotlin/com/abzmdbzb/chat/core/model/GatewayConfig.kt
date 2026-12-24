@@ -35,6 +35,14 @@ data class ProviderConfig(
     val anthropicVersion: String = "2023-06-01",
 )
 
+/** Agent 权限模式（对齐 Codex 的审批 / 沙箱档位思路）：只读 / 每次询问 / 全部自动。 */
+@Serializable
+enum class AgentAccessMode(val label: String, val description: String) {
+    READ_ONLY("只读", "只向模型提供只读工具，写文件、改文件、执行命令与浏览器点击输入等不可用"),
+    ASK("询问", "只读工具自动执行；写文件、改文件、执行命令、浏览器点击输入等每次弹窗确认"),
+    AUTO("自动", "所有工具自动执行，不再弹窗确认，请确认工作目录与 MCP Server 可信"),
+}
+
 @Serializable
 data class AppSettings(
     val themeMode: String = "system", // dark / light / system
@@ -43,6 +51,8 @@ data class AppSettings(
     val systemPrompt: String = "",
     /** Agent 模式：允许模型调用工具（多步循环）；桌面端提供文件、命令、网页工具 */
     val agentEnabled: Boolean = true,
+    /** Agent 权限模式：READ_ONLY / ASK / AUTO */
+    val agentAccessMode: AgentAccessMode = AgentAccessMode.ASK,
     /** Agent 工作目录（相对路径基于此解析）；留空使用平台默认目录 */
     val workspaceDir: String = "",
     /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */

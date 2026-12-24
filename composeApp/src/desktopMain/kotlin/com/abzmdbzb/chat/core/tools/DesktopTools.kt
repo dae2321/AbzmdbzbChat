@@ -29,7 +29,7 @@ object DesktopTools {
         runCommand(workspaceDir),
         webFetch(),
         SkillTools.loadSkillDef(workspaceDir),
-    )
+    ) + BrowserTools.defs()
 
     private fun baseDir(workspaceDir: () -> String): File =
         File(workspaceDir().ifBlank { defaultWorkspaceDir() }).absoluteFile

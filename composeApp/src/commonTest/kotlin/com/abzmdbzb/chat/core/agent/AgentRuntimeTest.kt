@@ -1,6 +1,7 @@
 package com.abzmdbzb.chat.core.agent
 
 import com.abzmdbzb.chat.core.engine.GatewayEngine
+import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.ProviderConfig
@@ -230,6 +231,55 @@ class AgentRuntimeTest {
         assertEquals(2, result.steps)
         assertEquals(2, result.toolRuns)
         assertEquals(2, transport.requests.size)
+    }
+
+    @Test
+    fun autoModeSkipsApprovalAndExecutesTool() = runTest {
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(openAiToolCallChunk("call_1", "echo", """{"text":"auto"}""", finish = "tool_calls"), "data: [DONE]"),
+                openAiTextChunks("完成"),
+            )
+        )
+        val registry = ToolRegistry()
+        val calls = echoTool(registry, requiresApproval = true)
+        val session = FakeAgentSession(approve = false)
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "执行")),
+            registry.list(), session, accessMode = AgentAccessMode.AUTO,
+        )
+        assertTrue(result.success, result.error)
+        assertTrue(session.approvals.isEmpty(), "自动模式不应请求审批")
+        assertEquals(1, calls.size)
+        assertEquals("tool-output:auto", session.toolResults[0].first)
+        assertTrue(transport.requests[0].body!!.contains("当前权限模式：自动"), transport.requests[0].body!!)
+    }
+
+    @Test
+    fun readOnlyModeBlocksNonReadOnlyTool() = runTest {
+        val transport = ScriptedTransport(
+            listOf(
+                listOf(openAiToolCallChunk("call_1", "echo", """{"text":"blocked"}""", finish = "tool_calls"), "data: [DONE]"),
+                openAiTextChunks("好的，不执行"),
+            )
+        )
+        val registry = ToolRegistry()
+        val calls = echoTool(registry, requiresApproval = true)
+        val session = FakeAgentSession(approve = true)
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "执行")),
+            registry.list(), session, accessMode = AgentAccessMode.READ_ONLY,
+        )
+        assertTrue(result.success, result.error)
+        assertEquals(0, calls.size, "只读模式下不应执行有副作用的工具")
+        assertTrue(session.approvals.isEmpty())
+        assertFalse(session.toolResults[0].second)
+        assertTrue(session.toolResults[0].first.contains("只读模式"), session.toolResults[0].first)
+        assertTrue(transport.requests[0].body!!.contains("当前权限模式：只读"), transport.requests[0].body!!)
     }
 
     @Test

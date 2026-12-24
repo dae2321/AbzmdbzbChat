@@ -7,9 +7,11 @@ import com.abzmdbzb.chat.core.catalog.ModelCatalog
 import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.agent.AgentRuntime
 import com.abzmdbzb.chat.core.agent.AgentSession
+import com.abzmdbzb.chat.core.agent.InstructionsLoader
 import com.abzmdbzb.chat.core.engine.GatewayEngine
 import com.abzmdbzb.chat.core.mcp.McpRuntime
 import com.abzmdbzb.chat.core.mcp.createMcpRuntime
+import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.model.McpServerConfig
@@ -314,7 +316,10 @@ class AppController(private val scope: CoroutineScope) {
         val isFirstUser = conv.messages.none { it.role == Role.USER }
         val title = if (isFirstUser) text.replace("\n", " ").take(24) else conv.title
         val toolRegistry = pluginManager.toolRegistry
-        val agentTools = if (cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
+        val accessMode = cfg.settings.agentAccessMode
+        val allAgentTools = if (cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
+        // 只读权限模式：只向模型提供只读工具
+        val agentTools = if (accessMode == AgentAccessMode.READ_ONLY) allAgentTools.filter { it.readOnly } else allAgentTools
         val useAgent = agentTools.isNotEmpty()
 
         // 供模型使用的历史：去掉空白占位助手消息，保留之前的工具调用与工具结果
@@ -337,7 +342,7 @@ class AppController(private val scope: CoroutineScope) {
                     val skills = if (isDesktopPlatform) {
                         SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
                     } else emptyList()
-                    val run = runtime.run(cfg, model, history, agentTools, session, skills)
+                    val run = runtime.run(cfg, model, history, agentTools, session, skills, accessMode)
                     if (!run.success && run.error != null) notice = run.error
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id)
@@ -618,6 +623,7 @@ class AppController(private val scope: CoroutineScope) {
                                 description = "[MCP · ${server.name.ifBlank { server.id }}] ${tool.description}",
                                 parameters = schema,
                                 requiresApproval = !tool.readOnly && !server.autoApprove,
+                                readOnly = tool.readOnly,
                                 handler = { args -> mcpRuntime.call(server, tool.name, args) },
                             )
                             if (runCatching { registry.register(def) }.isSuccess) {

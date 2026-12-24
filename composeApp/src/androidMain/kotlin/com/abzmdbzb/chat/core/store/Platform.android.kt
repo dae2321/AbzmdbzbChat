@@ -34,3 +34,5 @@ actual fun listDirectory(path: String): List<PlatformDirEntry> {
     val files = File(path).listFiles() ?: return emptyList()
     return files.map { PlatformDirEntry(it.name, it.isDirectory, it.absolutePath) }
 }
+
+actual fun isDirectory(path: String): Boolean = File(path).isDirectory

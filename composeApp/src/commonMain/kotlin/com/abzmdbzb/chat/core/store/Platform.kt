@@ -25,3 +25,6 @@ data class PlatformDirEntry(val name: String, val isDirectory: Boolean, val path
 
 /** 列出目录下的直接子项；目录不存在或不可读时返回空列表。 */
 expect fun listDirectory(path: String): List<PlatformDirEntry>
+
+/** 路径是否为已存在的目录。 */
+expect fun isDirectory(path: String): Boolean
