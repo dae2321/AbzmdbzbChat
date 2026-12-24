@@ -820,7 +820,7 @@ private fun MobileTopBar(controller: AppController, conv: Conversation, onMenu: 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                controller.selectedModel.ifBlank { "未选择模型" },
+                controller.modelLabel(controller.selectedModel),
                 fontSize = 11.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 116.dp),
             )
@@ -867,9 +867,9 @@ private fun ModelControl(controller: AppController, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     ToolbarControl(expanded = false, onClick = onClick) {
         Text(
-            controller.selectedModel.ifBlank { "未选择模型" },
+            controller.modelLabel(controller.selectedModel),
             fontSize = 12.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 170.dp),
+            modifier = Modifier.widthIn(max = 240.dp),
         )
     }
 }
@@ -1054,7 +1054,7 @@ private fun EmptyState(modifier: Modifier = Modifier, onSuggestion: (String) -> 
             Text("今天要处理什么？", fontSize = 28.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, lineHeight = 36.sp)
             Spacer(Modifier.height(10.dp))
             Text(
-                "模型走远程网关，文件、命令、浏览器和 MCP 都在本机运行。",
+                "模型走内置网关或第三方 API，文件、命令、浏览器和 MCP 都在本机运行。",
                 fontSize = 13.sp, color = colors.onSurfaceVariant, lineHeight = 20.sp,
             )
             Spacer(Modifier.height(28.dp))
@@ -1613,9 +1613,11 @@ private fun PendingAttachmentChip(item: PastedAttachment, onRemove: () -> Unit) 
 private fun ModelPickerDialog(controller: AppController, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     var keyword by remember { mutableStateOf("") }
-    val filtered = controller.remoteModels.filter {
-        keyword.isBlank() || it.id.contains(keyword, true) || it.provider.contains(keyword, true)
+    val options = controller.availableModelOptions()
+    val filtered = options.filter {
+        keyword.isBlank() || it.name.contains(keyword, true) || it.provider.contains(keyword, true) || it.group.contains(keyword, true)
     }
+    val grouped = filtered.groupBy { it.group }
     Dialog(onDismissRequest = onDismiss) {
         Column(
             Modifier.widthIn(max = 440.dp).fillMaxWidth().clip(RoundedCornerShape(22.dp))
@@ -1624,16 +1626,23 @@ private fun ModelPickerDialog(controller: AppController, onDismiss: () -> Unit) 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("选择模型", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
-                    Text("由远程网关实时下发", fontSize = 11.sp, color = colors.onSurfaceVariant)
+                    Text("内置网关与第三方 API", fontSize = 11.sp, color = colors.onSurfaceVariant)
                 }
                 TextButton(onClick = { controller.refreshGateway() }) {
-                    Text(if (controller.gatewayRefreshing) "刷新中…" else "刷新", fontSize = 12.sp, color = colors.primary)
+                    Text(if (controller.gatewayRefreshing) "刷新中…" else "刷新", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                }
+                TextButton(onClick = {
+                    onDismiss()
+                    controller.settingsOpen = true
+                    controller.settingsTab = "models"
+                }) {
+                    Text("管理模型", fontSize = 12.sp, color = colors.primary)
                 }
             }
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = keyword, onValueChange = { keyword = it }, modifier = Modifier.fillMaxWidth(),
-                singleLine = true, placeholder = { Text("搜索模型或渠道", fontSize = 12.sp) },
+                singleLine = true, placeholder = { Text("搜索模型或服务", fontSize = 12.sp) },
                 shape = RoundedCornerShape(12.dp),
             )
             Spacer(Modifier.height(10.dp))
@@ -1643,10 +1652,13 @@ private fun ModelPickerDialog(controller: AppController, onDismiss: () -> Unit) 
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        when (controller.gatewayState) {
-                            GatewayConnectionState.ONLINE -> "暂无可用模型，请先在服务端添加渠道与密钥"
-                            GatewayConnectionState.CHECKING -> "正在连接网关…"
-                            else -> "网关未连接，请先到设置中配置服务地址"
+                        when {
+                            keyword.isNotBlank() -> "没有匹配的模型"
+                            options.isEmpty() && controller.gatewayState == GatewayConnectionState.ONLINE ->
+                                "暂无可用模型：请在服务端配置渠道，或添加第三方 API"
+                            options.isEmpty() && controller.gatewayState == GatewayConnectionState.CHECKING -> "正在连接网关…"
+                            options.isEmpty() -> "暂无可用模型：请连接网关，或添加第三方 API"
+                            else -> "没有匹配的模型"
                         },
                         fontSize = 12.sp, color = colors.onSurfaceVariant, textAlign = TextAlign.Center,
                     )
@@ -1654,28 +1666,45 @@ private fun ModelPickerDialog(controller: AppController, onDismiss: () -> Unit) 
                     TextButton(onClick = {
                         onDismiss()
                         controller.settingsOpen = true
-                        controller.settingsTab = "connection"
-                    }) { Text("打开连接设置", fontSize = 12.sp, color = colors.primary) }
+                        controller.settingsTab = "models"
+                    }) { Text("打开模型设置", fontSize = 12.sp, color = colors.primary) }
                 }
             } else {
                 LazyColumn(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    items(filtered, key = { it.id }) { m ->
-                        val selected = controller.selectedModel == m.id
-                        Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                                .background(if (selected) colors.primaryContainer.copy(alpha = 0.65f) else colors.surfaceContainerLow)
-                                .clickable {
-                                    controller.chooseModel(m.id)
-                                    onDismiss()
-                                }.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(m.id, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(m.provider, fontSize = 10.5.sp, color = colors.onSurfaceVariant)
+                    grouped.forEach { (group, list) ->
+                        item(key = "group:$group") {
+                            Text(
+                                group,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp, top = 6.dp, bottom = 2.dp),
+                            )
+                        }
+                        items(list, key = { it.key }) { m ->
+                            val selected = controller.selectedModel == m.key
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) colors.primaryContainer.copy(alpha = 0.65f) else colors.surfaceContainerLow)
+                                    .clickable {
+                                        controller.chooseModel(m.key)
+                                        onDismiss()
+                                    }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        m.name, fontSize = 12.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        if (m.isDirect) "直连 API · ${m.provider}" else m.provider,
+                                        fontSize = 10.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (selected) Icon(AppIcons.Check, null, Modifier.size(17.dp), tint = colors.primary)
                             }
-                            if (selected) Icon(AppIcons.Check, null, Modifier.size(17.dp), tint = colors.primary)
                         }
                     }
                 }

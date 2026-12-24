@@ -117,6 +117,7 @@ class AgentRuntime(
         session: AgentSession,
         skills: List<SkillInfo> = emptyList(),
         accessMode: AgentAccessMode = AgentAccessMode.ASK,
+        displayModel: String = model,
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
@@ -136,7 +137,7 @@ class AgentRuntime(
                 session.onContextCompacted(compacted.removedMessages, compacted.beforeChars, compacted.afterChars)
             }
 
-            val assistantId = session.onAssistantStart(model)
+            val assistantId = session.onAssistantStart(displayModel)
             val accContent = StringBuilder()
             val accReasoning = StringBuilder()
             var stepUsage: UsageInfo? = null
@@ -170,7 +171,7 @@ class AgentRuntime(
                 role = Role.ASSISTANT,
                 content = result.content,
                 reasoning = result.reasoning,
-                model = model,
+                model = displayModel,
                 usage = usage,
                 toolCalls = calls,
             )

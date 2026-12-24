@@ -35,6 +35,36 @@ data class ProviderConfig(
     val anthropicVersion: String = "2023-06-01",
 )
 
+/**
+ * 客户端直连的第三方模型服务（WorkBuddy、DSH 或任意 OpenAI 兼容 / Anthropic / Gemini / Ollama API）。
+ * 只保存访问该 API 所需的最小配置，客户端直接请求上游，不经过网关调度。
+ */
+@Serializable
+data class DirectProviderConfig(
+    val id: String = newId("api"),
+    val name: String = "",
+    val protocol: ProtocolType = ProtocolType.OPENAI,
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val models: List<String> = emptyList(),
+    val anthropicVersion: String = "2023-06-01",
+    val enabled: Boolean = true,
+)
+
+const val DIRECT_MODEL_PREFIX = "direct:"
+
+/** 直连模型在客户端内部的选择键：direct:<providerId>:<modelId>。 */
+fun directModelKey(providerId: String, modelId: String): String = "$DIRECT_MODEL_PREFIX$providerId:$modelId"
+
+/** 解析直连模型选择键；普通网关模型 ID 返回 null。 */
+fun parseDirectModelKey(key: String): Pair<String, String>? {
+    if (!key.startsWith(DIRECT_MODEL_PREFIX)) return null
+    val rest = key.removePrefix(DIRECT_MODEL_PREFIX)
+    val idx = rest.indexOf(':')
+    if (idx <= 0 || idx >= rest.length - 1) return null
+    return rest.substring(0, idx) to rest.substring(idx + 1)
+}
+
 /** Agent 权限模式（对齐 Codex 的审批 / 沙箱档位思路）：只读 / 每次询问 / 全部自动。 */
 @Serializable
 enum class AgentAccessMode(val label: String, val description: String) {
@@ -159,6 +189,8 @@ data class GatewayConfig(
     val defaultModel: String = "",
     /** MCP Servers：启用后自动连接并把工具注册进 Agent */
     val mcpServers: List<McpServerConfig> = emptyList(),
+    /** 客户端直连的第三方模型服务；为空时只使用内置的 Abzmdbzb 网关 */
+    val directProviders: List<DirectProviderConfig> = emptyList(),
 )
 
 @Serializable

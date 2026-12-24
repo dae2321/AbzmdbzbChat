@@ -17,10 +17,14 @@ import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.model.DEFAULT_AGENTS
 import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_ID
 import com.abzmdbzb.chat.core.model.DEFAULT_WORKSPACE_NAME
+import com.abzmdbzb.chat.core.model.DirectProviderConfig
 import com.abzmdbzb.chat.core.model.GatewayConfig
+import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.model.WorkspaceConfig
+import com.abzmdbzb.chat.core.model.directModelKey
 import com.abzmdbzb.chat.core.model.ensureAgents
 import com.abzmdbzb.chat.core.model.ensureWorkspaces
+import com.abzmdbzb.chat.core.model.parseDirectModelKey
 import com.abzmdbzb.chat.core.model.workspaceNameFromPath
 import com.abzmdbzb.chat.core.model.McpServerConfig
 import com.abzmdbzb.chat.core.model.McpServerStatus
@@ -31,6 +35,7 @@ import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
 import com.abzmdbzb.chat.core.model.UpstreamImportSummary
 import com.abzmdbzb.chat.core.model.newId
+import com.abzmdbzb.chat.core.remote.DirectApiBackend
 import com.abzmdbzb.chat.core.remote.RemoteHealth
 import com.abzmdbzb.chat.core.remote.RemoteGatewayClient
 import com.abzmdbzb.chat.core.remote.RemoteModelInfo
@@ -95,6 +100,15 @@ data class ActiveToolRun(
 
 enum class GatewayConnectionState { CHECKING, ONLINE, OFFLINE }
 
+/** 输入框底部模型选择器中可选的一项：内置网关模型或第三方直连模型。 */
+data class ModelOption(
+    val key: String,
+    val name: String,
+    val provider: String,
+    val group: String,
+    val isDirect: Boolean,
+)
+
 /**
  * 全局状态控制器：配置、会话、生成任务。所有状态写操作都在 Compose 主线程协程里执行。
  * 底层能力来自 Cordis 微内核插件；对话统一通过远程网关 API 完成（不再内置网关引擎）。
@@ -106,6 +120,7 @@ class AppController(private val scope: CoroutineScope) {
     private val fallbackConversationStore by lazy { ConversationStore() }
     private val fallbackCatalog = ModelCatalog()
     private val remoteGateway = RemoteGatewayClient(createHttpTransport())
+    private val directApiBackend = DirectApiBackend(createHttpTransport())
 
     private val configStore get() = pluginManager.storage?.configStore ?: fallbackConfigStore
     private val conversationStore get() = pluginManager.storage?.conversationStore ?: fallbackConversationStore
@@ -463,10 +478,102 @@ fun archivedConversations(): List<Conversation> =
             config = config.copy(defaultModel = model)
             configStore.save(config)
         }
+        ticker++
+    }
+
+    /** 全部可选模型：内置 Abzmdbzb 网关（远程下发）+ 客户端直连的第三方 API 模型。 */
+    fun availableModelOptions(): List<ModelOption> {
+        val list = ArrayList<ModelOption>()
+        remoteModels.forEach { m ->
+            list += ModelOption(
+                key = m.id,
+                name = m.id,
+                provider = m.provider.ifBlank { "远程网关" },
+                group = "Abzmdbzb 网关（内置）",
+                isDirect = false,
+            )
+        }
+        config.directProviders.filter { it.enabled }.forEach { p ->
+            val providerName = p.name.trim().ifBlank { "第三方服务" }
+            p.models.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { modelId ->
+                list += ModelOption(
+                    key = directModelKey(p.id, modelId),
+                    name = modelId,
+                    provider = providerName,
+                    group = providerName,
+                    isDirect = true,
+                )
+            }
+        }
+        return list
+    }
+
+    /** 模型在界面上的显示名：直连模型显示「服务名 / 模型 ID」，网关模型原样显示。 */
+    fun modelLabel(key: String): String {
+        if (key.isBlank()) return "未选择模型"
+        val pair = parseDirectModelKey(key) ?: return key
+        val provider = config.directProviders.firstOrNull { it.id == pair.first }
+        val name = provider?.name?.trim().orEmpty().ifBlank { "第三方服务" }
+        return "$name / ${pair.second}"
     }
 
     fun availableModels(): List<Pair<String, String>> =
-        remoteModels.map { it.id to it.provider.ifBlank { "远程网关" } }
+        availableModelOptions().map { it.key to it.group }
+
+    /** 直接请求第三方 API 的模型列表（/models 等），用于设置页拉取模型 / 测试连接。 */
+    fun fetchDirectModels(provider: DirectProviderConfig, onResult: (Result<List<String>>) -> Unit) {
+        scope.launch {
+            val res = withContext(Dispatchers.Default) { directApiBackend.fetchModels(provider) }
+            onResult(res)
+        }
+    }
+
+    /** 保存或更新一个客户端直连的第三方模型服务。 */
+    fun saveDirectProvider(provider: DirectProviderConfig) {
+        val normalized = provider.copy(
+            name = provider.name.trim().ifBlank { "第三方服务" },
+            baseUrl = provider.baseUrl.trim().trimEnd('/'),
+            apiKey = provider.apiKey.trim(),
+            models = provider.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            anthropicVersion = provider.anthropicVersion.trim().ifBlank { "2023-06-01" },
+        )
+        val list = config.directProviders.toMutableList()
+        val idx = list.indexOfFirst { it.id == normalized.id }
+        val isNew = idx < 0
+        if (isNew) list.add(normalized) else list[idx] = normalized
+        updateConfig(config.copy(directProviders = list))
+        val selectedPair = parseDirectModelKey(selectedModel)
+        if (selectedPair != null && selectedPair.first == normalized.id) {
+            val stillValid = normalized.enabled && selectedPair.second in normalized.models
+            if (!stillValid) chooseFallbackModel()
+        }
+        // 新添加第三方 API 且有模型时，自动切换到它的第一个模型，避免保存后仍走旧模型
+        if (isNew && normalized.enabled && normalized.models.isNotEmpty()) {
+            chooseModel(directModelKey(normalized.id, normalized.models.first()))
+        } else if (selectedModel.isBlank() && normalized.enabled && normalized.models.isNotEmpty()) {
+            chooseModel(directModelKey(normalized.id, normalized.models.first()))
+        }
+        tick()
+    }
+
+    fun deleteDirectProvider(id: String) {
+        val wasSelected = parseDirectModelKey(selectedModel)?.first == id
+        updateConfig(config.copy(directProviders = config.directProviders.filterNot { it.id == id }))
+        if (wasSelected) chooseFallbackModel()
+        tick()
+    }
+
+    private fun chooseFallbackModel() {
+        val options = availableModelOptions()
+        val preferred = config.defaultModel.takeIf { it != selectedModel && options.any { o -> o.key == it } }
+        val next = preferred ?: options.firstOrNull()?.key ?: ""
+        selectedModel = next
+        if (config.defaultModel != next) {
+            config = config.copy(defaultModel = next)
+            configStore.save(config)
+        }
+        tick()
+    }
 
     /** 远程网关健康检查 + 拉取模型列表；网络请求在后台线程执行，不阻塞界面。 */
     fun refreshGateway() {
@@ -492,7 +599,10 @@ fun archivedConversations(): List<Conversation> =
                     gatewayState = GatewayConnectionState.ONLINE
                     gatewayError = null
                     val ids = models.map { it.id }
-                    if (ids.isNotEmpty() && (selectedModel.isBlank() || selectedModel !in ids)) {
+                    val selectedDirectValid = parseDirectModelKey(selectedModel)?.let { (pid, mid) ->
+                        config.directProviders.any { it.enabled && it.id == pid && mid in it.models }
+                    } == true
+                    if (ids.isNotEmpty() && !selectedDirectValid && (selectedModel.isBlank() || selectedModel !in ids)) {
                         val next = config.defaultModel.takeIf { it in ids } ?: ids.first()
                         selectedModel = next
                     }
@@ -690,28 +800,56 @@ fun archivedConversations(): List<Conversation> =
         val attachments = pastedAttachments.map { it.toChatAttachment() }
         if ((text.isEmpty() && attachments.isEmpty()) || generatingMessageId != null) return
         val baseCfg = config
-        if (gatewayState == GatewayConnectionState.OFFLINE) {
-            notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」配置服务端地址"}"
-            return
-        }
         val conv = activeConversation()
         val agent = agentForConversation(conv)
         // 智能体提示词优先，其后追加用户自定义系统提示词
         val mergedPrompt = listOf(agent.systemPrompt.trim(), baseCfg.settings.systemPrompt.trim())
             .filter { it.isNotEmpty() }.joinToString("\n\n")
         val cfg = baseCfg.copy(settings = baseCfg.settings.copy(systemPrompt = mergedPrompt))
-        val model = agent.model.trim().ifBlank { selectedModel.trim() }
-        if (model.isEmpty()) {
-            notice = if (remoteModels.isEmpty()) "网关暂无可用模型：请先在服务端配置渠道与密钥" else "请先选择模型"
+        val modelKey = agent.model.trim().ifBlank { selectedModel.trim() }
+        if (modelKey.isEmpty()) {
+            notice = if (availableModelOptions().isEmpty()) {
+                "暂无可用模型：请先在「设置 → 模型」连接网关，或添加第三方 API"
+            } else {
+                "请先选择模型"
+            }
             return
         }
-        val available = availableModels().map { it.first }
-        val validation = ModelValidator.validate(model, available)
-        if (!validation.valid) {
-            notice = validation.message
-            return
+        val directPair = parseDirectModelKey(modelKey)
+        val backend: ChatBackend
+        val displayModel: String
+        if (directPair != null) {
+            val provider = baseCfg.directProviders.firstOrNull { it.id == directPair.first && it.enabled }
+            if (provider == null) {
+                notice = "所选第三方模型服务已删除或停用，请重新选择模型"
+                return
+            }
+            val providerName = provider.name.trim().ifBlank { "第三方服务" }
+            if (provider.models.isNotEmpty() && directPair.second !in provider.models) {
+                notice = "模型 ${directPair.second} 已不在「$providerName」的模型列表中，请重新选择"
+                return
+            }
+            if (provider.baseUrl.isBlank() || (provider.protocol != ProtocolType.OLLAMA && provider.apiKey.isBlank())) {
+                notice = "「$providerName」配置不完整：请到「设置 → 模型」填写 Base URL 与 API Key"
+                return
+            }
+            backend = directApiBackend
+            displayModel = "$providerName / ${directPair.second}"
+        } else {
+            if (gatewayState == GatewayConnectionState.OFFLINE) {
+                notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」配置服务端地址，或在「设置 → 模型」添加第三方 API"}"
+                return
+            }
+            val available = availableModelOptions().map { it.key }
+            val validation = ModelValidator.validate(modelKey, available)
+            if (!validation.valid) {
+                notice = validation.message
+                return
+            }
+            backend = remoteGateway
+            displayModel = modelKey
         }
-        val backend: ChatBackend = remoteGateway
+        val model = modelKey
 
         val attachmentContext = buildAttachmentContext(pastedAttachments)
         val userMsg = ChatMessage(
@@ -752,7 +890,7 @@ fun archivedConversations(): List<Conversation> =
                     val skills = if (isDesktopPlatform) {
                         SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
                     } else emptyList()
-                    val run = runtime.run(cfg, model, history, agentTools, session, skills, accessMode)
+                    val run = runtime.run(cfg, model, history, agentTools, session, skills, accessMode, displayModel)
                     if (!run.success && run.error != null) notice = run.error
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id)
@@ -770,7 +908,7 @@ fun archivedConversations(): List<Conversation> =
             return
         }
 
-        val assistantMsg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
+        val assistantMsg = ChatMessage(role = Role.ASSISTANT, content = "", model = displayModel)
         val placeholderHistory = (conv.messages + userMsg).filterNot {
             it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
         }
@@ -976,7 +1114,7 @@ fun archivedConversations(): List<Conversation> =
                 toolName = call.name,
                 toolArgs = argsJson,
                 toolOk = ok,
-                model = selectedModel,
+                model = modelLabel(selectedModel),
                 fileChanges = fileChanges,
                 toolDurationMs = durationMs,
             )

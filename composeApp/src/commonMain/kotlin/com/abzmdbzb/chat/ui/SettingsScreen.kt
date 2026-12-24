@@ -57,6 +57,7 @@ private data class SettingsTabDef(val id: String, val title: String, val icon: a
 
 private val settingsTabs = listOf(
     SettingsTabDef("connection", "连接网关", AppIcons.Bolt),
+    SettingsTabDef("models", "模型", AppIcons.Model),
     SettingsTabDef("general", "通用", AppIcons.Tune),
     SettingsTabDef("agents", "智能体", AppIcons.Chat),
     SettingsTabDef("instructions", "指令", AppIcons.Edit),
@@ -66,7 +67,7 @@ private val settingsTabs = listOf(
 )
 
 /**
- * 客户端独立设置页（对齐 Codex 信息架构）：连接网关 / 通用 / MCP / Skill / 插件。
+ * 客户端独立设置页（对齐 Codex 信息架构）：连接网关 / 模型 / 通用 / 智能体 / 指令 / MCP / Skill / 插件。
  * 网关调度、渠道、密钥池全部在 Ubuntu 服务端的可视化程序里管理，客户端只负责接入 API。
  */
 @Composable
@@ -229,6 +230,7 @@ private fun MobileSettingsScreen(controller: AppController) {
 private fun SettingsTabContent(tab: String, controller: AppController) {
     when (tab) {
         "connection" -> ConnectionTab(controller)
+        "models" -> ModelsTab(controller)
         "general" -> GeneralSettingsTab(controller)
         "agents" -> AgentsTab(controller)
         "instructions" -> InstructionsTab(controller)

@@ -98,16 +98,17 @@ fun AgentsTab(controller: AppController) {
                     label = { Text("绑定模型（留空跟随当前模型）", fontSize = 12.sp) },
                     placeholder = { Text("模型 ID", fontSize = 12.sp) }, shape = RoundedCornerShape(12.dp),
                 )
-                if (controller.remoteModels.isNotEmpty()) {
+                val modelOptions = controller.availableModelOptions()
+                if (modelOptions.isNotEmpty()) {
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        controller.remoteModels.forEach { m ->
-                            val selected = model.trim() == m.id
+                        modelOptions.forEach { m ->
+                            val selected = model.trim() == m.key
                             Text(
-                                m.id, fontSize = 11.sp,
+                                if (m.isDirect) "${m.provider} · ${m.name}" else m.name, fontSize = 11.sp,
                                 color = if (selected) colors.primary else colors.onSurfaceVariant,
                                 modifier = Modifier.clip(RoundedCornerShape(8.dp))
                                     .background(if (selected) colors.primaryContainer.copy(alpha = 0.6f) else colors.surfaceContainerHigh)
-                                    .clickable { model = m.id }
+                                    .clickable { model = m.key }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             )
                         }
@@ -160,7 +161,7 @@ fun AgentsTab(controller: AppController) {
                         }
                         if (agent.model.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
-                            Text("模型 · ${agent.model}", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.75f),
+                            Text("模型 · ${controller.modelLabel(agent.model)}", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.75f),
                                 fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Spacer(Modifier.height(8.dp))
