@@ -9,6 +9,9 @@ import com.abzmdbzb.chat.core.engine.GatewayEngine
 import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.model.ProviderConfig
+import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
+import com.abzmdbzb.chat.core.model.UpstreamImportMode
+import com.abzmdbzb.chat.core.model.UpstreamImportSummary
 import com.abzmdbzb.chat.core.net.createHttpTransport
 import com.abzmdbzb.chat.core.plugin.PluginManager
 import com.abzmdbzb.chat.core.plugin.builtinCorePlugins
@@ -117,6 +120,35 @@ class AppController(private val scope: CoroutineScope) {
     fun deleteProvider(id: String) {
         updateConfig(config.copy(providers = config.providers.filterNot { it.id == id }))
         catalog.clearProvider(id)
+    }
+
+    /** 生成上游配置备份 JSON（仅渠道、密钥池、模型列表与默认模型）。 */
+    fun exportUpstreamBackup(): String = UpstreamBackupCodec.encode(config, nowMillis())
+
+    /** 解析并导入上游配置备份，支持合并或覆盖；失败时配置保持不变。 */
+    fun importUpstreamBackup(text: String, mode: UpstreamImportMode): Result<UpstreamImportSummary> {
+        val backup = UpstreamBackupCodec.decode(text).getOrElse { return Result.failure(it) }
+        return try {
+            val result = UpstreamBackupCodec.apply(config, backup, mode)
+            updateConfig(result.config)
+            // 备份中涉及的渠道模型缓存已过时，清掉缓存并以配置里的模型列表为准
+            result.summary.providerIds.forEach { catalog.clearProvider(it) }
+            val validModels = result.config.providers.filter { it.enabled }.flatMap { it.models }.distinct()
+            if (selectedModel !in validModels) {
+                selectedModel = result.config.defaultModel.takeIf { it in validModels }
+                    ?: validModels.firstOrNull()
+                    ?: ""
+            }
+            tick()
+            val s = result.summary
+            notice = when (mode) {
+                UpstreamImportMode.MERGE -> "已合并导入 ${s.total} 个上游（新增 ${s.added}，更新 ${s.updated}），共 ${s.keyCount} 个密钥"
+                UpstreamImportMode.REPLACE -> "已覆盖导入 ${s.total} 个上游，共 ${s.keyCount} 个密钥"
+            }
+            Result.success(s)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     fun tick() {

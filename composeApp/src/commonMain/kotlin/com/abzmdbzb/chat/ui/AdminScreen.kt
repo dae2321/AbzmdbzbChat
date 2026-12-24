@@ -753,6 +753,8 @@ private fun SettingsTab(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
     var prompt by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
+    var showBackup by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(14.dp),
@@ -833,6 +835,26 @@ private fun SettingsTab(controller: AppController) {
             }
         }
         item {
+            SettingCard("上游配置备份与导入") {
+                Text(
+                    "备份全部上游渠道（名称、协议、Base URL、模型列表、密钥池）为 JSON，可复制到剪贴板或保存为文件；" +
+                        "导入支持合并或覆盖。备份包含明文 API Key，请妥善保管。",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { showBackup = true }, shape = RoundedCornerShape(50)) {
+                        Text("备份上游")
+                    }
+                    Button(onClick = { showImport = true }, shape = RoundedCornerShape(50)) {
+                        Text("导入上游")
+                    }
+                }
+            }
+        }
+        item {
             SettingCard("调度状态") {
                 Text(
                     "清空所有桶的冷却 / 隔离 / 健康度 / 统计与调度日志（渠道与密钥配置不受影响）",
@@ -853,6 +875,13 @@ private fun SettingsTab(controller: AppController) {
             }
         }
         item { Spacer(Modifier.height(12.dp)) }
+    }
+
+    if (showBackup) {
+        UpstreamBackupDialog(controller) { showBackup = false }
+    }
+    if (showImport) {
+        UpstreamImportDialog(controller) { showImport = false }
     }
 }
 
