@@ -3,6 +3,7 @@ package com.abzmdbzb.chat.core.protocol
 import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.model.ProtocolType
+import com.abzmdbzb.chat.core.model.ReasoningDirective
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.UsageInfo
@@ -85,6 +86,31 @@ object ProtocolTranslator {
 
     private fun trimBase(provider: ProviderConfig): String = provider.baseUrl.trim().trimEnd('/')
 
+    /** 归一化思考程度；保留各模型真实档位（minimal/xhigh/max），auto 返回空串（不传参）。 */
+    fun normalizeReasoningEffort(raw: String?): String {
+        val v = raw?.trim()?.lowercase().orEmpty()
+        return when (v) {
+            "", "auto" -> ""
+            "off", "disabled" -> "none"
+            "none", "minimal", "low", "medium", "high", "xhigh", "max" -> v
+            else -> ""
+        }
+    }
+
+    private fun anthropicThinkingBudget(effort: String, directive: ReasoningDirective?): Int {
+        directive?.budget?.takeIf { it > 0 }?.let { return it }
+        if (directive?.enableThinking == false) return 0
+        return when (effort) {
+            "minimal" -> 512
+            "low" -> 1024
+            "medium" -> 4096
+            "high" -> 8192
+            "xhigh" -> 16384
+            "max" -> 32768
+            else -> if (directive?.enableThinking == true) 4096 else 0
+        }
+    }
+
     // ------------------------------------------------------------------
     // 请求构造
     // ------------------------------------------------------------------
@@ -98,7 +124,13 @@ object ProtocolTranslator {
         systemPrompt: String = "",
         temperature: Float? = null,
         tools: List<ToolSpec> = emptyList(),
+        maxTokens: Int? = null,
+        reasoningEffort: String? = null,
+        reasoningDirective: ReasoningDirective? = null,
     ): BuiltRequest {
+        val effort = normalizeReasoningEffort(
+            reasoningDirective?.effort?.let { normalizeReasoningEffort(it).ifEmpty { it } } ?: reasoningEffort,
+        )
         val system = buildString {
             if (systemPrompt.isNotBlank()) append(systemPrompt.trim())
             messages.filter { it.role == Role.SYSTEM }.forEach {
@@ -107,6 +139,12 @@ object ProtocolTranslator {
             }
         }
         val chatMessages = messages.filter { it.role != Role.SYSTEM }
+        val stripPrefix = provider.upstreamModelStripPrefix.trim()
+        val wireModel = if (stripPrefix.isNotEmpty() && model.startsWith(stripPrefix)) {
+            model.removePrefix(stripPrefix)
+        } else {
+            model
+        }
 
         return when (provider.protocol) {
             ProtocolType.OPENAI -> {
@@ -180,10 +218,16 @@ object ProtocolTranslator {
                     }
                 }
                 val body = buildJsonObject {
-                    put("model", model)
+                    put("model", wireModel)
                     put("messages", arr)
                     put("stream", stream)
                     if (temperature != null) put("temperature", temperature)
+                    if (maxTokens != null && maxTokens > 0) put("max_tokens", maxTokens)
+                    if (effort.isNotEmpty()) put("reasoning_effort", effort)
+                    reasoningDirective?.enableThinking?.let { enabled ->
+                        putJsonObject("chat_template_kwargs") { put("enable_thinking", enabled) }
+                    }
+                    reasoningDirective?.budget?.takeIf { it > 0 }?.let { put("reasoning_budget", it) }
                     if (tools.isNotEmpty()) {
                         putJsonArray("tools") {
                             tools.forEach { t ->
@@ -294,12 +338,20 @@ object ProtocolTranslator {
                     }
                 }
                 val body = buildJsonObject {
-                    put("model", model)
-                    put("max_tokens", 4096)
+                    put("model", wireModel)
+                    val thinkingBudget = anthropicThinkingBudget(effort, reasoningDirective)
+                    val baseMaxTokens = maxTokens?.takeIf { it > 0 } ?: 4096
+                    put("max_tokens", if (thinkingBudget > 0) maxOf(baseMaxTokens, thinkingBudget + 1024) else baseMaxTokens)
                     if (system.isNotBlank()) put("system", system)
                     put("messages", arr)
                     put("stream", stream)
-                    if (temperature != null) put("temperature", temperature)
+                    if (temperature != null && thinkingBudget == 0) put("temperature", temperature)
+                    if (thinkingBudget > 0) {
+                        putJsonObject("thinking") {
+                            put("type", "enabled")
+                            put("budget_tokens", thinkingBudget)
+                        }
+                    }
                     if (tools.isNotEmpty()) {
                         putJsonArray("tools") {
                             tools.forEach { t ->
@@ -404,8 +456,22 @@ object ProtocolTranslator {
                         }
                     }
                     put("contents", contents)
-                    if (temperature != null) {
-                        putJsonObject("generationConfig") { put("temperature", temperature) }
+                    val geminiBudget = anthropicThinkingBudget(effort, reasoningDirective)
+                    if (temperature != null || (maxTokens != null && maxTokens > 0) || geminiBudget > 0 || effort.isNotEmpty()) {
+                        putJsonObject("generationConfig") {
+                            if (temperature != null) put("temperature", temperature)
+                            if (maxTokens != null && maxTokens > 0) put("maxOutputTokens", maxTokens)
+                            if (geminiBudget > 0 || effort.isNotEmpty() || reasoningDirective?.enableThinking != null) {
+                                putJsonObject("thinkingConfig") {
+                                    if (geminiBudget <= 0) {
+                                        put("thinkingBudget", 0)
+                                    } else {
+                                        put("thinkingBudget", geminiBudget)
+                                        put("includeThoughts", true)
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (tools.isNotEmpty()) {
                         putJsonArray("tools") {
@@ -430,7 +496,7 @@ object ProtocolTranslator {
                     "generateContent?key=${key.apiKey}"
                 }
                 BuiltRequest(
-                    url = "$base/v1beta/models/$model:$action",
+                    url = "$base/v1beta/models/$wireModel:$action",
                     headers = mapOf("Content-Type" to "application/json"),
                     body = body,
                 )
@@ -481,11 +547,24 @@ object ProtocolTranslator {
                     }
                 }
                 val body = buildJsonObject {
-                    put("model", model)
+                    put("model", wireModel)
                     put("messages", arr)
                     put("stream", stream)
-                    if (temperature != null) {
-                        putJsonObject("options") { put("temperature", temperature) }
+                    if (effort.isNotEmpty() || reasoningDirective?.enableThinking != null) {
+                        val think: Any = when {
+                            reasoningDirective?.enableThinking != null -> reasoningDirective.enableThinking
+                            effort == "none" || effort == "off" -> false
+                            effort == "minimal" || effort == "low" -> "low"
+                            effort == "medium" -> "medium"
+                            else -> "high"
+                        }
+                        if (think is Boolean) put("think", think) else put("think", think.toString())
+                    }
+                    if (temperature != null || (maxTokens != null && maxTokens > 0)) {
+                        putJsonObject("options") {
+                            if (temperature != null) put("temperature", temperature)
+                            if (maxTokens != null && maxTokens > 0) put("num_predict", maxTokens)
+                        }
                     }
                     if (tools.isNotEmpty()) {
                         putJsonArray("tools") {

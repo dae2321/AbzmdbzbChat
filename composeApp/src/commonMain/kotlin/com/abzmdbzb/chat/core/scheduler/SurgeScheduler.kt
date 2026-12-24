@@ -587,6 +587,18 @@ class SurgeScheduler(
         bucket(BucketKey(providerId, keyId, model)).recordTtfb(seconds)
     }
 
+    /** 模型级实测首字时间 P90（秒）；样本不足/无记录返回 0。用于 auto 质量让赛的等待可达性判断。 */
+    fun modelTtfbP90(model: String): Double {
+        val values = ArrayList<Double>()
+        for ((bk, b) in buckets) {
+            if (bk.model == model) values.addAll(b.ttfbTimes)
+        }
+        if (values.isEmpty()) return 0.0
+        values.sort()
+        val idx = ((values.size - 1) * 0.9).toInt().coerceIn(0, values.size - 1)
+        return values[idx]
+    }
+
     fun recordBucketInflightStart(providerId: String, keyId: String, model: String) {
         bucket(BucketKey(providerId, keyId, model)).inflightCount++
     }

@@ -37,12 +37,16 @@ kotlin {
             dependencies {
                 implementation(compose.desktop.currentOs)
                 implementation(libs.okhttp)
+                implementation("org.postgresql:postgresql:42.7.15")
             }
         }
     }
 }
 
-val linuxArm64Skiko by configurations.creating
+val linuxArm64Skiko by configurations.creating {
+    // 只取 skiko 的 linux-arm64 原生库；其传递依赖（旧版 coroutines/stdlib）已在运行时 classpath 中
+    isTransitive = false
+}
 dependencies {
     linuxArm64Skiko("org.jetbrains.skiko:skiko-awt-runtime-linux-arm64:0.9.22.2")
 }
@@ -106,7 +110,9 @@ tasks.register("stageServerLinuxArm64") {
                 "运行（需 Ubuntu 桌面环境 / X11 或 Wayland）：\n" +
                 "  ./bin/AbzmdbzbGateway\n\n" +
                 "默认监听 0.0.0.0:8787；客户端在「设置 → 连接网关」填入本机 IP 与端口。\n" +
-                "命令行参数：--data-dir <目录> 可自定义数据目录（默认 ~/.abzmdbzb-gateway）。\n" +
+                "命令行参数：--data-dir <目录> 可自定义数据目录（默认 ~/.abzmdbzb-gateway）；\n" +
+                "  --import-legacy 从旧网关 PostgreSQL 导入上游密钥与模型后退出。\n" +
+                "旧网关数据源默认读取 ~/Desktop/Abzmdbzb_Api/Abzmdbzb（可用 ABZ_LEGACY_DIR 覆盖）。\n" +
                 "HTTP API：GET /api/health、GET /api/models、POST /api/chat。\n"
         )
         val jreProp = (project.findProperty("jreArm64Dir") as String?)?.let { File(it) }

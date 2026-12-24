@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -53,7 +54,10 @@ import kotlin.math.sin
 @Composable
 fun ReasoningPanel(reasoning: String, thinking: Boolean) {
     val colors = MaterialTheme.colorScheme
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(thinking) }
+    LaunchedEffect(thinking, reasoning.length > 0) {
+        if (thinking && reasoning.isNotBlank()) expanded = true
+    }
     val arrow by animateFloatAsState(if (expanded) 180f else 0f, spring(dampingRatio = 0.75f, stiffness = 400f), label = "reasoning_arrow")
     val shape = RoundedCornerShape(14.dp)
     Column(
@@ -69,21 +73,24 @@ fun ReasoningPanel(reasoning: String, thinking: Boolean) {
             Icon(AppIcons.Bolt, null, Modifier.size(14.dp), tint = colors.primary)
             Spacer(Modifier.width(6.dp))
             Text(
-                if (thinking) "正在思考… ${reasoning.length} 字" else "思考过程 · ${reasoning.length} 字",
+                if (thinking) "正在思考… ${reasoning.length} 字" else "已深度思考 · ${reasoning.length} 字",
                 fontSize = 12.sp,
-                color = colors.onSurfaceVariant,
+                fontWeight = if (thinking) FontWeight.Medium else FontWeight.Normal,
+                color = if (thinking) colors.primary else colors.onSurfaceVariant,
             )
             Spacer(Modifier.weight(1f))
             Icon(AppIcons.Expand, null, Modifier.size(16.dp).rotate(arrow), tint = colors.onSurfaceVariant)
         }
         AnimatedVisibility(visible = expanded) {
-            Text(
-                reasoning,
-                fontSize = 12.5.sp,
-                lineHeight = 19.sp,
-                color = colors.onSurfaceVariant,
-                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 11.dp),
-            )
+            SelectionContainer {
+                Text(
+                    reasoning,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 11.dp),
+                )
+            }
         }
     }
 }

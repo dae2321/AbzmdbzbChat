@@ -17,6 +17,9 @@ interface ChatBackend {
         systemPrompt: String = "",
         temperature: Float? = null,
         tools: List<ToolSpec> = emptyList(),
+        maxTokens: Int? = null,
+        /** 当前模型元数据声明的最大输出；未显式指定 maxTokens 时优先用它作为默认值 */
+        maxOutputTokens: Int? = null,
         onDelta: suspend (ChatDelta) -> Unit = {},
     ): ChatResult
 }

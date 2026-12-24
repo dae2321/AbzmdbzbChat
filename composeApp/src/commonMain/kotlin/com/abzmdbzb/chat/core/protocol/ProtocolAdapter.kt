@@ -3,6 +3,7 @@ package com.abzmdbzb.chat.core.protocol
 import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.model.ProviderConfig
+import com.abzmdbzb.chat.core.model.ReasoningDirective
 import com.abzmdbzb.chat.model.ChatMessage
 
 /**
@@ -19,6 +20,9 @@ interface ProtocolAdapter {
         systemPrompt: String = "",
         temperature: Float? = null,
         tools: List<ToolSpec> = emptyList(),
+        maxTokens: Int? = null,
+        reasoningEffort: String? = null,
+        reasoningDirective: ReasoningDirective? = null,
     ): BuiltRequest
 
     fun parseStreamLine(protocol: ProtocolType, rawLine: String, state: StreamParseState): List<ChatDelta>
@@ -44,8 +48,12 @@ object DefaultProtocolAdapter : ProtocolAdapter {
         systemPrompt: String,
         temperature: Float?,
         tools: List<ToolSpec>,
+        maxTokens: Int?,
+        reasoningEffort: String?,
+        reasoningDirective: ReasoningDirective?,
     ): BuiltRequest = ProtocolTranslator.buildChatRequest(
-        provider, key, model, messages, stream, systemPrompt, temperature, tools,
+        provider, key, model, messages, stream, systemPrompt, temperature, tools, maxTokens, reasoningEffort,
+        reasoningDirective,
     )
 
     override fun parseStreamLine(protocol: ProtocolType, rawLine: String, state: StreamParseState): List<ChatDelta> =

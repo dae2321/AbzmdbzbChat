@@ -7,7 +7,10 @@ import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.model.ProtocolType
+import com.abzmdbzb.chat.core.model.generationFor
 import com.abzmdbzb.chat.core.model.parseDirectModelKey
+import com.abzmdbzb.chat.core.model.resolveRequestMaxTokens
+import com.abzmdbzb.chat.core.model.resolveRequestTemperature
 import com.abzmdbzb.chat.core.net.HttpRequest
 import com.abzmdbzb.chat.core.net.HttpStatusException
 import com.abzmdbzb.chat.core.net.HttpTransport
@@ -35,6 +38,8 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
         systemPrompt: String,
         temperature: Float?,
         tools: List<ToolSpec>,
+        maxTokens: Int?,
+        maxOutputTokens: Int?,
         onDelta: suspend (ChatDelta) -> Unit,
     ): ChatResult {
         val started = nowMillis()
@@ -60,6 +65,7 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
         var usage: UsageInfo? = null
         var finish: String? = null
         return try {
+            val gen = config.settings.generationFor(model)
             val built = ProtocolTranslator.buildChatRequest(
                 provider = provider,
                 key = key,
@@ -67,8 +73,10 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
                 messages = messages,
                 stream = true,
                 systemPrompt = systemPrompt.ifBlank { config.settings.systemPrompt },
-                temperature = temperature,
+                temperature = resolveRequestTemperature(temperature, gen),
                 tools = tools,
+                maxTokens = resolveRequestMaxTokens(maxTokens, maxOutputTokens, gen),
+                reasoningEffort = gen.reasoningEffort,
             )
             val state = StreamParseState()
             transport.stream(

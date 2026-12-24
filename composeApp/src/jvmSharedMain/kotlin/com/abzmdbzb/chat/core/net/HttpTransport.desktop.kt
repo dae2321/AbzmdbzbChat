@@ -15,23 +15,40 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 private fun Headers.toFlatMap(): Map<String, String> =
     names().associateWith { values(it).joinToString(",") }
 
-class OkHttpTransport : HttpTransport {
+private fun parseHttpProxy(proxyUrl: String): Proxy? {
+    val raw = proxyUrl.trim()
+    if (raw.isEmpty()) return null
+    val normalized = if (raw.contains("://")) raw else "http://$raw"
+    val uri = URI(normalized)
+    val host = uri.host ?: return null
+    val port = if (uri.port > 0) uri.port else 8080
+    return Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
+}
+
+class OkHttpTransport(proxyUrl: String = "") : HttpTransport {
+    private val clientProxy: Proxy? = parseHttpProxy(proxyUrl)
+
     private val streamClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        .apply { clientProxy?.let { proxy(it) } }
         .build()
 
     private val callClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        .apply { clientProxy?.let { proxy(it) } }
         .build()
 
     private fun buildRequest(req: HttpRequest): Request {
@@ -51,9 +68,18 @@ class OkHttpTransport : HttpTransport {
         return builder.build()
     }
 
+    private fun timeoutClient(base: OkHttpClient, readTimeoutMs: Long): OkHttpClient {
+        val read = readTimeoutMs.coerceAtLeast(100L)
+        val connect = minOf(20_000L, read)
+        return base.newBuilder()
+            .connectTimeout(connect, TimeUnit.MILLISECONDS)
+            .readTimeout(read, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
     override fun stream(request: HttpRequest): Flow<String> = callbackFlow {
         val producerScope = this
-        val call = streamClient.newCall(buildRequest(request))
+        val call = timeoutClient(streamClient, request.readTimeoutMs).newCall(buildRequest(request))
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 close(e)
@@ -89,7 +115,7 @@ class OkHttpTransport : HttpTransport {
     }
 
     override suspend fun execute(request: HttpRequest): HttpResult = withContext(Dispatchers.IO) {
-        callClient.newCall(buildRequest(request)).execute().use { resp ->
+        timeoutClient(callClient, request.readTimeoutMs).newCall(buildRequest(request)).execute().use { resp ->
             HttpResult(
                 code = resp.code,
                 body = resp.body?.string().orEmpty(),
@@ -97,6 +123,22 @@ class OkHttpTransport : HttpTransport {
             )
         }
     }
+
+    override suspend fun download(request: HttpRequest, destPath: String): Long = withContext(Dispatchers.IO) {
+        val resp = timeoutClient(callClient, request.readTimeoutMs).newCall(buildRequest(request)).execute()
+        resp.use {
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code, resp.body?.string().orEmpty(), resp.headers.toFlatMap())
+            val file = java.io.File(destPath)
+            file.parentFile?.mkdirs()
+            val input = resp.body?.byteStream() ?: return@use 0L
+            input.use { src ->
+                file.outputStream().use { dst -> src.copyTo(dst) }
+            }
+            file.length()
+        }
+    }
 }
 
 actual fun createHttpTransport(): HttpTransport = OkHttpTransport()
+
+actual fun createHttpTransport(proxyUrl: String): HttpTransport = OkHttpTransport(proxyUrl)

@@ -36,6 +36,14 @@ interface HttpTransport {
 
     /** 普通一次性请求（/models、非流式对话、连通性测试）。 */
     suspend fun execute(request: HttpRequest): HttpResult
+
+    /** 下载二进制文件到本地路径（客户端更新包、插件包等），返回写入字节数。 */
+    suspend fun download(request: HttpRequest, destPath: String): Long {
+        throw UnsupportedOperationException("当前传输层不支持文件下载")
+    }
 }
 
 expect fun createHttpTransport(): HttpTransport
+
+/** 通过指定 HTTP 代理（如 `http://127.0.0.1:7897`）创建传输；用于按渠道绕过被阻断的上游。 */
+expect fun createHttpTransport(proxyUrl: String): HttpTransport

@@ -3,6 +3,9 @@ package com.abzmdbzb.chat.core.remote
 import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.engine.ChatResult
 import com.abzmdbzb.chat.core.model.GatewayConfig
+import com.abzmdbzb.chat.core.model.generationFor
+import com.abzmdbzb.chat.core.model.resolveRequestMaxTokens
+import com.abzmdbzb.chat.core.model.resolveRequestTemperature
 import com.abzmdbzb.chat.core.net.HttpRequest
 import com.abzmdbzb.chat.core.net.HttpStatusException
 import com.abzmdbzb.chat.core.net.HttpTransport
@@ -12,10 +15,17 @@ import com.abzmdbzb.chat.model.ChatMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 
 /**
  * 远程网关客户端：只负责通过 HTTP 接入 Ubuntu 网关服务端的 API（健康检查、模型列表、流式对话）。
@@ -39,7 +49,13 @@ class RemoteGatewayClient(private val transport: HttpTransport) : ChatBackend {
 
     private fun friendlyError(t: Throwable): String = when (t) {
         is HttpStatusException -> when (t.code) {
-            401, 403 -> "网关鉴权失败（HTTP ${t.code}），请检查访问令牌"
+            400 -> runCatching {
+                val root = json.parseToJsonElement(t.responseBody).jsonObject
+                root["message"]?.jsonPrimitive?.contentOrNull
+                    ?: (root["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { "网关拒绝：$it" }
+                ?: "网关请求参数有误（HTTP 400）"
+            401, 403 -> "网关鉴权失败（HTTP ${t.code}）"
             404 -> "网关接口不存在（HTTP 404），请确认服务端版本"
             else -> "网关返回 HTTP ${t.code}：${t.responseBody.take(200)}"
         }
@@ -93,6 +109,106 @@ class RemoteGatewayClient(private val transport: HttpTransport) : ChatBackend {
         }
     }
 
+    /**
+     * 调用网关嵌入接口（/api/embeddings），网关自动选择可用的上游嵌入模型。
+     * 默认维度 1024，足以支撑本地语义检索且显著降低索引体积。
+     */
+    suspend fun embed(
+        baseUrl: String,
+        token: String,
+        inputs: List<String>,
+        dimensions: Int = 1024,
+        model: String = "auto",
+    ): Result<RemoteEmbeddingResult> {
+        if (inputs.isEmpty()) return Result.success(RemoteEmbeddingResult())
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        val body = buildJsonObject {
+            put("model", model)
+            putJsonArray("input") { inputs.forEach { add(it) } }
+            if (dimensions > 0) put("dimensions", dimensions)
+        }.toString()
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/embeddings",
+                    method = "POST",
+                    headers = headers(token),
+                    body = body,
+                    readTimeoutMs = 60_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            val root = json.parseToJsonElement(res.body).jsonObject
+            val data = root["data"]?.jsonArray ?: error("网关响应缺少 data")
+            val vectors = data.mapIndexedNotNull { fallbackIndex, el ->
+                val obj = el as? JsonObject ?: return@mapIndexedNotNull null
+                val index = obj["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: fallbackIndex
+                val vector = obj["embedding"]?.jsonArray?.mapNotNull { it.jsonPrimitive.floatOrNull } ?: return@mapIndexedNotNull null
+                if (vector.isEmpty()) return@mapIndexedNotNull null
+                index to vector
+            }.sortedBy { it.first }.map { it.second }
+            if (vectors.size != inputs.size) error("网关返回的向量数量与输入不一致")
+            Result.success(
+                RemoteEmbeddingResult(
+                    vectors = vectors,
+                    model = root["model"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    provider = root["provider"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun autoRoute(baseUrl: String, token: String): Result<RemoteAutoRouteInfo> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/auto-route",
+                    method = "GET",
+                    headers = mapOf("Accept" to "application/json").let { h ->
+                        if (token.isBlank()) h else h + ("Authorization" to "Bearer ${token.trim()}")
+                    },
+                    readTimeoutMs = 15_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteAutoRouteInfo>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun saveAutoRoute(
+        baseUrl: String,
+        token: String,
+        request: RemoteAutoRouteSaveRequest,
+    ): Result<RemoteAutoRouteInfo> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/auto-route",
+                    method = "POST",
+                    headers = headers(token),
+                    body = json.encodeToString(request),
+                    readTimeoutMs = 15_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteAutoRouteInfo>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
     override suspend fun chat(
         config: GatewayConfig,
         model: String,
@@ -100,17 +216,23 @@ class RemoteGatewayClient(private val transport: HttpTransport) : ChatBackend {
         systemPrompt: String,
         temperature: Float?,
         tools: List<ToolSpec>,
+        maxTokens: Int?,
+        maxOutputTokens: Int?,
         onDelta: suspend (ChatDelta) -> Unit,
     ): ChatResult {
         val settings = config.settings
+        val gen = settings.generationFor(model)
         val url = baseUrl(settings)
         val body = json.encodeToString(
             RemoteChatRequest(
                 model = model,
                 messages = messages,
                 systemPrompt = systemPrompt,
-                temperature = temperature,
+                temperature = resolveRequestTemperature(temperature, gen),
                 tools = tools.map { it.toRemote() },
+                maxTokens = resolveRequestMaxTokens(maxTokens, maxOutputTokens, gen),
+                reasoningEffort = gen.reasoningEffort.trim().lowercase().takeIf { it != "" && it != "auto" },
+                reasoningBudget = gen.reasoningBudget?.takeIf { it > 0 },
             )
         )
         val started = com.abzmdbzb.chat.core.store.nowMillis()

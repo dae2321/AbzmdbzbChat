@@ -7,6 +7,7 @@ import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.net.createHttpTransport
 import com.abzmdbzb.chat.core.protocol.ChatDelta
+import com.abzmdbzb.chat.core.remote.RemoteAutoRouteSaveRequest
 import com.abzmdbzb.chat.core.remote.RemoteGatewayClient
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.model.ChatMessage
@@ -14,8 +15,10 @@ import com.abzmdbzb.chat.model.Role
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.URL
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -96,7 +99,7 @@ class GatewayServerApiTest {
             assertEquals(1, health.getOrThrow().models)
             val models = client.listModels(baseUrl, "secret-token")
             assertTrue(models.isSuccess)
-            assertEquals(listOf("mock-model"), models.getOrThrow().models.map { it.id })
+            assertEquals(listOf("auto", "mock-model"), models.getOrThrow().models.map { it.id })
 
             // 流式对话：客户端接收 delta 并拿到完整 done
             val deltas = ArrayList<String>()
@@ -118,6 +121,152 @@ class GatewayServerApiTest {
         } finally {
             server?.shutdown()
             mock.stop(0)
+            File(dir, "gateway_config.json").delete()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun autoRouteConfigCanBeEditedThroughHttpApi() = runBlocking {
+        val dir = Files.createTempDirectory("abz-gateway-route-test").toFile()
+        val legacyDir = Files.createTempDirectory("abz-legacy-route-test").toFile()
+        val oldLegacyDir = System.getProperty("abzmdbzb.legacy.dir")
+        var server: ServerController? = null
+        try {
+            File(legacyDir, "auto_route.json").writeText(
+                """
+                {
+                  "_说明": "保留字段",
+                  "preference": ["mock-model"],
+                  "flagship_models": ["mock-model"],
+                  "fallback_models": [],
+                  "fallback_race": false,
+                  "specified_model_fallback": false,
+                  "race": {"keys": 2, "hedge_seconds": 0.8, "use_vendor": false}
+                }
+                """.trimIndent()
+            )
+            System.setProperty("abzmdbzb.legacy.dir", legacyDir.absolutePath)
+            ConfigStore(dir.absolutePath).save(
+                GatewayConfig(
+                    providers = listOf(
+                        ProviderConfig(
+                            id = "p1",
+                            name = "MockUpstream",
+                            protocol = ProtocolType.OPENAI,
+                            baseUrl = "http://127.0.0.1:1/v1",
+                            keys = listOf(KeyConfig(id = "k1", label = "mock", apiKey = "sk-test")),
+                            models = listOf("mock-model"),
+                            enabled = true,
+                        )
+                    ),
+                    defaultModel = "mock-model",
+                )
+            )
+            val port = ServerSocket(0).use { it.localPort }
+            server = ServerController(dir.absolutePath, autoStart = false)
+            server.updateServerSettings("127.0.0.1", port, "secret-token")
+            val baseUrl = "http://127.0.0.1:$port"
+            val client = RemoteGatewayClient(createHttpTransport())
+
+            assertTrue(client.autoRoute(baseUrl, "").isFailure, "未授权应无法读取 Auto 路由")
+            val loaded = client.autoRoute(baseUrl, "secret-token")
+            assertTrue(loaded.isSuccess, "读取失败：${loaded.exceptionOrNull()?.message}")
+            val info = loaded.getOrThrow()
+            assertTrue(info.exists)
+            assertEquals(listOf("mock-model"), info.preference)
+            assertEquals(listOf("keys", "hedge_seconds", "use_vendor"), info.raceFields.map { it.key })
+
+            val saved = client.saveAutoRoute(
+                baseUrl,
+                "secret-token",
+                RemoteAutoRouteSaveRequest(
+                    preference = listOf("mock-model", "mock-model-2"),
+                    flagshipModels = listOf("mock-model-2"),
+                    fallbackModels = listOf("mock-model"),
+                    fallbackRace = true,
+                    specifiedModelFallback = true,
+                    raceValues = mapOf("keys" to "4", "hedge_seconds" to "1.5"),
+                    raceBools = mapOf("use_vendor" to true),
+                ),
+            )
+            assertTrue(saved.isSuccess, "保存失败：${saved.exceptionOrNull()?.message}")
+            val after = saved.getOrThrow()
+            assertEquals(listOf("mock-model", "mock-model-2"), after.preference)
+            assertEquals(listOf("mock-model-2"), after.flagshipModels)
+            assertEquals(listOf("mock-model"), after.fallbackModels)
+            assertTrue(after.fallbackRace)
+            assertTrue(after.specifiedModelFallback)
+            assertEquals("4", after.raceFields.first { it.key == "keys" }.numberText)
+            assertTrue(after.raceFields.first { it.key == "use_vendor" }.boolValue)
+            val savedText = File(legacyDir, "auto_route.json").readText()
+            assertTrue(savedText.contains("保留字段"), "未编辑的说明字段应保留")
+            assertTrue(File(legacyDir, "auto_route.json.bak").isFile, "保存前应备份旧配置")
+        } finally {
+            server?.shutdown()
+            if (oldLegacyDir == null) System.clearProperty("abzmdbzb.legacy.dir")
+            else System.setProperty("abzmdbzb.legacy.dir", oldLegacyDir)
+            File(dir, "gateway_config.json").delete()
+            dir.deleteRecursively()
+            legacyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nativeChatInvalidModelAndMalformedAutomationRequestReturnPromptly() {
+        val dir = Files.createTempDirectory("abz-gateway-invalid-test").toFile()
+        var server: ServerController? = null
+        try {
+            ConfigStore(dir.absolutePath).save(
+                GatewayConfig(
+                    providers = listOf(
+                        ProviderConfig(
+                            id = "p1",
+                            name = "MockUpstream",
+                            protocol = ProtocolType.OPENAI,
+                            baseUrl = "http://127.0.0.1:1/v1",
+                            keys = listOf(KeyConfig(id = "k1", label = "mock", apiKey = "sk-test")),
+                            models = listOf("mock-model"),
+                            enabled = true,
+                        )
+                    ),
+                    defaultModel = "mock-model",
+                )
+            )
+            val port = ServerSocket(0).use { it.localPort }
+            server = ServerController(dir.absolutePath, autoStart = false)
+            server.updateServerSettings("127.0.0.1", port, "secret-token")
+
+            fun post(path: String, body: String): Pair<Int, String> {
+                val conn = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 2_000
+                conn.readTimeout = 2_000
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Authorization", "Bearer secret-token")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                conn.disconnect()
+                return code to text
+            }
+
+            // 原生 /api/chat 校验失败路径必须关闭响应流，否则 chunked 响应会一直挂起
+            val (chatCode, chatBody) = post(
+                "/api/chat",
+                """{"model":"missing-model","messages":[{"role":"USER","content":"hi"}]}""",
+            )
+            assertEquals(200, chatCode)
+            assertTrue(chatBody.contains("\"success\":false") && chatBody.contains("模型 ID"), chatBody)
+
+            // /api/automation/run 非法 JSON 应直接 400，而不是悄悄回落成 full 重任务
+            val (autoCode, autoBody) = post("/api/automation/run", "{bad")
+            assertEquals(400, autoCode)
+            assertTrue(autoBody.contains("bad_request"), autoBody)
+        } finally {
+            server?.shutdown()
             File(dir, "gateway_config.json").delete()
             dir.deleteRecursively()
         }

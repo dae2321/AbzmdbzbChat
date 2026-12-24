@@ -41,8 +41,10 @@ kotlin {
         }
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)
+            implementation(libs.androidx.core)
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.okhttp)
+            implementation(libs.rhino)
         }
         val desktopMain by getting {
             dependsOn(jvmSharedMain)
@@ -50,6 +52,7 @@ kotlin {
         jvmSharedMain.dependencies {
             implementation(compose.desktop.currentOs)
             implementation(libs.okhttp)
+            implementation(libs.rhino)
         }
     }
 }
@@ -62,8 +65,8 @@ android {
         applicationId = "com.abzmdbzb.chat"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = libs.versions.androidTargetSdk.get().toInt()
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 15
+        versionName = "1.3.0"
     }
 
     packaging {
@@ -90,10 +93,11 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "AbzmdbzbAI"
-            packageVersion = "1.0.0"
+            packageVersion = "1.3.0"
             description = "Abzmdbzb AI — 远程网关多模型桌面客户端"
             vendor = "Abzmdbzb"
             windows {
+                iconFile.set(project.file("src/desktopMain/resources/app-icon.ico"))
                 menuGroup = "Abzmdbzb AI"
                 shortcut = true
                 dirChooser = true
@@ -103,3 +107,7 @@ compose.desktop {
         }
     }
 }
+
+
+
+

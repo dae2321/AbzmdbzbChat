@@ -118,6 +118,7 @@ class AgentRuntime(
         skills: List<SkillInfo> = emptyList(),
         accessMode: AgentAccessMode = AgentAccessMode.ASK,
         displayModel: String = model,
+        maxOutputTokens: Int? = null,
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
@@ -147,6 +148,7 @@ class AgentRuntime(
                 messages = llmHistory,
                 systemPrompt = systemPrompt,
                 tools = specs,
+                maxOutputTokens = maxOutputTokens,
                 onDelta = { d: ChatDelta ->
                     if (d.content.isNotEmpty()) accContent.append(d.content)
                     if (d.reasoning.isNotEmpty()) accReasoning.append(d.reasoning)

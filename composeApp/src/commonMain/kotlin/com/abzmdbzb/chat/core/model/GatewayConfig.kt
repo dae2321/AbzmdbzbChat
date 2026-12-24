@@ -33,6 +33,10 @@ data class ProviderConfig(
     val models: List<String> = emptyList(),
     val enabled: Boolean = true,
     val anthropicVersion: String = "2023-06-01",
+    /** 发送给上游前需要剥掉的模型 ID 前缀（如 AMD Radeon 的标准 ID 为 amd/xxx，上游只认 xxx）。 */
+    val upstreamModelStripPrefix: String = "",
+    /** 可选：仅该渠道使用的 HTTP 代理（如 http://127.0.0.1:7897），用于直连被阻断的上游。 */
+    val proxyUrl: String = "",
 )
 
 /**
@@ -152,6 +156,16 @@ fun ensureWorkspaces(settings: AppSettings, fallbackDir: String): AppSettings {
     return settings.copy(workspaces = list, activeWorkspaceId = activeId, workspaceDir = activePath)
 }
 
+/** 客户端内置的远程网关地址；设置页不暴露网关地址编辑。 */
+const val DEFAULT_REMOTE_GATEWAY_URL = "https://abzmdbzb.cc.cd"
+
+/** 旧版本通过 Tailscale Funnel 的 ts.net 地址访问网关，升级后自动迁到自有域名。 */
+fun AppSettings.migrateLegacyGatewayUrl(): AppSettings {
+    val current = gatewayUrl.trim().trimEnd('/')
+    if (current.isNotEmpty() && !current.contains(".ts.net", ignoreCase = true)) return this
+    return copy(gatewayUrl = DEFAULT_REMOTE_GATEWAY_URL)
+}
+
 @Serializable
 data class AppSettings(
     val themeMode: String = "system", // dark / light / system
@@ -175,11 +189,70 @@ data class AppSettings(
     /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */
     val skillsDir: String = "",
     /** 远程网关服务端地址（客户端只通过该 API 对话，不再内置网关） */
-    val gatewayUrl: String = "http://127.0.0.1:8787",
+    val gatewayUrl: String = DEFAULT_REMOTE_GATEWAY_URL,
     /** 远程网关访问令牌（服务端未设置令牌时留空） */
     val gatewayToken: String = "",
+    /** 联网搜索：通过免费 Bing RSS 检索实时信息，并把结果作为上下文交给模型 */
+    val webSearchEnabled: Boolean = false,
+    /** 跨对话记忆：用网关嵌入模型在本地索引历史对话，新提问时自动参考其他对话中的相关片段 */
+    val semanticMemoryEnabled: Boolean = true,
+    /** 全局兜底思考程度：auto / off / none / minimal / low / medium / high / xhigh / max */
+    val reasoningEffort: String = "auto",
+    /** 采样温度；null 表示使用推荐默认值 [DEFAULT_TEMPERATURE] */
+    val temperature: Float? = null,
+    /** 最大输出 Token；0 表示优先使用模型元数据里的最大输出，未公布时交给上游决定 */
+    val maxTokens: Int = 0,
+    /** 上下文携带的最近消息条数（旧配置兼容字段，不再限制；0 表示不限制） */
+    val contextMessageLimit: Int = 0,
+    /** 上下文长度上限（token）；0 表示不限制、直接使用模型支持的最大上下文，设置值不会超过模型上限 */
+    val contextWindowTokens: Int = 0,
+    /** 逐模型生成参数；未单独配置的模型回落到上面的全局默认值 */
+    val modelParams: Map<String, ModelGenerationSettings> = emptyMap(),
     /** 始终允许免确认的工具名（可在智能体菜单中清除） */
     val alwaysAllowTools: List<String> = emptyList(),
+    /** 启动客户端时自动向 GitHub 查询新版本 */
+    val checkUpdatesOnLaunch: Boolean = true,
+    /** 插件市场索引地址；默认指向 AbzmdbzbPluginMarket 仓库 */
+    val pluginMarketUrl: String = com.abzmdbzb.chat.DEFAULT_PLUGIN_MARKET_URL,
+)
+
+/** 通用对话场景公认最平衡的默认采样温度。 */
+const val DEFAULT_TEMPERATURE: Float = 0.7f
+
+/** 实际生效的采样温度：未单独配置时使用推荐默认值，而不是依赖各家上游不同的默认温度。 */
+fun ModelGenerationSettings.effectiveTemperature(): Float = temperature ?: DEFAULT_TEMPERATURE
+
+/** 请求层最终携带的采样温度：调用方显式传入优先，其次模型配置，最后是推荐默认值。 */
+fun resolveRequestTemperature(explicit: Float?, generation: ModelGenerationSettings): Float =
+    explicit ?: generation.effectiveTemperature()
+
+/**
+ * 请求层最终携带的最大输出 Token：显式传入优先；否则默认取模型元数据支持的最大输出；
+ * 上游未公布最大输出时，才回落到旧配置或交给上游决定（null）。
+ */
+fun resolveRequestMaxTokens(explicit: Int?, modelMaxOutputTokens: Int?, generation: ModelGenerationSettings): Int? =
+    explicit
+        ?: modelMaxOutputTokens?.takeIf { it > 0 }
+        ?: generation.maxTokens.takeIf { it > 0 }
+
+/**
+ * 实际生效的上下文窗口上限（token）：0 表示不限制、使用模型最大上下文；
+ * 用户调小时不能超过模型元数据声明的上限（例如 512K 模型只能选更小的值）。
+ */
+fun resolveContextWindowTokens(configuredTokens: Int, modelContextLength: Int?): Int {
+    val requested = configuredTokens.takeIf { it > 0 } ?: return 0
+    val modelMax = modelContextLength?.takeIf { it > 0 } ?: return requested
+    return minOf(requested, modelMax)
+}
+
+@Serializable
+data class ModelGenerationSettings(
+    val reasoningEffort: String = "auto",
+    val reasoningBudget: Int? = null,
+    val temperature: Float? = null,
+    val maxTokens: Int = 0,
+    val contextMessageLimit: Int = 0,
+    val contextWindowTokens: Int = 0,
 )
 
 @Serializable
@@ -240,3 +313,19 @@ fun newId(prefix: String): String {
     }
     return "${prefix}_$hex"
 }
+
+/** 取指定模型生效的生成参数；未单独设置时沿用全局默认值。 */
+fun AppSettings.generationFor(model: String): ModelGenerationSettings {
+    modelParams[model]?.let { return it }
+    return ModelGenerationSettings(
+        reasoningEffort = reasoningEffort,
+        temperature = temperature,
+        maxTokens = maxTokens,
+        contextMessageLimit = contextMessageLimit,
+        contextWindowTokens = contextWindowTokens,
+    )
+}
+
+/** 把某个模型的生成参数写回 modelParams，不影响其他模型。 */
+fun AppSettings.withGenerationFor(model: String, params: ModelGenerationSettings): AppSettings =
+    copy(modelParams = modelParams + (model to params))

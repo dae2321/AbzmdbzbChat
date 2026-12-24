@@ -25,6 +25,9 @@ data class RemoteChatRequest(
     val systemPrompt: String = "",
     val temperature: Float? = null,
     val tools: List<RemoteToolSpec> = emptyList(),
+    val maxTokens: Int? = null,
+    val reasoningEffort: String? = null,
+    val reasoningBudget: Int? = null,
 )
 
 @Serializable
@@ -54,16 +57,54 @@ data class RemoteDoneEvent(
     val toolCalls: List<ToolCallItem> = emptyList(),
 )
 
+/**
+ * 单个模型的思考参数形态（来自上游 / 原网关逐模型元数据）：
+ * - top_enum: 顶层 reasoning_effort，tiers 为该模型真实接受的档位；
+ * - switch:   仅支持思考开关（chat_template_kwargs.enable_thinking）；
+ * - always:   思考恒开，无可调参数；
+ * - none:     不支持思考控制。
+ */
+@Serializable
+data class RemoteModelReasoning(
+    val supported: Boolean = false,
+    val style: String = "none",
+    val field: String = "",
+    val tiers: List<String> = emptyList(),
+    val canDisable: Boolean = false,
+    /** tier_none（传 none 关闭）/ switch（关开关键）/ 空 */
+    val disableMode: String = "",
+    /** 无关闭档时，最低思考档位（仍会思考） */
+    val offTier: String = "",
+    val switchField: String = "",
+    val budgetField: String = "",
+    val budgetMax: Int = 0,
+    val note: String = "",
+)
+
 @Serializable
 data class RemoteModelInfo(
     val id: String,
     val provider: String = "",
+    val contextLength: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val reasoning: RemoteModelReasoning? = null,
+    val tools: Boolean? = null,
+    val vision: Boolean? = null,
+    /** 上游声明的别名列表（请求别名时网关会解析为当前规范 ID） */
+    val aliases: List<String> = emptyList(),
 )
 
 @Serializable
 data class RemoteModelsResponse(
     val models: List<RemoteModelInfo> = emptyList(),
     val defaultModel: String = "",
+)
+
+/** 客户端调用网关 /api/embeddings 的结果（网关内部按 OpenAI 格式返回，这里做轻量封装）。 */
+data class RemoteEmbeddingResult(
+    val vectors: List<List<Float>> = emptyList(),
+    val model: String = "",
+    val provider: String = "",
 )
 
 @Serializable
@@ -75,4 +116,39 @@ data class RemoteHealth(
     val providers: Int = 0,
     val models: Int = 0,
     val error: String? = null,
+)
+
+/** Auto 路由中 race 段的单个可编辑字段（布尔开关或数字）。 */
+@Serializable
+data class RemoteAutoRouteField(
+    val key: String,
+    val isBool: Boolean = false,
+    val boolValue: Boolean = false,
+    val numberText: String = "",
+)
+
+/** 网关 auto_route.json 的可编辑配置（由服务端从旧网关配置读取并热加载）。 */
+@Serializable
+data class RemoteAutoRouteInfo(
+    val exists: Boolean = false,
+    val mtimeMs: Long = 0,
+    val error: String? = null,
+    val preference: List<String> = emptyList(),
+    val flagshipModels: List<String> = emptyList(),
+    val fallbackModels: List<String> = emptyList(),
+    val fallbackRace: Boolean = false,
+    val specifiedModelFallback: Boolean = false,
+    val raceFields: List<RemoteAutoRouteField> = emptyList(),
+    val autoRouteEnabled: Boolean = true,
+)
+
+@Serializable
+data class RemoteAutoRouteSaveRequest(
+    val preference: List<String> = emptyList(),
+    val flagshipModels: List<String> = emptyList(),
+    val fallbackModels: List<String> = emptyList(),
+    val fallbackRace: Boolean = false,
+    val specifiedModelFallback: Boolean = false,
+    val raceValues: Map<String, String> = emptyMap(),
+    val raceBools: Map<String, Boolean> = emptyMap(),
 )

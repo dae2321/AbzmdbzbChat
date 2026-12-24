@@ -34,6 +34,9 @@ fun formatAttachmentSize(bytes: Long): String = when {
     else -> "${(bytes / (1024.0 * 1024.0)).let { kotlin.math.round(it * 10) / 10 }} MB"
 }
 
+/** 单个文本附件直接内联到上下文的最大字符数；超出部分由嵌入模型按当前问题检索相关片段。 */
+const val ATTACHMENT_INLINE_LIMIT_CHARS = 24_000
+
 /** 把附件整理为发给模型的文本上下文；图片内容由协议层按各协议的视觉格式单独编码。 */
 fun buildAttachmentContext(items: List<PastedAttachment>): String = items.joinToString("\n\n") { item ->
     val pathPart = if (item.path.isNotBlank()) "，路径：${item.path}" else ""
@@ -43,9 +46,11 @@ fun buildAttachmentContext(items: List<PastedAttachment>): String = items.joinTo
         "text" -> buildString {
             append("【用户附加的文件：${item.name}$pathPart$sizePart】\n")
             append("```text\n")
-            append(item.textContent)
+            val long = item.textContent.length > ATTACHMENT_INLINE_LIMIT_CHARS
+            append(if (long) item.textContent.take(ATTACHMENT_INLINE_LIMIT_CHARS) else item.textContent)
             if (!item.textContent.endsWith("\n")) append("\n")
             append("```")
+            if (long) append("\n（文件较长，其余内容会按当前问题检索相关片段后补充）")
         }
         else -> "【用户附加的文件：${item.name}$pathPart$sizePart，二进制内容未内联；如需分析请使用本地工具读取该路径。】"
     }

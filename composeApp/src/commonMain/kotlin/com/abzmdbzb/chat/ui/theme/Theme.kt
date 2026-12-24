@@ -2,125 +2,151 @@ package com.abzmdbzb.chat.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import com.abzmdbzb.chat.core.store.isDesktopPlatform
+import com.abzmdbzb.chat.core.store.systemNamedFont
 
-/**
- * 客户端视觉体系：干净克制的中性底 + 单一品牌蓝（#4D6BFE）。
- * 不使用彩色渐变与光晕，通过层次分明的表面色、细边框与留白建立高级感。
- */
 object AppColors {
-    // 炭黑中性色阶，不使用蓝黑/紫黑“科技感”偏色
-    val BgDark = Color(0xFF0E0F12)
-    val SurfaceDark = Color(0xFF131418)
-    val SurfaceHiDark = Color(0xFF1B1C21)
-    val StrokeDark = Color(0xFF282A30)
-    val TextDark = Color(0xFFF1F2F4)
-    val TextDimDark = Color(0xFF8D919B)
-
-    val BgLight = Color(0xFFFFFFFF)
-    val SurfaceLight = Color(0xFFFFFFFF)
-    val SurfaceHiLight = Color(0xFFF3F4F6)
-    val StrokeLight = Color(0xFFE5E6EA)
-    val TextLight = Color(0xFF141518)
-    val TextDimLight = Color(0xFF6B6F78)
-
-    /** 主强调色：DeepSeek 蓝。 */
     val Accent = Color(0xFF4D6BFE)
-    val AccentDark = Color(0xFF6B88FF)
+    val AccentHover = Color(0xFF3E5BEE)
+    val Sky = Color(0xFF38BDF8)
+    val Emerald = Color(0xFF2BA471)
+    val Amber = Color(0xFFD9941E)
+    val Rose = Color(0xFFE05252)
 
-    val Sky = Color(0xFF4D6BFE)
-    val Violet = Color(0xFF8B7CF6)
-    val Cyan = Color(0xFF2F9AA8)
-    val Indigo = Color(0xFF56678A)
-    val Emerald = Color(0xFF2FA36B)
-    val Amber = Color(0xFFC08A2E)
-    val Rose = Color(0xFFD4534C)
+    // 深色：墨蓝黑（Obsidian Ink）
+    val BgDark = Color(0xFF0B0E14)
+    val RailDark = Color(0xFF0F131B)
+    val SurfaceDark = Color(0xFF151B26)
+    val SurfaceHighDark = Color(0xFF1C2432)
+    val SurfaceTopDark = Color(0xFF263145)
+    val OutlineDark = Color(0xFF283245)
+    val OutlineSoftDark = Color(0xFF1C2432)
+    val TextDark = Color(0xFFEDF1F8)
+    val TextDimDark = Color(0xFF98A4B8)
+    val PrimaryContainerDark = Color(0xFF1A2750)
+
+    // 浅色：温润瓷白（Porcelain）
+    val BgLight = Color(0xFFF5F6FA)
+    val RailLight = Color(0xFFF0F2F7)
+    val SurfaceLight = Color(0xFFFFFFFF)
+    val SurfaceLowLight = Color(0xFFF7F8FC)
+    val SurfaceHighLight = Color(0xFFEDF0F7)
+    val OutlineLight = Color(0xFFE1E5EF)
+    val OutlineSoftLight = Color(0xFFEBEEF5)
+    val TextLight = Color(0xFF171B26)
+    val TextDimLight = Color(0xFF5F687B)
+    val PrimaryContainerLight = Color(0xFFEAEFFF)
 }
 
 val LocalDarkTheme = staticCompositionLocalOf { false }
 
+fun appSansFont(): FontFamily = if (isDesktopPlatform) systemNamedFont("Noto Sans SC", FontFamily.SansSerif) else FontFamily.Default
+
+fun appDisplayFont(): FontFamily = if (isDesktopPlatform) systemNamedFont("Noto Serif SC", FontFamily.Serif) else FontFamily.Serif
+
+fun appMonoFont(): FontFamily = if (isDesktopPlatform) systemNamedFont("JetBrains Mono", FontFamily.Monospace) else FontFamily.Monospace
+
+fun resolveDarkTheme(themeMode: String, systemDark: Boolean = false): Boolean = when (themeMode.uppercase()) {
+    "DARK" -> true
+    "LIGHT" -> false
+    else -> systemDark
+}
+
 private val DarkScheme = darkColorScheme(
-    primary = AppColors.AccentDark,
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFF1B2540),
-    onPrimaryContainer = Color(0xFFD9E1FF),
-    secondary = Color(0xFFB4B8C0),
-    onSecondary = Color(0xFF15171B),
-    secondaryContainer = Color(0xFF24262C),
-    onSecondaryContainer = Color(0xFFE6E8EC),
-    tertiary = Color(0xFF9AA5A0),
-    onTertiary = Color(0xFF14201D),
+    primary = AppColors.Accent,
+    onPrimary = Color.White,
+    primaryContainer = AppColors.PrimaryContainerDark,
+    onPrimaryContainer = Color(0xFFC4D2FF),
+    secondary = Color(0xFFA8B3C7),
+    onSecondary = AppColors.BgDark,
+    secondaryContainer = AppColors.SurfaceHighDark,
+    onSecondaryContainer = AppColors.TextDark,
+    tertiary = AppColors.Sky,
     background = AppColors.BgDark,
     onBackground = AppColors.TextDark,
     surface = AppColors.SurfaceDark,
     onSurface = AppColors.TextDark,
-    surfaceVariant = AppColors.SurfaceHiDark,
+    surfaceVariant = AppColors.SurfaceHighDark,
     onSurfaceVariant = AppColors.TextDimDark,
-    outline = AppColors.StrokeDark,
-    outlineVariant = Color(0xFF202228),
-    error = Color(0xFFF07A74),
-    onError = Color(0xFF3A0F0C),
-    errorContainer = Color(0xFF3A1C1A),
-    onErrorContainer = Color(0xFFF2C9C5),
-    surfaceContainer = Color(0xFF15161A),
-    surfaceContainerHigh = AppColors.SurfaceHiDark,
-    surfaceContainerHighest = Color(0xFF24262C),
-    surfaceContainerLow = Color(0xFF111216),
-    surfaceContainerLowest = Color(0xFF0B0C0E),
+    surfaceDim = AppColors.BgDark,
+    surfaceBright = AppColors.SurfaceHighDark,
+    surfaceContainerLowest = AppColors.RailDark,
+    surfaceContainerLow = Color(0xFF111720),
+    surfaceContainer = AppColors.SurfaceDark,
+    surfaceContainerHigh = AppColors.SurfaceHighDark,
+    surfaceContainerHighest = AppColors.SurfaceTopDark,
+    outline = AppColors.OutlineDark,
+    outlineVariant = AppColors.OutlineSoftDark,
+    error = AppColors.Rose,
+    onError = Color.White,
+    errorContainer = Color(0xFF3B1D26),
+    onErrorContainer = Color(0xFFFFC8CC),
+    scrim = Color(0xB8000000),
 )
 
 private val LightScheme = lightColorScheme(
     primary = AppColors.Accent,
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE9EEFF),
-    onPrimaryContainer = Color(0xFF1B2C8A),
-    secondary = Color(0xFF5B6270),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFF0F2F7),
-    onSecondaryContainer = Color(0xFF262B35),
-    tertiary = Color(0xFF4F6E68),
-    onTertiary = Color(0xFFFFFFFF),
+    onPrimary = Color.White,
+    primaryContainer = AppColors.PrimaryContainerLight,
+    onPrimaryContainer = Color(0xFF2944C7),
+    secondary = AppColors.TextDimLight,
+    onSecondary = Color.White,
+    secondaryContainer = AppColors.SurfaceHighLight,
+    onSecondaryContainer = AppColors.TextLight,
+    tertiary = Color(0xFF0284C7),
     background = AppColors.BgLight,
     onBackground = AppColors.TextLight,
     surface = AppColors.SurfaceLight,
     onSurface = AppColors.TextLight,
-    surfaceVariant = AppColors.SurfaceHiLight,
+    surfaceVariant = AppColors.SurfaceHighLight,
     onSurfaceVariant = AppColors.TextDimLight,
-    outline = AppColors.StrokeLight,
-    outlineVariant = Color(0xFFECEDF0),
-    error = Color(0xFFD93025),
-    onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFDEBEA),
-    onErrorContainer = Color(0xFF7A1A14),
-    surfaceContainer = Color(0xFFF6F7F8),
-    surfaceContainerHigh = AppColors.SurfaceHiLight,
-    surfaceContainerHighest = Color(0xFFE9EBEE),
-    surfaceContainerLow = Color(0xFFF8F9FA),
-    surfaceContainerLowest = AppColors.SurfaceLight,
+    surfaceDim = AppColors.RailLight,
+    surfaceBright = Color.White,
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = AppColors.SurfaceLowLight,
+    surfaceContainer = AppColors.SurfaceLight,
+    surfaceContainerHigh = AppColors.SurfaceHighLight,
+    surfaceContainerHighest = Color(0xFFE3E8F3),
+    outline = AppColors.OutlineLight,
+    outlineVariant = AppColors.OutlineSoftLight,
+    error = AppColors.Rose,
+    onError = Color.White,
+    errorContainer = Color(0xFFFFE8E8),
+    onErrorContainer = Color(0xFF9B2323),
+    scrim = Color(0x660B0E14),
 )
 
 @Composable
-fun AppTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
+fun AppTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+    val scheme = if (darkTheme) DarkScheme else LightScheme
+    val sans = appSansFont()
+    val base = Typography()
+    val typography = base.copy(
+        displayLarge = base.displayLarge.copy(fontFamily = sans),
+        displayMedium = base.displayMedium.copy(fontFamily = sans),
+        displaySmall = base.displaySmall.copy(fontFamily = sans),
+        headlineLarge = base.headlineLarge.copy(fontFamily = sans),
+        headlineMedium = base.headlineMedium.copy(fontFamily = sans),
+        headlineSmall = base.headlineSmall.copy(fontFamily = sans),
+        titleLarge = base.titleLarge.copy(fontFamily = sans),
+        titleMedium = base.titleMedium.copy(fontFamily = sans),
+        titleSmall = base.titleSmall.copy(fontFamily = sans),
+        bodyLarge = base.bodyLarge.copy(fontFamily = sans),
+        bodyMedium = base.bodyMedium.copy(fontFamily = sans),
+        bodySmall = base.bodySmall.copy(fontFamily = sans),
+        labelLarge = base.labelLarge.copy(fontFamily = sans),
+        labelMedium = base.labelMedium.copy(fontFamily = sans),
+        labelSmall = base.labelSmall.copy(fontFamily = sans),
+    )
     CompositionLocalProvider(LocalDarkTheme provides darkTheme) {
-        MaterialTheme(
-            colorScheme = if (darkTheme) DarkScheme else LightScheme,
-            content = content,
-        )
+        MaterialTheme(colorScheme = scheme, typography = typography, content = content)
     }
-}
-
-@Composable
-fun currentDarkTheme(): Boolean = LocalDarkTheme.current
-
-/** 根据外观设置解析是否深色：SYSTEM 跟随系统。 */
-@Composable
-fun resolveDarkTheme(themeMode: String): Boolean = when (themeMode) {
-    "DARK" -> true
-    "LIGHT" -> false
-    else -> isSystemInDarkTheme()
 }

@@ -5,10 +5,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.abzmdbzb.chat.core.catalog.ModelCatalog
 import com.abzmdbzb.chat.core.catalog.ModelValidator
+import com.abzmdbzb.chat.core.chat.ContextWindow
+import com.abzmdbzb.chat.core.chat.MobileChatPolicy
 import com.abzmdbzb.chat.core.agent.AgentRuntime
 import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.agent.InstructionsLoader
 import com.abzmdbzb.chat.core.engine.ChatBackend
+import com.abzmdbzb.chat.core.memory.MemoryEntry
+import com.abzmdbzb.chat.core.memory.SemanticHit
+import com.abzmdbzb.chat.core.memory.SemanticIndex
+import com.abzmdbzb.chat.core.memory.SemanticIndexData
+import com.abzmdbzb.chat.core.memory.SemanticIndexStore
 import com.abzmdbzb.chat.core.mcp.McpRuntime
 import com.abzmdbzb.chat.core.mcp.createMcpRuntime
 import com.abzmdbzb.chat.core.model.AgentAccessMode
@@ -25,11 +32,19 @@ import com.abzmdbzb.chat.core.model.directModelKey
 import com.abzmdbzb.chat.core.model.ensureAgents
 import com.abzmdbzb.chat.core.model.ensureWorkspaces
 import com.abzmdbzb.chat.core.model.parseDirectModelKey
+import com.abzmdbzb.chat.core.model.resolveContextWindowTokens
 import com.abzmdbzb.chat.core.model.workspaceNameFromPath
 import com.abzmdbzb.chat.core.model.McpServerConfig
 import com.abzmdbzb.chat.core.model.McpServerStatus
 import com.abzmdbzb.chat.core.model.McpSyncResult
+import com.abzmdbzb.chat.core.model.ModelGenerationSettings
 import com.abzmdbzb.chat.core.model.ProviderConfig
+import com.abzmdbzb.chat.core.model.generationFor
+import com.abzmdbzb.chat.core.model.migrateLegacyGatewayUrl
+import com.abzmdbzb.chat.core.model.withGenerationFor
+import com.abzmdbzb.chat.core.remote.RemoteAutoRouteInfo
+import com.abzmdbzb.chat.core.remote.RemoteAutoRouteSaveRequest
+import com.abzmdbzb.chat.core.remote.RemoteModelReasoning
 import com.abzmdbzb.chat.core.skill.SkillCatalog
 import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
@@ -40,10 +55,26 @@ import com.abzmdbzb.chat.core.remote.RemoteHealth
 import com.abzmdbzb.chat.core.remote.RemoteGatewayClient
 import com.abzmdbzb.chat.core.remote.RemoteModelInfo
 import com.abzmdbzb.chat.core.net.createHttpTransport
+import com.abzmdbzb.chat.core.plugin.BuiltinPluginSkill
+import com.abzmdbzb.chat.core.plugin.ExternalPluginHostBridge
+import com.abzmdbzb.chat.core.plugin.ExternalPluginInfo
+import com.abzmdbzb.chat.core.plugin.ExternalPluginManager
 import com.abzmdbzb.chat.core.plugin.PluginManager
+import com.abzmdbzb.chat.core.plugin.PluginMarketEntry
+import com.abzmdbzb.chat.core.plugin.PluginMarketIndex
+import com.abzmdbzb.chat.core.plugin.PluginMarketplace
 import com.abzmdbzb.chat.core.plugin.builtinCorePlugins
+import com.abzmdbzb.chat.core.net.HttpRequest
+import com.abzmdbzb.chat.core.update.AppUpdateInfo
+import com.abzmdbzb.chat.core.update.AppUpdateManager
+import com.abzmdbzb.chat.core.store.openDownloadedUpdate
+import com.abzmdbzb.chat.core.store.openExternalUrl
+import com.abzmdbzb.chat.core.store.platformDataDir
+import com.abzmdbzb.chat.core.store.platformName
+import com.abzmdbzb.chat.core.search.BingWebSearchClient
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
+import com.abzmdbzb.chat.core.store.currentDateTimeText
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
@@ -60,6 +91,7 @@ import com.abzmdbzb.chat.model.PlanStep
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
 import com.abzmdbzb.chat.model.UsageInfo
+import com.abzmdbzb.chat.ui.ATTACHMENT_INLINE_LIMIT_CHARS
 import com.abzmdbzb.chat.ui.AdminTabEntry
 import com.abzmdbzb.chat.ui.PageRegistry
 import com.abzmdbzb.chat.ui.PastedAttachment
@@ -77,7 +109,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /** 等待用户确认的工具调用（写文件 / 执行命令）。 */
@@ -98,7 +132,24 @@ data class ActiveToolRun(
     val startedAt: Long,
 )
 
+/** 语义搜索命中的一条历史对话片段。 */
+data class SemanticSearchHit(
+    val conversationId: String,
+    val conversationTitle: String,
+    val messageId: String,
+    val role: String,
+    val text: String,
+    val createdAt: Long,
+    val score: Float,
+    val keywordMatch: Boolean = false,
+)
+
 enum class GatewayConnectionState { CHECKING, ONLINE, OFFLINE }
+
+/** 跨对话记忆注入的最低余弦相似度；低于该值视为不相关，避免把无关历史塞进上下文。 */
+private const val MEMORY_RECALL_MIN_SCORE = 0.42f
+    private const val QUERY_INSTRUCTION_PREFIX =
+        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
 
 /** 输入框底部模型选择器中可选的一项：内置网关模型或第三方直连模型。 */
 data class ModelOption(
@@ -107,6 +158,9 @@ data class ModelOption(
     val provider: String,
     val group: String,
     val isDirect: Boolean,
+    val contextLength: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val reasoning: RemoteModelReasoning? = null,
 )
 
 /**
@@ -121,6 +175,52 @@ class AppController(private val scope: CoroutineScope) {
     private val fallbackCatalog = ModelCatalog()
     private val remoteGateway = RemoteGatewayClient(createHttpTransport())
     private val directApiBackend = DirectApiBackend(createHttpTransport())
+    private val webSearchClient = BingWebSearchClient(createHttpTransport())
+    private val pluginHttp = createHttpTransport()
+    private val pluginMarketplace = PluginMarketplace(pluginHttp)
+    private val appUpdateManager = AppUpdateManager(createHttpTransport())
+    private val externalPluginBridge = object : ExternalPluginHostBridge {
+        override val platform: String get() = platformName()
+        override val appVersion: String get() = APP_VERSION_NAME
+        override fun currentConfigJson(): String = Json.encodeToString(GatewayConfig.serializer(), config)
+        override fun applyConfigJson(json: String): Boolean = runCatching {
+            val parsed = Json { ignoreUnknownKeys = true }.decodeFromString(GatewayConfig.serializer(), json)
+            updateConfig(parsed)
+            true
+        }.getOrDefault(false)
+        override fun notify(message: String) { notice = message }
+        override fun openSettings(tab: String) {
+            settingsTab = tab.ifBlank { "plugins" }
+            settingsOpen = true
+        }
+        override fun requestCheckUpdate() { checkForUpdates(silent = false) }
+        override fun requestInstallUpdate() { downloadUpdate() }
+    }
+    val externalPlugins: ExternalPluginManager by lazy { ExternalPluginManager(externalPluginBridge) }
+    private var externalPluginsStarted = false
+
+    var pluginMarket by mutableStateOf<PluginMarketIndex?>(null)
+        private set
+    var pluginMarketLoading by mutableStateOf(false)
+        private set
+    var pluginMarketError by mutableStateOf<String?>(null)
+    var pluginMarketMessage by mutableStateOf<String?>(null)
+    var pluginBusyId by mutableStateOf<String?>(null)
+        private set
+    private var pluginMarketJob: Job? = null
+
+    var updateInfo by mutableStateOf<AppUpdateInfo?>(null)
+        private set
+    var updateChecking by mutableStateOf(false)
+        private set
+    var updateDownloading by mutableStateOf(false)
+        private set
+    var updateDismissed by mutableStateOf(false)
+    var updateError by mutableStateOf<String?>(null)
+    var updateMessage by mutableStateOf<String?>(null)
+    var updateDownloadedPath by mutableStateOf<String?>(null)
+        private set
+    private var updateJob: Job? = null
 
     private val configStore get() = pluginManager.storage?.configStore ?: fallbackConfigStore
     private val conversationStore get() = pluginManager.storage?.conversationStore ?: fallbackConversationStore
@@ -137,6 +237,16 @@ class AppController(private val scope: CoroutineScope) {
     var gatewayRefreshing by mutableStateOf(false)
         private set
     private var gatewayRefreshJob: Job? = null
+
+    var autoRouteInfo by mutableStateOf<RemoteAutoRouteInfo?>(null)
+        private set
+    var autoRouteLoading by mutableStateOf(false)
+        private set
+    var autoRouteSaving by mutableStateOf(false)
+        private set
+    var autoRouteMessage by mutableStateOf<String?>(null)
+    var autoRouteMessageOk by mutableStateOf<Boolean?>(null)
+    private var autoRouteJob: Job? = null
 
     var config by mutableStateOf(loadConfig())
         private set
@@ -159,6 +269,33 @@ class AppController(private val scope: CoroutineScope) {
         private set
     private var chatJob: Job? = null
 
+    // 本地语义记忆与搜索（使用网关嵌入模型，本地保存向量索引）
+    private val semanticIndexStore by lazy { SemanticIndexStore() }
+    private var memoryEntries: List<MemoryEntry> = emptyList()
+    private var memoryLoaded = false
+    private var memoryIndexJob: Job? = null
+    private val pendingMemoryIndexConvIds = LinkedHashSet<String>()
+    private var initialMemoryScanStarted = false
+    private val queryEmbeddingCache = LinkedHashMap<String, FloatArray>()
+    private val attachmentVectorCache = LinkedHashMap<String, FloatArray>()
+
+    var searchOpen by mutableStateOf(false)
+    var semanticSearchQuery by mutableStateOf("")
+        private set
+    var semanticSearchResults by mutableStateOf<List<SemanticSearchHit>>(emptyList())
+        private set
+    var semanticSearching by mutableStateOf(false)
+        private set
+    var semanticSearchFallback by mutableStateOf(false)
+        private set
+    var semanticSearchError by mutableStateOf<String?>(null)
+        private set
+    private var semanticSearchJob: Job? = null
+    var memoryIndexCount by mutableStateOf(0)
+        private set
+    var memoryIndexing by mutableStateOf(false)
+        private set
+
     // MCP 运行时与状态（桌面端生效）
     private val mcpRuntime: McpRuntime = createMcpRuntime()
     private var mcpRegisteredTools: List<String> = emptyList()
@@ -171,7 +308,7 @@ class AppController(private val scope: CoroutineScope) {
 
     private fun loadConfig(): GatewayConfig {
         val loaded = configStore.load()
-        val settings = ensureAgents(ensureWorkspaces(loaded.settings, defaultWorkspaceDir()))
+        val settings = ensureAgents(ensureWorkspaces(loaded.settings.migrateLegacyGatewayUrl(), defaultWorkspaceDir()))
         if (settings == loaded.settings) return loaded
         val updated = loaded.copy(settings = settings)
         configStore.save(updated)
@@ -192,6 +329,7 @@ class AppController(private val scope: CoroutineScope) {
     // ------------------------------------------------------------------
 
     fun updateConfig(newConfig: GatewayConfig) {
+        val oldSettings = config.settings
         val mcpChanged = config.mcpServers != newConfig.mcpServers
         config = newConfig
         configStore.save(newConfig)
@@ -201,6 +339,9 @@ class AppController(private val scope: CoroutineScope) {
         }
         ticker++
         if (mcpChanged) refreshMcpServers()
+        if (externalPluginsStarted && oldSettings != newConfig.settings && !externalPlugins.isMutatingHost()) {
+            externalPlugins.dispatch("settings:changed", externalPluginBridge.currentConfigJson())
+        }
     }
 
     private fun syncWorkspace(cfg: GatewayConfig) {
@@ -291,6 +432,10 @@ class AppController(private val scope: CoroutineScope) {
 
     fun conversationsInWorkspace(workspaceId: String): List<Conversation> =
         store.conversations.filter { !it.archived && workspaceFor(it).id == workspaceId }
+
+    /** 移动端纯对话列表：不区分工作区，仅按最近更新时间倒序展示未归档会话。 */
+    fun allConversations(): List<Conversation> =
+        store.conversations.filter { !it.archived }.sortedByDescending { it.updatedAt }
 
 fun archivedConversations(): List<Conversation> =
         store.conversations.filter { it.archived }.sortedByDescending { it.updatedAt }
@@ -491,6 +636,9 @@ fun archivedConversations(): List<Conversation> =
                 provider = m.provider.ifBlank { "远程网关" },
                 group = "Abzmdbzb 网关（内置）",
                 isDirect = false,
+                contextLength = m.contextLength,
+                maxOutputTokens = m.maxOutputTokens,
+                reasoning = m.reasoning,
             )
         }
         config.directProviders.filter { it.enabled }.forEach { p ->
@@ -515,6 +663,22 @@ fun archivedConversations(): List<Conversation> =
         val provider = config.directProviders.firstOrNull { it.id == pair.first }
         val name = provider?.name?.trim().orEmpty().ifBlank { "第三方服务" }
         return "$name / ${pair.second}"
+    }
+
+    /** 当前选中模型的逐模型元数据；直连模型 / 未知模型返回 null。 */
+    fun modelInfo(key: String = selectedModel): RemoteModelInfo? =
+        remoteModels.firstOrNull { it.id == key }
+
+    /** 当前模型已生效的生成参数（未单独配置时返回全局兜底值）。 */
+    fun currentGeneration(): ModelGenerationSettings =
+        config.settings.generationFor(selectedModel.trim())
+
+    /** 只更新当前模型的生成参数，不影响其他模型。 */
+    fun updateCurrentModelGeneration(transform: (ModelGenerationSettings) -> ModelGenerationSettings) {
+        val key = selectedModel.trim()
+        if (key.isEmpty()) return
+        val next = transform(config.settings.generationFor(key))
+        updateSettings(config.settings.withGenerationFor(key, next))
     }
 
     fun availableModels(): List<Pair<String, String>> =
@@ -606,6 +770,7 @@ fun archivedConversations(): List<Conversation> =
                         val next = config.defaultModel.takeIf { it in ids } ?: ids.first()
                         selectedModel = next
                     }
+                    maybeIndexRecentConversations()
                 }.onFailure { t ->
                     gatewayState = GatewayConnectionState.OFFLINE
                     gatewayError = t.message ?: "连接失败"
@@ -635,6 +800,58 @@ fun archivedConversations(): List<Conversation> =
         val cleanUrl = url.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
         updateSettings(config.settings.copy(gatewayUrl = cleanUrl, gatewayToken = token.trim()))
         refreshGateway()
+    }
+
+    /** 读取网关的 auto_route.json 配置。 */
+    fun loadAutoRoute() {
+        autoRouteJob?.cancel()
+        val settings = config.settings
+        autoRouteLoading = true
+        autoRouteJob = scope.launch {
+            val res = withContext(Dispatchers.Default) {
+                remoteGateway.autoRoute(settings.gatewayUrl, settings.gatewayToken)
+            }
+            res.onSuccess { info ->
+                autoRouteInfo = info
+                if (info.exists) {
+                    autoRouteMessage = null
+                    autoRouteMessageOk = null
+                }
+            }.onFailure { t ->
+                autoRouteMessage = t.message ?: "读取 Auto 路由配置失败"
+                autoRouteMessageOk = false
+            }
+            autoRouteLoading = false
+        }
+    }
+
+    /** 保存 Auto 路由配置到网关，成功后网关自动热加载。 */
+    fun saveAutoRoute(request: RemoteAutoRouteSaveRequest) {
+        if (autoRouteSaving) return
+        autoRouteJob?.cancel()
+        val settings = config.settings
+        autoRouteSaving = true
+        autoRouteMessage = null
+        autoRouteMessageOk = null
+        autoRouteJob = scope.launch {
+            val res = withContext(Dispatchers.Default) {
+                remoteGateway.saveAutoRoute(settings.gatewayUrl, settings.gatewayToken, request)
+            }
+            res.onSuccess { info ->
+                autoRouteInfo = info
+                autoRouteMessage = "已保存，网关已热加载配置"
+                autoRouteMessageOk = true
+            }.onFailure { t ->
+                autoRouteMessage = t.message ?: "保存 Auto 路由配置失败"
+                autoRouteMessageOk = false
+            }
+            autoRouteSaving = false
+        }
+    }
+
+    fun clearAutoRouteMessage() {
+        autoRouteMessage = null
+        autoRouteMessageOk = null
     }
 
     fun saveProvider(provider: ProviderConfig) {
@@ -755,11 +972,12 @@ fun archivedConversations(): List<Conversation> =
                 ?: remaining.firstOrNull { !it.archived }?.id
                 ?: remaining.first().id
         } else store.activeId
-        store = store.copy(
-            conversations = remaining,
+        store = store.copy(conversations = remaining,
             activeId = nextActive,
         )
         conversationStore.save(store)
+        ensureMemoryLoaded()
+        updateConversationMemory(id, emptyList())
         if (activeDeleted) syncActiveWorkspaceWithConversation(activeConversation())
     }
 
@@ -769,6 +987,385 @@ fun archivedConversations(): List<Conversation> =
             if (it.id == id) it.copy(title = newTitle, updatedAt = nowMillis()) else it
         })
         conversationStore.save(store)
+        scheduleMemoryIndex(id)
+    }
+
+    // ------------------------------------------------------------------
+    // 语义记忆与搜索（网关嵌入模型 + 本地向量索引）
+    // ------------------------------------------------------------------
+
+    private fun ensureMemoryLoaded() {
+        if (memoryLoaded) return
+        memoryLoaded = true
+        memoryEntries = semanticIndexStore.load().entries
+        memoryIndexCount = memoryEntries.size
+    }
+
+    private suspend fun embedTexts(inputs: List<String>): Result<List<FloatArray>> {
+        if (inputs.isEmpty()) return Result.success(emptyList())
+        if (gatewayState == GatewayConnectionState.OFFLINE) {
+            return Result.failure(IllegalStateException("网关未连接"))
+        }
+        val settings = config.settings
+        val res = withContext(Dispatchers.Default) {
+            remoteGateway.embed(
+                baseUrl = settings.gatewayUrl,
+                token = settings.gatewayToken,
+                inputs = inputs,
+                dimensions = SemanticIndex.DEFAULT_DIMENSIONS,
+            )
+        }
+        return res.mapCatching { result -> result.vectors.map { it.toFloatArray() } }
+    }
+
+    /** 查询向量短期缓存：跨对话记忆与长附件检索共用同一次嵌入请求。 */
+    private suspend fun embedQuery(text: String): FloatArray? {
+        val key = text.trim()
+        if (key.isEmpty()) return null
+        queryEmbeddingCache[key]?.let { return it }
+        val vec = embedTexts(listOf(QUERY_INSTRUCTION_PREFIX + key)).getOrNull()?.firstOrNull() ?: return null
+        queryEmbeddingCache[key] = vec
+        while (queryEmbeddingCache.size > 8) {
+            queryEmbeddingCache.remove(queryEmbeddingCache.keys.first())
+        }
+        return vec
+    }
+
+    /**
+     * 长文本附件按当前问题检索：内联只保留前 24,000 字，其余内容分块嵌入后挑出最相关的片段补充给模型。
+     * 分块向量在本次进程内缓存，连续追问同一个大文件时不会重复嵌入。
+     */
+    private suspend fun buildSemanticAttachmentContext(query: String, items: List<PastedAttachment>): String {
+        val longTexts = items.filter { it.kind == "text" && it.textContent.length > ATTACHMENT_INLINE_LIMIT_CHARS }
+        if (longTexts.isEmpty() || gatewayState != GatewayConnectionState.ONLINE) return ""
+        val q = query.trim().ifBlank { longTexts.first().textContent.take(40) }
+        val queryVec = embedQuery(q) ?: return ""
+        val sections = ArrayList<String>()
+        for (item in longTexts) {
+            val chunks = SemanticIndex.chunkText(item.textContent, maxChars = 1800, overlap = 120, maxChunks = 30)
+            if (chunks.size <= 1) continue
+            val fingerprints = chunks.map { SemanticIndex.fingerprint(it) }
+            val missingIdx = chunks.indices.filter { fingerprints[it] !in attachmentVectorCache }
+            var failed = false
+            for (batch in missingIdx.chunked(8)) {
+                val result = embedTexts(batch.map { chunks[it] })
+                val vectors = result.getOrNull()
+                if (vectors == null || vectors.size != batch.size) {
+                    failed = true
+                    break
+                }
+                batch.forEachIndexed { i, chunkIdx ->
+                    val vec = vectors[i]
+                    if (vec.isNotEmpty()) {
+                        attachmentVectorCache[fingerprints[chunkIdx]] = vec
+                        while (attachmentVectorCache.size > 256) {
+                            attachmentVectorCache.remove(attachmentVectorCache.keys.first())
+                        }
+                    }
+                }
+            }
+            if (failed) continue
+            val ranked = chunks.indices.mapNotNull { idx ->
+                val vec = attachmentVectorCache[fingerprints[idx]] ?: return@mapNotNull null
+                val score = SemanticIndex.cosineSimilarity(queryVec, vec)
+                if (score >= 0.25f) Triple(idx, chunks[idx], score) else null
+            }.sortedByDescending { it.third }.take(4).sortedBy { it.first }
+            if (ranked.isEmpty()) continue
+            sections.add(buildString {
+                append("【长文件按当前问题检索到的片段：${item.name}（共 ${chunks.size} 段，仅列出最相关的 ${ranked.size} 段）】")
+                ranked.forEach { (idx, text, _) ->
+                    append("\n- 第 ${idx + 1} 段：")
+                    append(text.replace(Regex("\\s+"), " ").take(900))
+                }
+            })
+        }
+        return sections.joinToString("\n\n")
+    }
+
+    private fun pruneDeletedMemory() {
+        val validIds = store.conversations.map { it.id }.toSet()
+        if (memoryEntries.none { it.conversationId !in validIds }) return
+        memoryEntries = memoryEntries.filter { it.conversationId in validIds }
+        memoryIndexCount = memoryEntries.size
+        semanticIndexStore.save(SemanticIndexData(entries = memoryEntries))
+    }
+
+    private fun scheduleMemoryIndex(convIds: Collection<String>) {
+        if (convIds.isEmpty()) return
+        ensureMemoryLoaded()
+        pendingMemoryIndexConvIds.addAll(convIds)
+        if (memoryIndexJob?.isActive == true) return
+        memoryIndexJob = scope.launch { drainMemoryIndexQueue() }
+    }
+
+    private fun scheduleMemoryIndex(convId: String) = scheduleMemoryIndex(listOf(convId))
+
+    private fun maybeIndexRecentConversations() {
+        if (initialMemoryScanStarted || gatewayState != GatewayConnectionState.ONLINE) return
+        initialMemoryScanStarted = true
+        val recent = store.conversations.sortedByDescending { it.updatedAt }.take(20)
+        scheduleMemoryIndex(recent.map { it.id })
+    }
+
+    /** 重建本地语义索引：按最近更新时间重新索引最多 40 个对话；内容未变的消息会复用已有向量。 */
+    fun rebuildSemanticIndex() {
+        ensureMemoryLoaded()
+        pruneDeletedMemory()
+        initialMemoryScanStarted = true
+        val recent = store.conversations.sortedByDescending { it.updatedAt }.take(40)
+        scheduleMemoryIndex(recent.map { it.id })
+        notice = "正在后台重建语义索引…"
+    }
+
+    /** 清除本地语义索引；历史对话本身不受影响，新消息仍会继续索引。 */
+    fun clearSemanticMemory() {
+        memoryIndexJob?.cancel()
+        memoryIndexJob = null
+        pendingMemoryIndexConvIds.clear()
+        ensureMemoryLoaded()
+        initialMemoryScanStarted = true
+        memoryEntries = emptyList()
+        memoryIndexCount = 0
+        semanticIndexStore.clear()
+        semanticSearchResults = emptyList()
+        semanticSearchFallback = false
+        semanticSearchError = null
+        notice = "已清除本地语义索引"
+    }
+
+    private suspend fun drainMemoryIndexQueue() {
+        memoryIndexing = true
+        try {
+            while (pendingMemoryIndexConvIds.isNotEmpty()) {
+                val convId = pendingMemoryIndexConvIds.first()
+                pendingMemoryIndexConvIds.remove(convId)
+                indexConversationMemory(convId)
+            }
+        } finally {
+            memoryIndexing = false
+        }
+    }
+
+    private suspend fun indexConversationMemory(convId: String) {
+        ensureMemoryLoaded()
+        val conv = store.conversations.firstOrNull { it.id == convId }
+        val existingById = memoryEntries.filter { it.conversationId == convId }.associateBy { it.id }
+        if (conv == null) {
+            updateConversationMemory(convId, emptyList())
+            return
+        }
+        // 只索引最近 24 条有内容的用户 / 助手消息，控制后台嵌入请求量
+        val messages = conv.messages.filter { m ->
+            (m.role == Role.USER || m.role == Role.ASSISTANT) && m.content.isNotBlank()
+        }.takeLast(24)
+        val titlePrefix = conv.title.trim().takeIf { it.isNotEmpty() && it != "新对话" }?.let { "$it\n" }.orEmpty()
+
+        val desired = ArrayList<Pair<MemoryEntry, String>>()
+        for (msg in messages) {
+            val role = if (msg.role == Role.USER) "user" else "assistant"
+            SemanticIndex.chunkText(msg.content, maxChars = 700, overlap = 80, maxChunks = 2)
+                .forEachIndexed { idx, chunk ->
+                    val id = "$convId:${msg.id}:$idx"
+                    val embedInput = titlePrefix + chunk
+                    val fp = SemanticIndex.fingerprint(embedInput)
+                    val prev = existingById[id]
+                    if (prev != null && prev.fingerprint == fp && prev.text == chunk && prev.vector.isNotBlank()) {
+                        desired.add(prev to "")
+                    } else {
+                        desired.add(
+                            MemoryEntry(
+                                id = id,
+                                conversationId = convId,
+                                messageId = msg.id,
+                                role = role,
+                                text = chunk,
+                                fingerprint = fp,
+                                createdAt = msg.createdAt,
+                            ) to embedInput
+                        )
+                    }
+                }
+        }
+
+        val missing = desired.filter { it.second.isNotEmpty() }
+        if (missing.isEmpty()) {
+            updateConversationMemory(convId, desired.map { it.first })
+            return
+        }
+        if (gatewayState != GatewayConnectionState.ONLINE) return
+
+        val embedded = HashMap<String, MemoryEntry>()
+        for (batch in missing.chunked(8)) {
+            val result = embedTexts(batch.map { it.second })
+            val vectors = result.getOrNull() ?: return
+            if (vectors.size != batch.size) return
+            batch.forEachIndexed { i, (entry, _) ->
+                val vec = vectors[i]
+                if (vec.isEmpty()) return
+                embedded[entry.id] = entry.copy(vector = SemanticIndex.encodeVector(vec))
+            }
+        }
+        if (embedded.size != missing.size) return
+        val finalEntries = desired.map { (entry, _) -> embedded[entry.id] ?: entry }
+        updateConversationMemory(convId, finalEntries)
+    }
+
+    private fun updateConversationMemory(convId: String, entries: List<MemoryEntry>) {
+        val next = memoryEntries.filterNot { it.conversationId == convId } + entries
+        if (next == memoryEntries) return
+        memoryEntries = next
+        memoryIndexCount = next.size
+        semanticIndexStore.save(SemanticIndexData(entries = next))
+    }
+
+    /** 发送消息前从其他历史对话里检索相关片段；失败或关闭时静默跳过，不阻断对话。 */
+    private suspend fun buildMemoryContext(query: String, currentConvId: String): String {
+        if (!config.settings.semanticMemoryEnabled) return ""
+        val q = query.trim()
+        if (q.length < 2 || gatewayState == GatewayConnectionState.OFFLINE) return ""
+        ensureMemoryLoaded()
+        val candidates = memoryEntries.filter { it.conversationId != currentConvId && it.vector.isNotBlank() }
+        if (candidates.isEmpty()) return ""
+        val queryVec = embedQuery(q) ?: return ""
+        val hits = SemanticIndex.rank(
+            query = queryVec,
+            entries = candidates,
+            excludeConversationId = currentConvId,
+            limit = 4,
+            minScore = MEMORY_RECALL_MIN_SCORE,
+            maxPerConversation = 2,
+        )
+        if (hits.isEmpty()) return ""
+        val titles = store.conversations.associate { it.id to it.title }
+        return SemanticIndex.formatRecallContext(hits = hits, titleOf = { id -> titles[id].orEmpty() })
+    }
+
+    /** 语义搜索历史对话（混合关键词匹配）；在输入停止后由界面调用。 */
+    fun searchSemantic(rawQuery: String) {
+        semanticSearchQuery = rawQuery
+        semanticSearchJob?.cancel()
+        val q = rawQuery.trim()
+        if (q.isEmpty()) {
+            semanticSearching = false
+            semanticSearchResults = emptyList()
+            semanticSearchFallback = false
+            semanticSearchError = null
+            return
+        }
+        ensureMemoryLoaded()
+        pruneDeletedMemory()
+        semanticSearching = true
+        semanticSearchError = null
+        semanticSearchFallback = false
+        semanticSearchJob = scope.launch {
+            try {
+                val keywordHits = keywordSearch(q)
+                val merged = ArrayList<SemanticSearchHit>()
+                val seen = HashSet<String>()
+                fun addHit(hit: SemanticSearchHit) {
+                    val key = hit.conversationId + ":" + hit.messageId.ifBlank { "title" }
+                    if (seen.add(key) && merged.size < 12) merged.add(hit)
+                }
+                var embeddingError: String? = null
+                if (memoryEntries.isNotEmpty()) {
+                    val queryVec = embedQuery(q)
+                    if (queryVec != null) {
+                        val hits = SemanticIndex.rank(
+                            query = queryVec,
+                            entries = memoryEntries,
+                            limit = 10,
+                            minScore = 0.38f,
+                            maxPerConversation = 2,
+                        )
+                        hits.forEach { hit -> semanticHitToResult(hit)?.let(::addHit) }
+                    } else if (gatewayState == GatewayConnectionState.OFFLINE) {
+                        embeddingError = "网关未连接"
+                    } else {
+                        embeddingError = "嵌入模型暂时不可用"
+                    }
+                }
+                keywordHits.forEach(::addHit)
+                if (semanticSearchQuery.trim() != q) return@launch
+                semanticSearchResults = merged
+                semanticSearchFallback = embeddingError != null
+                semanticSearchError = embeddingError
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (semanticSearchQuery.trim() == q) {
+                    semanticSearchResults = keywordSearch(q)
+                    semanticSearchFallback = true
+                    semanticSearchError = t.message ?: "语义检索失败"
+                }
+            } finally {
+                if (semanticSearchQuery.trim() == q) semanticSearching = false
+            }
+        }
+    }
+
+    private fun semanticHitToResult(hit: SemanticHit): SemanticSearchHit? {
+        val conv = store.conversations.firstOrNull { it.id == hit.entry.conversationId } ?: return null
+        return SemanticSearchHit(
+            conversationId = conv.id,
+            conversationTitle = conv.title.ifBlank { "新对话" },
+            messageId = hit.entry.messageId,
+            role = hit.entry.role,
+            text = hit.entry.text,
+            createdAt = hit.entry.createdAt,
+            score = hit.score,
+        )
+    }
+
+    private fun keywordSearch(query: String): List<SemanticSearchHit> {
+        val q = query.lowercase()
+        val tokens = q.split(Regex("[\\s,，。？！?!]+")).filter { it.length >= 2 }.ifEmpty { listOf(q) }
+        fun contains(text: String): Boolean {
+            val lower = text.lowercase()
+            return tokens.any { lower.contains(it) }
+        }
+        val out = ArrayList<SemanticSearchHit>()
+        val conversations = store.conversations.sortedByDescending { it.updatedAt }
+        for (conv in conversations) {
+            val title = conv.title.ifBlank { "新对话" }
+            if (contains(title)) {
+                val first = conv.messages.firstOrNull { it.role == Role.USER && it.content.isNotBlank() }?.content.orEmpty()
+                out.add(
+                    SemanticSearchHit(
+                        conversationId = conv.id,
+                        conversationTitle = title,
+                        messageId = "",
+                        role = "title",
+                        text = first.ifBlank { title }.take(180),
+                        createdAt = conv.updatedAt,
+                        score = 0f,
+                        keywordMatch = true,
+                    )
+                )
+            }
+            for (msg in conv.messages.asReversed()) {
+                if (msg.role != Role.USER && msg.role != Role.ASSISTANT) continue
+                if (msg.content.isBlank() || !contains(msg.content)) continue
+                val lower = msg.content.lowercase()
+                val idx = tokens.map { lower.indexOf(it) }.filter { it >= 0 }.minOrNull() ?: 0
+                val start = (idx - 40).coerceAtLeast(0)
+                val snippet = msg.content.substring(start, (start + 180).coerceAtMost(msg.content.length)).trim()
+                out.add(
+                    SemanticSearchHit(
+                        conversationId = conv.id,
+                        conversationTitle = title,
+                        messageId = msg.id,
+                        role = if (msg.role == Role.USER) "user" else "assistant",
+                        text = snippet,
+                        createdAt = msg.createdAt,
+                        score = 0f,
+                        keywordMatch = true,
+                    )
+                )
+                if (out.size >= 12) return out
+            }
+            if (out.size >= 12) return out
+        }
+        return out
     }
 
     // ------------------------------------------------------------------
@@ -795,18 +1392,64 @@ fun archivedConversations(): List<Conversation> =
         if (persist) conversationStore.save(store)
     }
 
+    /** 使用免费 Bing RSS 检索，返回可注入系统提示词的上下文；失败时提示但不阻断对话。 */
+    private suspend fun buildWebSearchContext(query: String): String {
+        val q = MobileChatPolicy.extractSearchQuery(query)
+        if (q.isEmpty()) return ""
+        return try {
+            val results = webSearchClient.search(q, maxResults = 5)
+            MobileChatPolicy.formatSearchContext(q, results)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            notice = "联网搜索暂时不可用，已直接回答：${t.message?.take(90) ?: "网络异常"}"
+            MobileChatPolicy.formatSearchContext(q, emptyList())
+        }
+    }
+
+    private fun appendSystemPrompt(cfg: GatewayConfig, extra: String): GatewayConfig {
+        if (extra.isBlank()) return cfg
+        val merged = listOf(cfg.settings.systemPrompt.trim(), extra.trim())
+            .filter { it.isNotEmpty() }.joinToString("\n\n")
+        return cfg.copy(settings = cfg.settings.copy(systemPrompt = merged))
+    }
+
     fun sendMessage(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()) {
         val text = raw.trim()
         val attachments = pastedAttachments.map { it.toChatAttachment() }
         if ((text.isEmpty() && attachments.isEmpty()) || generatingMessageId != null) return
+        val desktopUi = isDesktopPlatform
         val baseCfg = config
         val conv = activeConversation()
         val agent = agentForConversation(conv)
-        // 智能体提示词优先，其后追加用户自定义系统提示词
-        val mergedPrompt = listOf(agent.systemPrompt.trim(), baseCfg.settings.systemPrompt.trim())
-            .filter { it.isNotEmpty() }.joinToString("\n\n")
+        // 桌面端：智能体提示词优先，其后追加用户自定义系统提示词；
+        // 移动端为豆包式纯对话：明确声明无 Agent/工具能力，避免旧会话历史诱导模型自称具备本地工具。
+        var mergedPrompt = if (desktopUi) {
+            listOf(agent.systemPrompt.trim(), baseCfg.settings.systemPrompt.trim())
+                .filter { it.isNotEmpty() }.joinToString("\n\n")
+        } else {
+            listOf(
+                MobileChatPolicy.buildPrompt(currentDateTimeText()),
+                baseCfg.settings.systemPrompt.trim(),
+            ).filter { it.isNotEmpty() }.joinToString("\n\n")
+        }
+        var modelKey = if (desktopUi) agent.model.trim().ifBlank { selectedModel.trim() } else selectedModel.trim()
+        // 外部插件可完整改写发送前的系统提示词与模型选择
+        runCatching {
+            val hookPayload = buildJsonObject {
+                put("systemPrompt", mergedPrompt)
+                put("userText", text)
+                put("model", modelKey)
+                put("conversationId", conv.id)
+                put("platform", platformName())
+            }.toString()
+            val out = externalPlugins.dispatch("chat:beforeSend", hookPayload)
+            Json.parseToJsonElement(out) as? JsonObject
+        }.getOrNull()?.let { hooked ->
+            hooked["systemPrompt"]?.jsonPrimitive?.contentOrNull?.let { mergedPrompt = it }
+            hooked["model"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { modelKey = it }
+        }
         val cfg = baseCfg.copy(settings = baseCfg.settings.copy(systemPrompt = mergedPrompt))
-        val modelKey = agent.model.trim().ifBlank { selectedModel.trim() }
         if (modelKey.isEmpty()) {
             notice = if (availableModelOptions().isEmpty()) {
                 "暂无可用模型：请先在「设置 → 模型」连接网关，或添加第三方 API"
@@ -818,6 +1461,7 @@ fun archivedConversations(): List<Conversation> =
         val directPair = parseDirectModelKey(modelKey)
         val backend: ChatBackend
         val displayModel: String
+        var resolvedGatewayModel: String? = null
         if (directPair != null) {
             val provider = baseCfg.directProviders.firstOrNull { it.id == directPair.first && it.enabled }
             if (provider == null) {
@@ -841,15 +1485,34 @@ fun archivedConversations(): List<Conversation> =
                 return
             }
             val available = availableModelOptions().map { it.key }
-            val validation = ModelValidator.validate(modelKey, available)
+            val aliasMap = remoteModels.associate { it.id to it.aliases }
+            val validation = ModelValidator.validate(modelKey, available, aliasMap)
             if (!validation.valid) {
                 notice = validation.message
                 return
             }
+            val resolved = validation.exactId ?: modelKey
+            resolvedGatewayModel = resolved
             backend = remoteGateway
-            displayModel = modelKey
+            displayModel = resolved
         }
-        val model = modelKey
+        val model = resolvedGatewayModel ?: modelKey
+        val modelMeta = modelInfo(model)
+        // 最大输出默认使用当前模型元数据支持的最大值；上游未公布时保持 null，由上游决定
+        val modelMetaMaxOutput = modelMeta?.maxOutputTokens?.takeIf { it > 0 }
+        val modelGeneration = cfg.settings.generationFor(model)
+        // 上下文默认不限制（直接使用模型最大上下文）；用户调小时不会超过模型元数据上限
+        val contextWindowTokens = resolveContextWindowTokens(modelGeneration.contextWindowTokens, modelMeta?.contextLength)
+        val agentContextBudgetChars = if (contextWindowTokens > 0) {
+            (contextWindowTokens.toLong() * 3L).coerceIn(4_000L, 12_000_000L).toInt()
+        } else {
+            val modelCtx = modelMeta?.contextLength?.takeIf { it > 0 }
+            if (modelCtx != null) {
+                (modelCtx.toLong() * 3L).coerceIn(4_000L, 12_000_000L).toInt()
+            } else {
+                AgentRuntime.CONTEXT_BUDGET_CHARS
+            }
+        }
 
         val attachmentContext = buildAttachmentContext(pastedAttachments)
         val userMsg = ChatMessage(
@@ -863,16 +1526,20 @@ fun archivedConversations(): List<Conversation> =
         val title = if (isFirstUser) titleSource.replace("\n", " ").take(24) else conv.title
         val toolRegistry = pluginManager.toolRegistry
         val accessMode = cfg.settings.agentAccessMode
-        val allAgentTools = if (cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
+        // 移动端定位为豆包式纯对话客户端：不提供 Agent 工具循环、MCP/Skill、工作区与本地命令能力
+        val allAgentTools = if (desktopUi && cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
         // 只读权限模式：只向模型提供只读工具
         val agentTools = if (accessMode == AgentAccessMode.READ_ONLY) allAgentTools.filter { it.readOnly } else allAgentTools
-        val useAgent = agentTools.isNotEmpty()
+        val useAgent = desktopUi && agentTools.isNotEmpty()
 
         // 供模型使用的历史：去掉空白占位助手消息，并补全上次中断遗留的未完成工具调用，保证历史完整
-        val history = sanitizeHistoryForModel(
-            (conv.messages + userMsg).filterNot {
-                it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
-            }
+        val history = ContextWindow.trimToTokenBudget(
+            sanitizeHistoryForModel(
+                (conv.messages + userMsg).filterNot {
+                    it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+                }
+            ),
+            contextWindowTokens,
         )
 
         if (useAgent) {
@@ -886,11 +1553,18 @@ fun archivedConversations(): List<Conversation> =
             chatJob = scope.launch {
                 val session = ChatAgentSession(updated.id)
                 try {
-                    val runtime = AgentRuntime(backend, toolRegistry!!)
+                    val searchContext = if (cfg.settings.webSearchEnabled) buildWebSearchContext(text) else ""
+                    val memoryContext = buildMemoryContext(text, updated.id)
+                    val attachmentExtra = buildSemanticAttachmentContext(text, pastedAttachments)
+                    val runCfg = appendSystemPrompt(
+                        cfg,
+                        listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
+                    )
+                    val runtime = AgentRuntime(backend, toolRegistry!!, contextBudgetChars = agentContextBudgetChars)
                     val skills = if (isDesktopPlatform) {
                         SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
                     } else emptyList()
-                    val run = runtime.run(cfg, model, history, agentTools, session, skills, accessMode, displayModel)
+                    val run = runtime.run(runCfg, model, history, agentTools, session, skills, accessMode, displayModel, maxOutputTokens = modelMetaMaxOutput)
                     if (!run.success && run.error != null) notice = run.error
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id)
@@ -903,21 +1577,31 @@ fun archivedConversations(): List<Conversation> =
                     generatingMessageId = null
                     generatingConversationId = null
                     conversationStore.save(store)
+                    scheduleMemoryIndex(updated.id)
                 }
             }
             return
         }
 
         val assistantMsg = ChatMessage(role = Role.ASSISTANT, content = "", model = displayModel)
-        val placeholderHistory = (conv.messages + userMsg).filterNot {
-            it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+        // 移动端纯对话不延续旧的 Agent/工具调用上下文：丢掉 TOOL 与旧版 Agent 自称、伪工具标签回复
+        val plainHistory = if (desktopUi) {
+            conv.messages
+        } else {
+            MobileChatPolicy.cleanHistory(conv.messages)
         }
+        val placeholderHistory = ContextWindow.trimToTokenBudget(
+            (plainHistory + userMsg).filterNot {
+                it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+            },
+            contextWindowTokens,
+        )
         val updated = conv.copy(
             title = title,
             messages = conv.messages + userMsg + assistantMsg,
             updatedAt = nowMillis(),
             model = model,
-            agentId = agent.id,
+            agentId = if (desktopUi) agent.id else conv.agentId,
         )
         store = store.copy(
             conversations = store.conversations.map { if (it.id == conv.id) updated else it },
@@ -929,10 +1613,19 @@ fun archivedConversations(): List<Conversation> =
 
         chatJob = scope.launch {
             try {
+                val searchContext = if (cfg.settings.webSearchEnabled) buildWebSearchContext(text) else ""
+                val memoryContext = buildMemoryContext(text, updated.id)
+                val attachmentExtra = buildSemanticAttachmentContext(text, pastedAttachments)
+                val runCfg = appendSystemPrompt(
+                    cfg,
+                    listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
+                )
                 val result = backend.chat(
-                    config = cfg,
+                    config = runCfg,
                     model = model,
                     messages = placeholderHistory,
+                    systemPrompt = runCfg.settings.systemPrompt,
+                    maxOutputTokens = modelMetaMaxOutput,
                     onDelta = { delta ->
                         updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
                             m.copy(
@@ -944,8 +1637,14 @@ fun archivedConversations(): List<Conversation> =
                     },
                 )
                 updateMessage(updated.id, assistantMsg.id, persist = true) { m ->
+                    val rawContent = result.content.ifEmpty { m.content }
+                    val finalContent = if (desktopUi) rawContent else {
+                        MobileChatPolicy.cleanAssistantOutput(rawContent).ifBlank {
+                            if (rawContent.isBlank()) "" else "刚才的回复格式异常，已忽略，请再试一次。"
+                        }
+                    }
                     m.copy(
-                        content = result.content.ifEmpty { m.content },
+                        content = finalContent,
                         reasoning = result.reasoning.ifEmpty { m.reasoning },
                         usage = result.usage ?: m.usage,
                         model = result.model.ifBlank { m.model },
@@ -965,6 +1664,7 @@ fun archivedConversations(): List<Conversation> =
                     generatingMessageId = null
                     generatingConversationId = null
                 }
+                scheduleMemoryIndex(updated.id)
             }
         }
     }
@@ -976,6 +1676,10 @@ fun archivedConversations(): List<Conversation> =
         pending?.deferred?.complete(ApprovalDecision.REJECT)
         chatJob?.cancel()
     }
+
+    /** 上下文消息窗口：只保留最近 limit 条消息，并从第一条用户消息开始，避免截断出孤立的助手/工具消息。 */
+    private fun trimContextMessages(messages: List<ChatMessage>, limit: Int): List<ChatMessage> =
+        com.abzmdbzb.chat.core.chat.ContextWindow.trim(messages, limit)
 
     /** 补全被中断的工具调用：助手声明了 tool_calls 但缺少对应 tool 结果时，补一条“未执行”结果，避免下一轮请求被协议拒绝。 */
     private fun sanitizeHistoryForModel(messages: List<ChatMessage>): List<ChatMessage> {
@@ -1337,6 +2041,9 @@ fun archivedConversations(): List<Conversation> =
         gatewayRefreshJob?.cancel()
         chatJob?.cancel()
         mcpRefreshJob?.cancel()
+        pluginMarketJob?.cancel()
+        updateJob?.cancel()
+        runCatching { externalPlugins.shutdown() }
         mcpGeneration++
         runCatching { mcpRuntime.shutdown() }
     }
@@ -1351,9 +2058,227 @@ fun archivedConversations(): List<Conversation> =
     fun adminTabs(): List<AdminTabEntry> =
         (pluginManager.kernel.root.get("ui.pages") as? PageRegistry)?.adminTabs ?: emptyList()
 
+    // ------------------------------------------------------------------
+    // 外部插件（GitHub 插件市场 + 本地 .abzplugin）
+    // ------------------------------------------------------------------
+
+    fun externalPluginInfos(): List<ExternalPluginInfo> = externalPlugins.infos()
+
+    fun pluginHasUpdate(info: ExternalPluginInfo): Boolean {
+        val remote = pluginMarket?.plugins?.firstOrNull { it.id == info.manifest.id } ?: return false
+        return compareAppVersions(remote.version, info.manifest.version) > 0
+    }
+
+    fun refreshPluginMarket(silent: Boolean = false) {
+        pluginMarketJob?.cancel()
+        pluginMarketLoading = true
+        pluginMarketError = null
+        if (!silent) pluginMarketMessage = "正在读取插件市场…"
+        pluginMarketJob = scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                pluginMarketplace.fetchIndex(config.settings.pluginMarketUrl)
+            }
+            result.onSuccess { index ->
+                pluginMarket = index
+                if (!silent) pluginMarketMessage = "已加载 ${index.plugins.size} 个插件"
+            }.onFailure { t ->
+                pluginMarketError = t.message ?: "插件市场加载失败"
+                if (!silent) pluginMarketMessage = null
+            }
+            pluginMarketLoading = false
+        }
+    }
+
+    fun installMarketplacePlugin(entry: PluginMarketEntry) {
+        if (pluginBusyId != null) return
+        pluginBusyId = entry.id
+        pluginMarketError = null
+        pluginMarketMessage = "正在下载 ${entry.name}…"
+        scope.launch {
+            val pkgResult = withContext(Dispatchers.Default) {
+                pluginMarketplace.downloadPackage(entry)
+            }
+            val installResult = pkgResult.mapCatching { text ->
+                externalPlugins.installPackageJson(text, "marketplace", entry.packageUrl).getOrThrow()
+            }
+            installResult.onSuccess { manifest ->
+                pluginMarketMessage = "已安装 ${manifest.name} v${manifest.version}"
+                pluginMarketError = null
+            }.onFailure { t ->
+                pluginMarketError = "安装失败：${t.message ?: "未知错误"}"
+                pluginMarketMessage = null
+            }
+            pluginBusyId = null
+            ticker++
+        }
+    }
+
+    fun installPluginFromUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) {
+            pluginMarketError = "请输入 .abzplugin 包地址"
+            return
+        }
+        if (pluginBusyId != null) return
+        pluginBusyId = "__url__"
+        pluginMarketError = null
+        pluginMarketMessage = "正在下载插件包…"
+        scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                runCatching {
+                    val entry = PluginMarketEntry(id = "", name = "", version = "", packageUrl = trimmed)
+                    val text = pluginMarketplace.downloadPackage(entry).getOrThrow()
+                    externalPlugins.installPackageJson(text, "url", trimmed).getOrThrow()
+                }
+            }
+            result.onSuccess { manifest ->
+                pluginMarketMessage = "已安装 ${manifest.name} v${manifest.version}"
+                pluginMarketError = null
+            }.onFailure { t ->
+                pluginMarketError = "安装失败：${t.message ?: "未知错误"}"
+                pluginMarketMessage = null
+            }
+            pluginBusyId = null
+            ticker++
+        }
+    }
+
+    fun installPluginPackageText(text: String): Result<String> {
+        return externalPlugins.installPackageJson(text, "local")
+            .map { manifest ->
+                pluginMarketMessage = "已安装 ${manifest.name} v${manifest.version}"
+                pluginMarketError = null
+                ticker++
+                "${manifest.name} v${manifest.version}"
+            }
+            .onFailure { t ->
+                pluginMarketError = "安装失败：${t.message ?: "未知错误"}"
+                pluginMarketMessage = null
+            }
+    }
+
+    fun installPluginFromFile(path: String) {
+        val text = runCatching { com.abzmdbzb.chat.core.store.readTextFile(path) }.getOrNull()
+        if (text.isNullOrBlank()) {
+            pluginMarketError = "无法读取文件：$path"
+            return
+        }
+        installPluginPackageText(text).onFailure { pluginMarketError = "安装失败：${it.message}" }
+    }
+
+    fun uninstallExternalPlugin(id: String) {
+        if (externalPlugins.uninstall(id)) {
+            pluginMarketMessage = "已卸载插件"
+            pluginMarketError = null
+            ticker++
+        }
+    }
+
+    fun setExternalPluginEnabled(id: String, enabled: Boolean) {
+        externalPlugins.setEnabled(id, enabled)
+        ticker++
+    }
+
+    fun reloadExternalPlugin(id: String) {
+        externalPlugins.reload(id)
+        ticker++
+    }
+
+    fun updateExternalPluginConfig(id: String, configJson: String): Result<Unit> {
+        val obj = runCatching { Json.parseToJsonElement(configJson) as? JsonObject }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("配置需要是 JSON 对象"))
+        return externalPlugins.updatePluginConfig(id, obj).also {
+            ticker++
+            if (it.isSuccess) pluginMarketMessage = "插件配置已保存" else pluginMarketError = it.exceptionOrNull()?.message
+        }
+    }
+
+    fun invokeExternalPluginAction(pluginId: String, actionId: String) {
+        externalPlugins.invokeAction(pluginId, actionId).onFailure {
+            notice = "插件动作执行失败：${it.message}"
+        }
+        ticker++
+    }
+
+    // ------------------------------------------------------------------
+    // 客户端更新（GitHub Releases）
+    // ------------------------------------------------------------------
+
+    fun checkForUpdates(silent: Boolean = false) {
+        if (updateChecking || updateDownloading) return
+        updateChecking = true
+        updateError = null
+        if (!silent) updateMessage = "正在检查更新…"
+        updateJob = scope.launch {
+            val result = withContext(Dispatchers.Default) { appUpdateManager.checkLatest() }
+            result.onSuccess { info ->
+                updateInfo = info
+                if (info != null) {
+                    updateDismissed = false
+                    updateMessage = "发现新版本 v${info.version}"
+                } else if (!silent) {
+                    updateMessage = "当前已是最新版本 v$APP_VERSION_NAME"
+                }
+            }.onFailure { t ->
+                updateError = t.message ?: "检查更新失败"
+                if (!silent) updateMessage = null
+            }
+            updateChecking = false
+        }
+    }
+
+    fun downloadUpdate() {
+        val info = updateInfo ?: return
+        if (updateDownloading) return
+        updateDownloading = true
+        updateError = null
+        updateMessage = "正在下载 v${info.version}…"
+        updateJob = scope.launch {
+            val destDir = platformDataDir().trimEnd('/', '\\') + "/updates"
+            val result = withContext(Dispatchers.Default) {
+                appUpdateManager.download(info, destDir, platformName())
+            }
+            result.onSuccess { path ->
+                updateDownloadedPath = path
+                updateMessage = "已下载 v${info.version}：$path"
+                openDownloadedUpdate(path).onFailure { t ->
+                    updateError = "已下载，但无法打开安装器：${t.message ?: "请手动安装"}"
+                }
+            }.onFailure { t ->
+                updateError = t.message ?: "下载更新失败"
+                updateMessage = null
+            }
+            updateDownloading = false
+        }
+    }
+
+    fun openDownloadedUpdateNow() {
+        val path = updateDownloadedPath ?: return
+        openDownloadedUpdate(path).onSuccess {
+            notice = "已打开更新安装包"
+        }.onFailure {
+            updateError = "无法打开更新包：${it.message ?: "请手动打开"}"
+        }
+    }
+
+    fun openUpdatePage() {
+        val url = updateInfo?.htmlUrl?.takeIf { it.isNotBlank() } ?: "https://github.com/$APP_GITHUB_REPO/releases/latest"
+        openExternalUrl(url)
+    }
+
+    fun dismissUpdateBanner() {
+        updateDismissed = true
+    }
+
     init {
         syncActiveWorkspaceWithConversation(activeConversation())
         syncWorkspace(config)
+        BuiltinPluginSkill.ensureInstalled()
+        externalPlugins.onChanged = { ticker++ }
+        externalPlugins.startAll()
+        externalPluginsStarted = true
+        refreshPluginMarket(silent = true)
+        if (config.settings.checkUpdatesOnLaunch) checkForUpdates(silent = true)
         refreshMcpServers()
         refreshGateway()
         // 内核状态变化（插件启停/重载/配置更新/服务上下线）时刷新界面
