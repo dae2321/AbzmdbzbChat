@@ -31,3 +31,8 @@ actual fun writeTextFile(path: String, content: String) {
 actual fun fileExists(path: String): Boolean = File(path).exists()
 
 actual fun deleteFile(path: String): Boolean = File(path).delete()
+
+actual fun listDirectory(path: String): List<PlatformDirEntry> {
+    val files = File(path).listFiles() ?: return emptyList()
+    return files.map { PlatformDirEntry(it.name, it.isDirectory, it.absolutePath) }
+}

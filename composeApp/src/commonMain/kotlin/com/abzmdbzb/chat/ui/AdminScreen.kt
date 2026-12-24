@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -90,12 +91,23 @@ fun AdminScreen(controller: AppController) {
     val buckets = remember(tick, controller.config) { controller.engine.scheduler.snapshotBuckets(refs, now) }
     val logs = remember(tick) { controller.engine.scheduler.recentLogs(120) }
 
+    val baseTabs = listOf(
+        "overview" to "总览",
+        "providers" to "渠道",
+        "keys" to "密钥池",
+        "algorithms" to "算法",
+        "logs" to "日志",
+        "settings" to "设置",
+    )
+    val pluginTabs = controller.adminTabs()
+    val allTabs = baseTabs + pluginTabs.mapIndexed { i, t -> "plugin:$i" to t.title }
+
     if (isDesktopPlatform) {
-        DesktopAdminScreen(controller, refs, overview, buckets, logs)
+        DesktopAdminScreen(controller, refs, overview, buckets, logs, allTabs)
         return
     }
 
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember { mutableStateOf("overview") }
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             Row(
@@ -120,26 +132,24 @@ fun AdminScreen(controller: AppController) {
                     Icon(AppIcons.Refresh, contentDescription = "刷新", tint = colors.onSurface)
                 }
             }
-            val baseTabs = listOf("总览", "渠道", "密钥池", "算法", "日志", "设置")
-            val pluginTabs = controller.adminTabs()
-            val titles = baseTabs + pluginTabs.map { it.title }
-            val safeTab = tab.coerceIn(0, titles.lastIndex)
+            val safeTab = if (allTabs.any { it.first == tab }) tab else allTabs.first().first
+            val selectedIndex = allTabs.indexOfFirst { it.first == safeTab }.coerceAtLeast(0)
             ScrollableTabRow(
-                selectedTabIndex = safeTab,
+                selectedTabIndex = selectedIndex,
                 edgePadding = 12.dp,
                 containerColor = Color.Transparent,
                 contentColor = colors.primary,
                 divider = {},
             ) {
-                titles.forEachIndexed { i, title ->
+                allTabs.forEach { (id, title) ->
                     Tab(
-                        selected = safeTab == i,
-                        onClick = { tab = i },
+                        selected = safeTab == id,
+                        onClick = { tab = id },
                         text = {
                             Text(
                                 title,
                                 fontSize = 13.sp,
-                                fontWeight = if (safeTab == i) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (safeTab == id) FontWeight.SemiBold else FontWeight.Normal,
                             )
                         },
                         selectedContentColor = colors.primary,
@@ -162,13 +172,15 @@ private fun DesktopAdminScreen(
     overview: SchedulerOverview,
     buckets: List<BucketSnapshot>,
     logs: List<DispatchLogEntry>,
+    baseTabs: List<Pair<String, String>>,
 ) {
     val colors = MaterialTheme.colorScheme
-    var tab by remember { mutableIntStateOf(0) }
-    val baseTabs = listOf("总览", "渠道", "密钥池", "算法", "日志", "设置")
+    var tab by remember { mutableStateOf("overview") }
     val pluginTabs = controller.adminTabs()
-    val titles = baseTabs + pluginTabs.map { it.title }
-    val safeTab = tab.coerceIn(0, titles.lastIndex)
+    // 桌面端追加 Agent 能力页：MCP 与 Skill
+    val allTabs = baseTabs + listOf("mcp" to "MCP", "skills" to "Skill") +
+        pluginTabs.mapIndexed { i, t -> "plugin:$i" to t.title }
+    val safeTab = if (allTabs.any { it.first == tab }) tab else allTabs.first().first
     Row(Modifier.fillMaxSize().background(colors.background)) {
         Column(
             Modifier.width(232.dp).fillMaxHeight().background(colors.surfaceContainerLow)
@@ -190,13 +202,13 @@ private fun DesktopAdminScreen(
                 color = colors.onSurfaceVariant,
                 modifier = Modifier.padding(start = 6.dp, bottom = 12.dp),
             )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                titles.forEachIndexed { i, title ->
-                    val active = safeTab == i
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                allTabs.forEach { (id, title) ->
+                    val active = safeTab == id
                     Row(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
                             .background(if (active) colors.primaryContainer.copy(alpha = 0.75f) else Color.Transparent)
-                            .clickable { tab = i }
+                            .clickable { tab = id }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -241,21 +253,26 @@ private fun DesktopAdminScreen(
 
 @Composable
 private fun AdminTabContent(
-    safeTab: Int,
+    tabId: String,
     pluginTabs: List<AdminTabEntry>,
     controller: AppController,
     overview: SchedulerOverview,
     buckets: List<BucketSnapshot>,
     logs: List<DispatchLogEntry>,
 ) {
-    when {
-        safeTab == 0 -> OverviewTab(controller, overview, buckets)
-        safeTab == 1 -> ProvidersTab(controller)
-        safeTab == 2 -> KeyPoolTab(controller, buckets, controller.engine.allKeyRefs(controller.config))
-        safeTab == 3 -> AlgorithmsTab(overview.algorithms)
-        safeTab == 4 -> LogsTab(logs)
-        safeTab == 5 -> SettingsTab(controller)
-        else -> pluginTabs.getOrNull(safeTab - 6)?.content?.invoke(controller)
+    when (tabId) {
+        "overview" -> OverviewTab(controller, overview, buckets)
+        "providers" -> ProvidersTab(controller)
+        "keys" -> KeyPoolTab(controller, buckets, controller.engine.allKeyRefs(controller.config))
+        "algorithms" -> AlgorithmsTab(overview.algorithms)
+        "logs" -> LogsTab(logs)
+        "settings" -> SettingsTab(controller)
+        "mcp" -> McpTab(controller)
+        "skills" -> SkillsTab(controller)
+        else -> if (tabId.startsWith("plugin:")) {
+            val index = tabId.removePrefix("plugin:").toIntOrNull() ?: -1
+            pluginTabs.getOrNull(index)?.content?.invoke(controller)
+        }
     }
 }
 

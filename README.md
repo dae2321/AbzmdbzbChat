@@ -16,12 +16,24 @@
   - 事件总线：`on` / `once` / `emit` / `parallel` / `serial` / `bail` / `waterfall`
 - **插件化**：网关、模型、调度、存储、工具、页面均为插件，持久化在 `plugins.json`
 - **后台「插件」Tab**：查看状态 / 依赖 / 提供服务 / 注册的工具与页面，支持启停、重载和 JSON 配置编辑
+- **扩展能力（Windows 桌面端）**：MCP 客户端（stdio / Streamable HTTP）与 Skill 技能包，详见下方
 - **Agent 模式（Windows 桌面端）**
   - 多步工具调用循环：模型可连续调用工具、读取结果后继续推理，直到给出最终回答（默认最多 12 轮）
-  - 内置桌面工具：`list_dir`、`read_file`、`write_file`、`replace_in_file`、`run_command`、`web_fetch`
+  - 内置桌面工具：`list_dir`、`read_file`、`write_file`、`replace_in_file`、`run_command`、`web_fetch`、`load_skill`
   - 写文件、替换内容、执行命令前弹出审批对话框，可选择允许或拒绝；停止生成会中断当前 Agent 运行
   - 工具调用支持 OpenAI / Anthropic / Gemini / Ollama 协议；对话中以卡片展示每次工具调用与结果
   - 后台「设置 → Agent 模式」可开关 Agent 并配置工作目录（默认用户主目录），工具相对路径基于该目录解析
+- **MCP 客户端（Windows 桌面端）**
+  - 后台「MCP」Tab 添加、编辑、启停、测试与删除 MCP Server，配置随 `gateway_config.json` 的 `mcpServers` 持久化
+  - 支持两种传输：本地进程 stdio（命令 + 每行一个参数 + 环境变量 + 工作目录）与远程 Streamable HTTP（URL + 可选 Bearer Token + `Mcp-Session-Id` + SSE 响应）
+  - 连接后自动执行 MCP 握手（`initialize` / `notifications/initialized` / `tools/list`），把工具注册为 `mcp__<服务器>__<工具>`；`tools/call` 在后台线程执行，超时 300 秒
+  - 审批策略：默认每次调用前确认；工具带 `readOnlyHint` 只读注解自动放行，或对单个服务器开启「自动放行」
+  - 退出应用时自动关闭 MCP 连接与子进程；Android 端暂不提供 MCP 客户端
+- **Skill 技能包（Windows 桌面端）**
+  - 后台「Skill」Tab 列出已发现技能，可预览 `SKILL.md` 内容，并配置额外 Skill 目录
+  - 自动扫描：`<数据目录>/skills`、`<工作区>/.agents/skills`、`<工作区>/skills` 及自定义目录；子目录或目录自身含 `SKILL.md` 即识别为技能
+  - 兼容 YAML frontmatter（`name` / `description`，支持 `>`、`|` 折叠块与引号），无 frontmatter 时从一级标题与首段推断，再回退到目录名
+  - 渐进式加载：Agent 系统提示词只注入技能索引（名称 + 描述），模型按需调用 `load_skill` 读取完整说明与目录资源清单
 - **内置工具**：`current_time`、`calculator`（Android / Windows），桌面端另含上述 Agent 工具
 
 ## 工程结构
@@ -37,7 +49,9 @@ composeApp/src/
 │   │   ├── scheduler/                # SurgeScheduler
 │   │   ├── protocol/                 # 协议转换 + ProtocolAdapter
 │   │   ├── agent/                    # AgentRuntime 多步工具调用循环
-│   │   ├── tools/                    # ToolRegistry + 内置工具 + 桌面工具
+│   │   ├── mcp/                      # MCP 运行时接口（桌面端 stdio + Streamable HTTP 实现）
+│   │   ├── skill/                    # SkillCatalog 扫描与解析
+│   │   ├── tools/                    # ToolRegistry + 内置工具 + 桌面工具 + load_skill
 │   │   └── store/                    # 平台存储抽象
 │   └── ui/                           # ChatScreen、AdminScreen、PluginsTab、主题、图标
 ├── androidMain/                      # Android 入口与平台实现

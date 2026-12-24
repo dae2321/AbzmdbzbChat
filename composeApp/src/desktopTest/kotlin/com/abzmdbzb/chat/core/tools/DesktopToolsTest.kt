@@ -33,13 +33,34 @@ class DesktopToolsTest {
 
     @Test
     fun registersDesktopToolsWithApprovalFlags() {
-        assertEquals(setOf("list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch"), tools.keys)
+        assertEquals(
+            setOf("list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch", "load_skill"),
+            tools.keys,
+        )
         assertTrue(tools.getValue("write_file").requiresApproval)
         assertTrue(tools.getValue("replace_in_file").requiresApproval)
         assertTrue(tools.getValue("run_command").requiresApproval)
         assertFalse(tools.getValue("read_file").requiresApproval)
         assertFalse(tools.getValue("list_dir").requiresApproval)
         assertFalse(tools.getValue("web_fetch").requiresApproval)
+        assertFalse(tools.getValue("load_skill").requiresApproval)
+    }
+
+    @Test
+    fun loadSkillReadsSkillFileAndResources() {
+        val skillDir = File(root, "skills/code-review").apply { mkdirs() }
+        File(skillDir, "SKILL.md").writeText(
+            "---\nname: code-review\ndescription: 审查代码改动\n---\n\n# 代码审查\n按步骤检查风险。\n"
+        )
+        File(skillDir, "checklist.md").writeText("- 边界条件\n")
+        val loaded = run("load_skill", buildJsonObject { put("name", "code-review") })
+        assertTrue(loaded.contains("技能：code-review"), loaded)
+        assertTrue(loaded.contains("描述：审查代码改动"), loaded)
+        assertTrue(loaded.contains("按步骤检查风险"), loaded)
+        assertTrue(loaded.contains("checklist.md"), loaded)
+        val missing = runCatching { run("load_skill", buildJsonObject { put("name", "nope") }) }
+        assertTrue(missing.isFailure)
+        assertTrue(missing.exceptionOrNull()!!.message!!.contains("未找到技能"))
     }
 
     @Test

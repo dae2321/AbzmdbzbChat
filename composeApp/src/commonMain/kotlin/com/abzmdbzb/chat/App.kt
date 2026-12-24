@@ -15,6 +15,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -30,6 +31,9 @@ import com.abzmdbzb.chat.ui.theme.AppTheme
 fun App() {
     val scope = rememberCoroutineScope()
     val controller = remember { AppController(scope) }
+    DisposableEffect(controller) {
+        onDispose { controller.shutdown() }
+    }
     val dark = when (controller.config.settings.themeMode) {
         "dark" -> true
         "light" -> false

@@ -4,6 +4,8 @@ import com.abzmdbzb.chat.core.engine.GatewayEngine
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.protocol.ChatDelta
 import com.abzmdbzb.chat.core.protocol.ToolSpec
+import com.abzmdbzb.chat.core.skill.SkillCatalog
+import com.abzmdbzb.chat.core.skill.SkillInfo
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.ToolDef
@@ -12,6 +14,8 @@ import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
 import com.abzmdbzb.chat.model.UsageInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -63,10 +67,11 @@ class AgentRuntime(
         history: List<ChatMessage>,
         tools: List<ToolDef>,
         session: AgentSession,
+        skills: List<SkillInfo> = emptyList(),
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
-        val systemPrompt = buildSystemPrompt(config, tools)
+        val systemPrompt = buildSystemPrompt(config, tools, skills)
         var toolRuns = 0
         var lastContent = ""
         var lastReasoning = ""
@@ -132,7 +137,8 @@ class AgentRuntime(
                     tool.requiresApproval && !session.requestApproval(tool, argsObj) ->
                         "用户拒绝执行工具 ${call.name}，请换一种方式或先向用户说明。" to false
                     else -> {
-                        val executed = registry.execute(call.name, argsObj)
+                        // 工具可能包含阻塞的文件/进程/网络操作（桌面工具、MCP 调用），放到后台线程避免阻塞界面
+                        val executed = withContext(Dispatchers.Default) { registry.execute(call.name, argsObj) }
                         val text = executed.getOrElse { "工具执行失败：${it.message ?: it::class.simpleName ?: "未知错误"}" }
                         text.take(MAX_TOOL_RESULT) to executed.isSuccess
                     }
@@ -160,21 +166,32 @@ class AgentRuntime(
         const val MAX_STEPS = 12
         private const val MAX_TOOL_RESULT = 16_000
 
-        fun buildSystemPrompt(config: GatewayConfig, tools: List<ToolDef>, maxSteps: Int = MAX_STEPS): String {
+        fun buildSystemPrompt(
+            config: GatewayConfig,
+            tools: List<ToolDef>,
+            skills: List<SkillInfo> = emptyList(),
+            maxSteps: Int = MAX_STEPS,
+        ): String {
             val base = config.settings.systemPrompt.trim()
-            if (tools.isEmpty()) return base
+            if (tools.isEmpty() && skills.isEmpty()) return base
             val workspace = AgentWorkspace.root.ifBlank { config.settings.workspaceDir.trim() }
             val agent = buildString {
                 append("你是具备工具调用能力的 AI Agent，可以自主使用工具多步完成任务。\n")
                 if (workspace.isNotBlank()) append("当前工作目录：$workspace（文件工具的相对路径基于此目录）。\n")
-                append("可用工具：")
-                append(tools.joinToString("、") { it.name })
-                append("。\n")
+                if (tools.isNotEmpty()) {
+                    append("可用工具：")
+                    append(tools.joinToString("、") { it.name })
+                    append("。\n")
+                }
                 append(
                     "使用规则：需要读取文件、执行命令、查网页或计算时直接调用工具，不要凭空猜测文件内容或命令输出；" +
                         "写文件和执行命令前用户会弹窗确认，被拒绝时不要重复尝试；" +
                         "每次工具返回后根据结果决定下一步，最多 $maxSteps 轮；完成后用简洁的中文给出最终结果。"
                 )
+                val skillIndex = SkillCatalog.indexPrompt(skills)
+                if (skillIndex.isNotBlank()) {
+                    append("\n\n").append(skillIndex)
+                }
             }
             return if (base.isEmpty()) agent else "$base\n\n$agent"
         }

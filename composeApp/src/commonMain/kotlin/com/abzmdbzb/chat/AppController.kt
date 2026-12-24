@@ -8,9 +8,15 @@ import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.agent.AgentRuntime
 import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.engine.GatewayEngine
+import com.abzmdbzb.chat.core.mcp.McpRuntime
+import com.abzmdbzb.chat.core.mcp.createMcpRuntime
 import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.model.GatewayConfig
+import com.abzmdbzb.chat.core.model.McpServerConfig
+import com.abzmdbzb.chat.core.model.McpServerStatus
+import com.abzmdbzb.chat.core.model.McpSyncResult
 import com.abzmdbzb.chat.core.model.ProviderConfig
+import com.abzmdbzb.chat.core.skill.SkillCatalog
 import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
 import com.abzmdbzb.chat.core.model.UpstreamImportSummary
@@ -21,6 +27,7 @@ import com.abzmdbzb.chat.core.plugin.builtinCorePlugins
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
+import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.ToolDef
@@ -37,9 +44,15 @@ import com.abzmdbzb.chat.ui.builtinUiPlugins
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 
 /** 等待用户确认的工具调用（写文件 / 执行命令）。 */
 data class PendingToolApproval(
@@ -87,6 +100,16 @@ class AppController(private val scope: CoroutineScope) {
         private set
     private var chatJob: Job? = null
 
+    // MCP 运行时与状态（桌面端生效）
+    private val mcpRuntime: McpRuntime = createMcpRuntime()
+    private var mcpRegisteredTools: List<String> = emptyList()
+    private var mcpRefreshJob: Job? = null
+    private var mcpGeneration = 0
+    var mcpStatuses by mutableStateOf<Map<String, McpServerStatus>>(emptyMap())
+        private set
+    var mcpSyncing by mutableStateOf(false)
+        private set
+
     private fun initStore(): ConversationStoreData {
         val loaded = conversationStore.load()
         if (loaded.conversations.isNotEmpty()) return loaded
@@ -101,6 +124,7 @@ class AppController(private val scope: CoroutineScope) {
     // ------------------------------------------------------------------
 
     fun updateConfig(newConfig: GatewayConfig) {
+        val mcpChanged = config.mcpServers != newConfig.mcpServers
         config = newConfig
         configStore.save(newConfig)
         syncWorkspace(newConfig)
@@ -108,10 +132,12 @@ class AppController(private val scope: CoroutineScope) {
             selectedModel = newConfig.defaultModel
         }
         ticker++
+        if (mcpChanged) refreshMcpServers()
     }
 
     private fun syncWorkspace(cfg: GatewayConfig) {
         AgentWorkspace.root = cfg.settings.workspaceDir.trim().ifBlank { defaultWorkspaceDir() }
+        AgentWorkspace.extraSkillsDir = cfg.settings.skillsDir.trim()
     }
 
     fun effectiveWorkspaceDir(): String = AgentWorkspace.root.ifBlank { defaultWorkspaceDir() }
@@ -308,7 +334,10 @@ class AppController(private val scope: CoroutineScope) {
                 val session = ChatAgentSession(updated.id)
                 try {
                     val runtime = AgentRuntime(engineService.engine, toolRegistry!!)
-                    val run = runtime.run(cfg, model, history, agentTools, session)
+                    val skills = if (isDesktopPlatform) {
+                        SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
+                    } else emptyList()
+                    val run = runtime.run(cfg, model, history, agentTools, session, skills)
                     if (!run.success && run.error != null) notice = run.error
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id)
@@ -516,6 +545,148 @@ class AppController(private val scope: CoroutineScope) {
     }
 
     // ------------------------------------------------------------------
+    // MCP Server 管理
+    // ------------------------------------------------------------------
+
+    private fun mcpServerKey(server: McpServerConfig): String {
+        val raw = server.name.ifBlank { server.id }
+        val cleaned = buildString {
+            for (ch in raw) append(if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-') ch else '_')
+        }.trim('_')
+        return cleaned.ifBlank { server.id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.ifBlank { "srv" } }
+    }
+
+    private fun mcpToolName(serverKey: String, toolName: String): String {
+        val t = buildString {
+            for (ch in toolName) append(if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-') ch else '_')
+        }.trim('_').ifBlank { "tool" }
+        val prefix = "mcp__${serverKey}__"
+        val maxTool = (64 - prefix.length).coerceAtLeast(8)
+        return prefix + t.take(maxTool)
+    }
+
+    /** 重新连接所有启用的 MCP Server，并把它们的工具注册/注销到 ToolRegistry。 */
+    private fun refreshMcpServers() {
+        if (!isDesktopPlatform) return
+        val servers = config.mcpServers
+        val generation = ++mcpGeneration
+        mcpRefreshJob?.cancel()
+        mcpSyncing = true
+        mcpRefreshJob = scope.launch {
+            try {
+                val results = withContext(Dispatchers.Default) {
+                    val enabledIds = servers.filter { it.enabled }.map { it.id }.toSet()
+                    mcpRuntime.retain(enabledIds)
+                    servers.map { s ->
+                        s to if (!s.enabled) {
+                            mcpRuntime.disconnect(s.id)
+                            McpSyncResult(s.id, false, error = "已停用")
+                        } else {
+                            mcpRuntime.sync(s)
+                        }
+                    }
+                }
+                if (generation != mcpGeneration) return@launch
+                val registry = pluginManager.toolRegistry
+                val statuses = LinkedHashMap<String, McpServerStatus>()
+                if (registry != null) {
+                    mcpRegisteredTools.forEach { registry.unregister(it) }
+                    val newTools = ArrayList<String>()
+                    for ((server, result) in results) {
+                        if (!server.enabled) {
+                            statuses[server.id] = McpServerStatus(server.id, false, error = "已停用")
+                            continue
+                        }
+                        if (!result.ok) {
+                            statuses[server.id] = McpServerStatus(server.id, false, error = result.error ?: "连接失败")
+                            continue
+                        }
+                        val serverKey = mcpServerKey(server)
+                        val registered = ArrayList<String>()
+                        for (tool in result.tools) {
+                            val baseName = mcpToolName(serverKey, tool.name)
+                            var candidate = baseName
+                            var suffix = 2
+                            while (registry.get(candidate) != null && suffix < 100) {
+                                candidate = baseName.take(60) + "_" + suffix
+                                suffix++
+                            }
+                            val schema = runCatching { Json.parseToJsonElement(tool.inputSchema).jsonObject }
+                                .getOrElse { buildJsonObject { put("type", kotlinx.serialization.json.JsonPrimitive("object")) } }
+                            val def = ToolDef(
+                                name = candidate,
+                                description = "[MCP · ${server.name.ifBlank { server.id }}] ${tool.description}",
+                                parameters = schema,
+                                requiresApproval = !tool.readOnly && !server.autoApprove,
+                                handler = { args -> mcpRuntime.call(server, tool.name, args) },
+                            )
+                            if (runCatching { registry.register(def) }.isSuccess) {
+                                registered.add(candidate)
+                                newTools.add(candidate)
+                            }
+                        }
+                        statuses[server.id] = McpServerStatus(server.id, true, registered)
+                    }
+                    mcpRegisteredTools = newTools
+                }
+                mcpStatuses = statuses
+                ticker++
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (generation == mcpGeneration) notice = "MCP 刷新失败：${t.message ?: "未知错误"}"
+            } finally {
+                if (generation == mcpGeneration) mcpSyncing = false
+            }
+        }
+    }
+
+    /** 手动触发一次 MCP 重连刷新。 */
+    fun reloadMcp() {
+        refreshMcpServers()
+    }
+
+    /** 测试连接（不修改已保存配置），结果通过 notice 与可选回调提示。 */
+    fun testMcpServer(server: McpServerConfig, onResult: ((String) -> Unit)? = null) {
+        if (!isDesktopPlatform) {
+            val msg = "MCP 目前仅支持桌面端（Windows）"
+            notice = msg
+            onResult?.invoke(msg)
+            return
+        }
+        val label = server.name.ifBlank { server.id }
+        scope.launch {
+            val pending = "正在连接 MCP：$label…"
+            notice = pending
+            onResult?.invoke(pending)
+            // 使用独立的临时运行时测试连接，避免未保存的草稿配置覆盖正在使用的连接
+            val probe = createMcpRuntime()
+            val res = withContext(Dispatchers.Default) {
+                try {
+                    probe.sync(server)
+                } finally {
+                    runCatching { probe.shutdown() }
+                }
+            }
+            val msg = if (res.ok) {
+                val names = res.tools.joinToString("、") { it.name }.take(240)
+                "MCP 连接成功：${res.tools.size} 个工具${if (names.isNotBlank()) "（$names）" else ""}"
+            } else {
+                "MCP 连接失败：${res.error ?: "未知错误"}"
+            }
+            notice = msg
+            onResult?.invoke(msg)
+        }
+    }
+
+    /** 应用退出时关闭 MCP 子进程与连接。 */
+    fun shutdown() {
+        mcpRefreshJob?.cancel()
+        mcpGeneration++
+        runCatching { mcpRuntime.shutdown() }
+    }
+
+    // ------------------------------------------------------------------
     // 插件 / 页面注册表
     // ------------------------------------------------------------------
 
@@ -527,11 +698,21 @@ class AppController(private val scope: CoroutineScope) {
 
     init {
         syncWorkspace(config)
+        refreshMcpServers()
         // 内核状态变化（插件启停/重载/配置更新/服务上下线）时刷新界面
         pluginManager.onChanged = {
             ticker++
             if (adminOpen && rootPages().none { it.id == "admin" }) {
                 adminOpen = false
+            }
+            // 插件重载后工具注册表会重建，若 MCP 工具丢失则自动重新连接
+            if (isDesktopPlatform && config.mcpServers.any { it.enabled } &&
+                mcpRegisteredTools.isNotEmpty() && pluginManager.toolRegistry?.let { reg ->
+                    mcpRegisteredTools.any { reg.get(it) == null }
+                } == true
+            ) {
+                mcpRegisteredTools = emptyList()
+                refreshMcpServers()
             }
         }
         if (selectedModel.isBlank()) {

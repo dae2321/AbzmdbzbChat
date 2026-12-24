@@ -8,6 +8,7 @@ import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.net.HttpRequest
 import com.abzmdbzb.chat.core.net.HttpResult
 import com.abzmdbzb.chat.core.net.HttpTransport
+import com.abzmdbzb.chat.core.skill.SkillInfo
 import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.ToolRegistry
 import com.abzmdbzb.chat.model.ChatMessage
@@ -229,6 +230,31 @@ class AgentRuntimeTest {
         assertEquals(2, result.steps)
         assertEquals(2, result.toolRuns)
         assertEquals(2, transport.requests.size)
+    }
+
+    @Test
+    fun skillsAreInjectedIntoSystemPrompt() = runTest {
+        val transport = ScriptedTransport(listOf(openAiTextChunks("ok")))
+        val registry = ToolRegistry()
+        val session = FakeAgentSession()
+        val runtime = AgentRuntime(GatewayEngine(transport), registry)
+        val skill = SkillInfo(
+            name = "code-review",
+            description = "审查代码改动并指出风险",
+            path = "C:/skills/code-review/SKILL.md",
+            dir = "C:/skills/code-review",
+            source = "C:/skills",
+        )
+        val result = runtime.run(
+            testConfig(), "test-model",
+            listOf(ChatMessage(role = Role.USER, content = "帮我审查")),
+            emptyList(), session, listOf(skill),
+        )
+        assertTrue(result.success, result.error)
+        val body = transport.requests[0].body!!
+        assertTrue(body.contains("可用技能"), body)
+        assertTrue(body.contains("code-review：审查代码改动并指出风险"), body)
+        assertTrue(body.contains("load_skill"), body)
     }
 
     @Test

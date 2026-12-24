@@ -28,6 +28,7 @@ object DesktopTools {
         replaceInFile(workspaceDir),
         runCommand(workspaceDir),
         webFetch(),
+        SkillTools.loadSkillDef(workspaceDir),
     )
 
     private fun baseDir(workspaceDir: () -> String): File =

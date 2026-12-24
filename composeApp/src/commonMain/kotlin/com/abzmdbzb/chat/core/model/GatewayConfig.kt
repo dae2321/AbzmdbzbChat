@@ -45,6 +45,8 @@ data class AppSettings(
     val agentEnabled: Boolean = true,
     /** Agent 工作目录（相对路径基于此解析）；留空使用平台默认目录 */
     val workspaceDir: String = "",
+    /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */
+    val skillsDir: String = "",
 )
 
 @Serializable
@@ -52,6 +54,8 @@ data class GatewayConfig(
     val providers: List<ProviderConfig> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val defaultModel: String = "",
+    /** MCP Servers：启用后自动连接并把工具注册进 Agent */
+    val mcpServers: List<McpServerConfig> = emptyList(),
 )
 
 @Serializable
