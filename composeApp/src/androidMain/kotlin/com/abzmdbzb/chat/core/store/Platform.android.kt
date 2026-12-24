@@ -5,6 +5,12 @@ import java.io.File
 
 actual fun platformDataDir(): String = AndroidPlatform.filesDir()
 
+actual fun defaultWorkspaceDir(): String {
+    val dir = File(AndroidPlatform.filesDir(), "workspace")
+    dir.mkdirs()
+    return dir.absolutePath
+}
+
 actual fun nowMillis(): Long = System.currentTimeMillis()
 
 actual fun readTextFile(path: String): String? {

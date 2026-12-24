@@ -50,6 +50,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
@@ -88,6 +91,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.abzmdbzb.chat.AppController
+import com.abzmdbzb.chat.PendingToolApproval
 import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.model.ChatMessage
@@ -135,6 +139,61 @@ fun ChatScreen(controller: AppController) {
             modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp, vertical = 112.dp),
         )
     }
+
+    val approval = controller.pendingApproval
+    if (approval != null) {
+        ToolApprovalDialog(approval) { allow -> controller.resolveApproval(allow) }
+    }
+}
+
+@Composable
+private fun ToolApprovalDialog(approval: PendingToolApproval, onDecision: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = { onDecision(false) },
+        containerColor = colors.surface,
+        title = {
+            Text("允许 Agent 执行操作？", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+        },
+        text = {
+            Column {
+                Text("工具：${approval.toolName}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                Spacer(Modifier.height(3.dp))
+                Text(approval.description, fontSize = 11.5.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier.fillMaxWidth().heightIn(max = 200.dp).clip(RoundedCornerShape(12.dp))
+                        .background(colors.surfaceContainerHigh)
+                        .border(1.dp, colors.outline.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            approval.args.ifBlank { "{}" },
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = colors.onSurface,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "确认内容符合你的意图再允许；拒绝后 Agent 会换其他方式或向你说明。",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onDecision(true) }, shape = RoundedCornerShape(50)) { Text("允许执行") }
+        },
+        dismissButton = {
+            TextButton(onClick = { onDecision(false) }) { Text("拒绝") }
+        },
+    )
 }
 
 @Composable
@@ -259,10 +318,80 @@ private fun MessageItem(
         enter = fadeIn(tween(220)) +
             slideInVertically(spring(dampingRatio = 0.85f, stiffness = 360f)) { it / 8 },
     ) {
-        if (message.role == Role.USER) {
-            UserBubble(message.content)
-        } else {
-            AssistantMessage(message, isGenerating, isLast, onRetry)
+        when (message.role) {
+            Role.USER -> UserBubble(message.content)
+            Role.TOOL -> ToolResultCard(message)
+            else -> AssistantMessage(message, isGenerating, isLast, onRetry)
+        }
+    }
+}
+
+@Composable
+private fun ToolResultCard(message: ChatMessage) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    val denied = !message.toolOk && message.content.startsWith("用户拒绝")
+    val statusText = when {
+        message.toolOk -> "完成"
+        denied -> "已拒绝"
+        else -> "失败"
+    }
+    val statusColor = when {
+        message.toolOk -> colors.primary
+        denied -> colors.onSurfaceVariant
+        else -> colors.error
+    }
+    Column(
+        Modifier.fillMaxWidth().clip(shape)
+            .background(colors.surfaceContainerHigh.copy(alpha = 0.55f))
+            .border(1.dp, colors.outline.copy(alpha = 0.6f), shape)
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.clip(RoundedCornerShape(6.dp)).background(colors.primary.copy(alpha = 0.12f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text("工具", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = colors.primary)
+            }
+            Spacer(Modifier.width(7.dp))
+            Text(
+                message.toolName.ifBlank { "tool" },
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(statusText, fontSize = 11.sp, color = statusColor)
+        }
+        if (message.toolArgs.isNotBlank() && message.toolArgs != "{}") {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "参数 ${message.toolArgs}",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            message.content.ifBlank { "(无输出)" },
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = colors.onSurface,
+            maxLines = if (expanded) Int.MAX_VALUE else 6,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (message.content.length > 260 || message.content.lines().size > 6) {
+            Spacer(Modifier.height(4.dp))
+            Text(if (expanded) "点击收起" else "点击展开全部", fontSize = 10.5.sp, color = colors.primary)
         }
     }
 }
@@ -332,6 +461,31 @@ private fun AssistantMessage(
         if (message.reasoning.isNotBlank()) {
             ReasoningPanel(message.reasoning, isGenerating && message.content.isBlank())
             Spacer(Modifier.height(8.dp))
+        }
+
+        // 本轮发起的工具调用
+        if (message.toolCalls.isNotEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                message.toolCalls.forEach { call ->
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50)).background(colors.primary.copy(alpha = 0.10f))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            "调用 ${call.name}",
+                            fontSize = 11.sp,
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 180.dp),
+                        )
+                    }
+                }
+            }
+            if (message.content.isNotBlank()) Spacer(Modifier.height(8.dp))
         }
 
         // 正文

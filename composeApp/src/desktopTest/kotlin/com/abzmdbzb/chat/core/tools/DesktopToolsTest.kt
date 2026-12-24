@@ -1,0 +1,147 @@
+package com.abzmdbzb.chat.core.tools
+
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class DesktopToolsTest {
+    private lateinit var root: File
+    private lateinit var tools: Map<String, ToolDef>
+
+    @BeforeTest
+    fun setup() {
+        root = Files.createTempDirectory("abz_desktop_tools").toFile()
+        tools = DesktopTools.build { root.absolutePath }.associateBy { it.name }
+    }
+
+    @AfterTest
+    fun teardown() {
+        root.deleteRecursively()
+    }
+
+    private fun run(name: String, args: JsonObject = buildJsonObject {}): String =
+        tools.getValue(name).handler(args)
+
+    @Test
+    fun registersDesktopToolsWithApprovalFlags() {
+        assertEquals(setOf("list_dir", "read_file", "write_file", "replace_in_file", "run_command", "web_fetch"), tools.keys)
+        assertTrue(tools.getValue("write_file").requiresApproval)
+        assertTrue(tools.getValue("replace_in_file").requiresApproval)
+        assertTrue(tools.getValue("run_command").requiresApproval)
+        assertFalse(tools.getValue("read_file").requiresApproval)
+        assertFalse(tools.getValue("list_dir").requiresApproval)
+        assertFalse(tools.getValue("web_fetch").requiresApproval)
+    }
+
+    @Test
+    fun writeReadReplaceAndListWorkInsideWorkspace() {
+        val written = run(
+            "write_file",
+            buildJsonObject {
+                put("path", "notes/hello.txt")
+                put("content", "第一行\nold value here\n第三行\n")
+            },
+        )
+        assertTrue(written.contains("notes"), written)
+        assertTrue(File(root, "notes/hello.txt").exists())
+
+        val read = run("read_file", buildJsonObject { put("path", "notes/hello.txt") })
+        assertTrue(read.contains("1\t第一行"), read)
+        assertTrue(read.contains("2\told value here"), read)
+        assertTrue(read.contains("共 4 行"), read)
+
+        val ranged = run("read_file", buildJsonObject { put("path", "notes/hello.txt"); put("start_line", 2); put("max_lines", 1) })
+        assertTrue(ranged.contains("2\told value here"), ranged)
+        assertFalse(ranged.contains("第三行"), ranged)
+
+        val replaced = run(
+            "replace_in_file",
+            buildJsonObject {
+                put("path", "notes/hello.txt")
+                put("old_text", "old value here")
+                put("new_text", "new value here")
+            },
+        )
+        assertTrue(replaced.contains("1 处"), replaced)
+        assertEquals("第一行\nnew value here\n第三行\n", File(root, "notes/hello.txt").readText())
+
+        val listing = run("list_dir")
+        assertTrue(listing.contains("[DIR]  notes/"), listing)
+
+        val nested = run("list_dir", buildJsonObject { put("path", "notes") })
+        assertTrue(nested.contains("[FILE] hello.txt"), nested)
+    }
+
+    @Test
+    fun readFileReportsReadableErrors() {
+        val missing = runCatching { run("read_file", buildJsonObject { put("path", "nope.txt") }) }.exceptionOrNull()
+        assertTrue(missing?.message?.contains("文件不存在") == true)
+
+        run("write_file", buildJsonObject { put("path", "a/b.txt"); put("content", "abc") })
+        val isDir = runCatching { run("read_file", buildJsonObject { put("path", "a") }) }.exceptionOrNull()
+        assertTrue(isDir?.message?.contains("目录") == true)
+
+        val notFound = runCatching {
+            run("replace_in_file", buildJsonObject { put("path", "a/b.txt"); put("old_text", "zzz"); put("new_text", "y") })
+        }.exceptionOrNull()
+        assertTrue(notFound?.message?.contains("未找到") == true)
+    }
+
+    @Test
+    fun runCommandReturnsExitCodeAndOutput() {
+        val out = run("run_command", buildJsonObject { put("command", "echo hello-agent") })
+        assertTrue(out.contains("退出码: 0"), out)
+        assertTrue(out.contains("hello-agent"), out)
+    }
+
+    @Test
+    fun runCommandTimeoutIsReported() {
+        val out = run(
+            "run_command",
+            buildJsonObject {
+                put("command", if (System.getProperty("os.name").lowercase().contains("win")) "ping -n 8 127.0.0.1 >nul" else "sleep 8")
+                put("timeout_sec", 1)
+            },
+        )
+        assertTrue(out.contains("超时"), out)
+    }
+
+    @Test
+    fun webFetchRejectsNonHttpAndStripsHtml() {
+        val bad = runCatching { run("web_fetch", buildJsonObject { put("url", "file:///c:/windows/win.ini") }) }.exceptionOrNull()
+        assertTrue(bad?.message?.contains("只支持 http") == true)
+
+        val inet = runCatching { run("web_fetch", buildJsonObject { put("url", "http://127.0.0.1:1/nope") }) }
+        assertTrue(inet.isFailure || inet.getOrNull()?.contains("HTTP") == true)
+
+        val html = """
+            <html><head><style>.x{color:red}</style><script>alert('bad')</script></head>
+            <body><h1>标题</h1><p>Hello &amp; World</p><ul><li>一</li><li>二</li></ul></body></html>
+        """.trimIndent()
+        val text = DesktopTools.stripHtml(html)
+        assertTrue(text.contains("标题"), text)
+        assertTrue(text.contains("Hello & World"), text)
+        assertTrue(text.contains("一\n二") || text.contains("一") && text.contains("二"), text)
+        assertFalse(text.contains("alert"), text)
+        assertFalse(text.contains("color:red"), text)
+        assertFalse(text.contains("<"), text)
+    }
+
+    @Test
+    fun resolvesTildeAndRelativePaths() {
+        val base = File(root, "sub").apply { mkdirs() }
+        assertEquals(File(base, "x.txt").canonicalPath, DesktopTools.resolve("x.txt", base).canonicalPath)
+        assertEquals(File(base, "deep/y.txt").canonicalPath, DesktopTools.resolve("deep/../deep/y.txt", base).canonicalPath)
+        val home = DesktopTools.resolve("~/abc.txt", base)
+        assertEquals(File(System.getProperty("user.home"), "abc.txt").canonicalPath, home.canonicalPath)
+    }
+}

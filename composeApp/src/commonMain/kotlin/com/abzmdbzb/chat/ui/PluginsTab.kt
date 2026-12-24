@@ -53,7 +53,7 @@ private fun pluginTitle(id: String): String = when (id) {
     "core.models" -> "多协议适配器"
     "core.gateway" -> "内置网关引擎"
     "core.tools" -> "工具注册表"
-    "tools.builtin" -> "内置工具（时间 / 计算器）"
+    "tools.builtin" -> "内置工具（时间 / 计算器 / 桌面文件·终端·网页）"
     "ui.pages" -> "页面注册表"
     "ui.chat" -> "对话页面"
     "ui.admin" -> "网关后台页面"

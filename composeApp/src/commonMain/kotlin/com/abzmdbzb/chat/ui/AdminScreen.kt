@@ -61,6 +61,7 @@ import com.abzmdbzb.chat.core.scheduler.DispatchLogEntry
 import com.abzmdbzb.chat.core.scheduler.KeyRef
 import com.abzmdbzb.chat.core.scheduler.SchedulerOverview
 import com.abzmdbzb.chat.core.scheduler.asScore
+import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.ui.theme.AppColors
 import kotlinx.coroutines.delay
@@ -755,6 +756,8 @@ private fun SettingsTab(controller: AppController) {
     var prompt by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
     var showBackup by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
+    var workspace by remember(settings.workspaceDir) { mutableStateOf(settings.workspaceDir) }
+    var workspaceMsg by remember { mutableStateOf<String?>(null) }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(14.dp),
@@ -767,6 +770,62 @@ private fun SettingsTab(controller: AppController) {
                         EditorChip(label, selected = settings.themeMode == value) {
                             controller.updateSettings(settings.copy(themeMode = value))
                         }
+                    }
+                }
+            }
+        }
+        item {
+            SettingCard("Agent 模式") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("工具调用（多步 Agent）", fontSize = 13.5.sp, color = colors.onSurface)
+                        Text(
+                            "模型可自主调用工具多步完成任务。桌面端提供文件读写、修改、终端命令、网页抓取；" +
+                                "写文件、改文件、执行命令前会弹窗请求你确认。",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.agentEnabled,
+                        onCheckedChange = { controller.updateSettings(settings.copy(agentEnabled = it)) },
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("工作目录", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = workspace,
+                    onValueChange = {
+                        workspace = it
+                        workspaceMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text(defaultWorkspaceDir(), fontSize = 12.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "工具的相对路径基于此目录；留空使用默认目录：${defaultWorkspaceDir()}",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = {
+                            controller.updateSettings(settings.copy(workspaceDir = workspace.trim()))
+                            workspaceMsg = "已保存，当前工作目录：${controller.effectiveWorkspaceDir()}"
+                        },
+                        shape = RoundedCornerShape(50),
+                    ) { Text("保存工作目录") }
+                    if (workspaceMsg != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(workspaceMsg!!, fontSize = 11.sp, color = colors.primary, modifier = Modifier.weight(1f))
                     }
                 }
             }

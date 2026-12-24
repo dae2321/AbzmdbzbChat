@@ -11,8 +11,10 @@ import com.abzmdbzb.chat.core.protocol.ProtocolAdapter
 import com.abzmdbzb.chat.core.scheduler.SurgeScheduler
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
+import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.BuiltinTools
 import com.abzmdbzb.chat.core.tools.ToolRegistry
+import com.abzmdbzb.chat.core.tools.platformToolDefs
 
 // ---------------------------------------------------------------------------
 // 服务对象（插件之间通过服务名协作）
@@ -101,7 +103,8 @@ fun builtinCorePlugins(): List<Plugin> = listOf(
         inject = listOf("tools"),
     ) { ctx, _ ->
         val registry = ctx.require<ToolRegistry>("tools")
-        for (tool in BuiltinTools.all) {
+        val tools = BuiltinTools.all + platformToolDefs { AgentWorkspace.root }
+        for (tool in tools) {
             val dispose = registry.register(tool)
             ctx.onDispose("tool:${tool.name}") { dispose() }
         }

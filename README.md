@@ -14,7 +14,13 @@
   - 事件总线：`on` / `once` / `emit` / `parallel` / `serial` / `bail` / `waterfall`
 - **插件化**：网关、模型、调度、存储、工具、页面均为插件，持久化在 `plugins.json`
 - **后台「插件」Tab**：查看状态 / 依赖 / 提供服务 / 注册的工具与页面，支持启停、重载和 JSON 配置编辑
-- **内置工具**：`current_time`、`calculator`
+- **Agent 模式（Windows 桌面端）**
+  - 多步工具调用循环：模型可连续调用工具、读取结果后继续推理，直到给出最终回答（默认最多 12 轮）
+  - 内置桌面工具：`list_dir`、`read_file`、`write_file`、`replace_in_file`、`run_command`、`web_fetch`
+  - 写文件、替换内容、执行命令前弹出审批对话框，可选择允许或拒绝；停止生成会中断当前 Agent 运行
+  - 工具调用支持 OpenAI / Anthropic / Gemini / Ollama 协议；对话中以卡片展示每次工具调用与结果
+  - 后台「设置 → Agent 模式」可开关 Agent 并配置工作目录（默认用户主目录），工具相对路径基于该目录解析
+- **内置工具**：`current_time`、`calculator`（Android / Windows），桌面端另含上述 Agent 工具
 
 ## 工程结构
 
@@ -28,7 +34,8 @@ composeApp/src/
 │   │   ├── engine/                   # GatewayEngine
 │   │   ├── scheduler/                # SurgeScheduler
 │   │   ├── protocol/                 # 协议转换 + ProtocolAdapter
-│   │   ├── tools/                    # ToolRegistry + 内置工具
+│   │   ├── agent/                    # AgentRuntime 多步工具调用循环
+│   │   ├── tools/                    # ToolRegistry + 内置工具 + 桌面工具
 │   │   └── store/                    # 平台存储抽象
 │   └── ui/                           # ChatScreen、AdminScreen、PluginsTab、主题、图标
 ├── androidMain/                      # Android 入口与平台实现

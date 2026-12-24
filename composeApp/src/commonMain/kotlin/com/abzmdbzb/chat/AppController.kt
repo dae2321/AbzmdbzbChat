@@ -5,6 +5,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.abzmdbzb.chat.core.catalog.ModelCatalog
 import com.abzmdbzb.chat.core.catalog.ModelValidator
+import com.abzmdbzb.chat.core.agent.AgentRuntime
+import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.engine.GatewayEngine
 import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.model.GatewayConfig
@@ -12,24 +14,41 @@ import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
 import com.abzmdbzb.chat.core.model.UpstreamImportSummary
+import com.abzmdbzb.chat.core.model.newId
 import com.abzmdbzb.chat.core.net.createHttpTransport
 import com.abzmdbzb.chat.core.plugin.PluginManager
 import com.abzmdbzb.chat.core.plugin.builtinCorePlugins
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
+import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.store.nowMillis
+import com.abzmdbzb.chat.core.tools.AgentWorkspace
+import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.ConversationStoreData
 import com.abzmdbzb.chat.model.Role
+import com.abzmdbzb.chat.model.ToolCallItem
+import com.abzmdbzb.chat.model.UsageInfo
 import com.abzmdbzb.chat.ui.AdminTabEntry
 import com.abzmdbzb.chat.ui.PageRegistry
 import com.abzmdbzb.chat.ui.RootPage
 import com.abzmdbzb.chat.ui.builtinUiPlugins
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+
+/** 等待用户确认的工具调用（写文件 / 执行命令）。 */
+data class PendingToolApproval(
+    val id: String,
+    val toolName: String,
+    val description: String,
+    val args: String,
+    val deferred: CompletableDeferred<Boolean>,
+)
 
 /**
  * 全局状态控制器：配置、会话、生成任务。所有状态写操作都在 Compose 主线程协程里执行。
@@ -64,6 +83,8 @@ class AppController(private val scope: CoroutineScope) {
     var notice by mutableStateOf<String?>(null)
     var ticker by mutableStateOf(0)
         private set
+    var pendingApproval by mutableStateOf<PendingToolApproval?>(null)
+        private set
     private var chatJob: Job? = null
 
     private fun initStore(): ConversationStoreData {
@@ -82,10 +103,23 @@ class AppController(private val scope: CoroutineScope) {
     fun updateConfig(newConfig: GatewayConfig) {
         config = newConfig
         configStore.save(newConfig)
+        syncWorkspace(newConfig)
         if (selectedModel.isBlank() && newConfig.defaultModel.isNotBlank()) {
             selectedModel = newConfig.defaultModel
         }
         ticker++
+    }
+
+    private fun syncWorkspace(cfg: GatewayConfig) {
+        AgentWorkspace.root = cfg.settings.workspaceDir.trim().ifBlank { defaultWorkspaceDir() }
+    }
+
+    fun effectiveWorkspaceDir(): String = AgentWorkspace.root.ifBlank { defaultWorkspaceDir() }
+
+    fun resolveApproval(allow: Boolean) {
+        val pending = pendingApproval ?: return
+        pendingApproval = null
+        pending.deferred.complete(allow)
     }
 
     fun updateSettings(settings: AppSettings) {
@@ -251,10 +285,52 @@ class AppController(private val scope: CoroutineScope) {
 
         val conv = activeConversation()
         val userMsg = ChatMessage(role = Role.USER, content = text)
-        val assistantMsg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
         val isFirstUser = conv.messages.none { it.role == Role.USER }
+        val title = if (isFirstUser) text.replace("\n", " ").take(24) else conv.title
+        val toolRegistry = pluginManager.toolRegistry
+        val agentTools = if (cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
+        val useAgent = agentTools.isNotEmpty()
+
+        // 供模型使用的历史：去掉空白占位助手消息，保留之前的工具调用与工具结果
+        val history = (conv.messages + userMsg).filterNot {
+            it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+        }
+
+        if (useAgent) {
+            val updated = conv.copy(messages = conv.messages + userMsg, updatedAt = nowMillis(), model = model, title = title)
+            store = store.copy(
+                conversations = store.conversations.map { if (it.id == conv.id) updated else it },
+                activeId = conv.id,
+            )
+            conversationStore.save(store)
+            generatingConversationId = updated.id
+            chatJob = scope.launch {
+                val session = ChatAgentSession(updated.id)
+                try {
+                    val runtime = AgentRuntime(engineService.engine, toolRegistry!!)
+                    val run = runtime.run(cfg, model, history, agentTools, session)
+                    if (!run.success && run.error != null) notice = run.error
+                } catch (ce: CancellationException) {
+                    finalizeStopped(updated.id)
+                } catch (t: Throwable) {
+                    notice = t.message ?: "Agent 运行出错"
+                    finalizeStopped(updated.id)
+                } finally {
+                    pendingApproval = null
+                    generatingMessageId = null
+                    generatingConversationId = null
+                    conversationStore.save(store)
+                }
+            }
+            return
+        }
+
+        val assistantMsg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
+        val placeholderHistory = (conv.messages + userMsg).filterNot {
+            it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+        }
         val updated = conv.copy(
-            title = if (isFirstUser) text.replace("\n", " ").take(24) else conv.title,
+            title = title,
             messages = conv.messages + userMsg + assistantMsg,
             updatedAt = nowMillis(),
             model = model,
@@ -267,13 +343,12 @@ class AppController(private val scope: CoroutineScope) {
         generatingConversationId = updated.id
         generatingMessageId = assistantMsg.id
 
-        val history = updated.messages.dropLast(1).filterNot { it.role == Role.ASSISTANT && it.content.isBlank() }
         chatJob = scope.launch {
             try {
                 val result = engineService.engine.chat(
                     config = cfg,
                     model = model,
-                    messages = history,
+                    messages = placeholderHistory,
                     onDelta = { delta ->
                         updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
                             m.copy(
@@ -311,7 +386,121 @@ class AppController(private val scope: CoroutineScope) {
     }
 
     fun stopGeneration() {
+        val pending = pendingApproval
+        pendingApproval = null
+        pending?.deferred?.cancel()
         chatJob?.cancel()
+    }
+
+    /** 停止/出错后收尾：给未执行的工具调用补一条结果消息，保证后续对话的历史完整。 */
+    private fun finalizeStopped(convId: String) {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+        val msgs = conv.messages.toMutableList()
+        val lastAssistantIdx = msgs.indexOfLast { it.role == Role.ASSISTANT }
+        if (lastAssistantIdx >= 0) {
+            val assistant = msgs[lastAssistantIdx]
+            if (assistant.toolCalls.isNotEmpty()) {
+                val answered = msgs.drop(lastAssistantIdx + 1).filter { it.role == Role.TOOL }.map { it.toolCallId }.toSet()
+                for (c in assistant.toolCalls) {
+                    if (c.id !in answered) {
+                        msgs.add(
+                            ChatMessage(
+                                role = Role.TOOL,
+                                content = "用户已停止生成，未执行该工具。",
+                                toolCallId = c.id,
+                                toolName = c.name,
+                                toolArgs = "{}",
+                                toolOk = false,
+                            )
+                        )
+                    }
+                }
+            } else if (assistant.content.isBlank() && assistant.reasoning.isBlank() && assistant.error == null) {
+                msgs[lastAssistantIdx] = assistant.copy(error = "已停止生成")
+            }
+        }
+        val newConv = conv.copy(messages = msgs, updatedAt = nowMillis())
+        store = store.copy(conversations = store.conversations.map { if (it.id == convId) newConv else it })
+        conversationStore.save(store)
+    }
+
+    private fun appendMessage(convId: String, msg: ChatMessage, persist: Boolean) {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+        val newConv = conv.copy(messages = conv.messages + msg, updatedAt = nowMillis())
+        store = store.copy(conversations = store.conversations.map { if (it.id == convId) newConv else it })
+        if (persist) conversationStore.save(store)
+    }
+
+    /** Agent 会话回调：把每一步助手输出、工具调用、工具结果落到当前会话里并驱动 UI。 */
+    private inner class ChatAgentSession(private val convId: String) : AgentSession {
+        override suspend fun onAssistantStart(model: String): String {
+            val msg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
+            appendMessage(convId, msg, persist = false)
+            generatingMessageId = msg.id
+            return msg.id
+        }
+
+        override suspend fun onAssistantDelta(messageId: String, content: String, reasoning: String, usage: UsageInfo?) {
+            updateMessage(convId, messageId, persist = false) { m ->
+                m.copy(content = content, reasoning = reasoning, usage = usage ?: m.usage)
+            }
+        }
+
+        override suspend fun onAssistantDone(
+            messageId: String,
+            content: String,
+            reasoning: String,
+            toolCalls: List<ToolCallItem>,
+            finishReason: String?,
+            usage: UsageInfo?,
+            error: String?,
+        ) {
+            updateMessage(convId, messageId, persist = true) { m ->
+                m.copy(
+                    content = content,
+                    reasoning = reasoning,
+                    toolCalls = toolCalls,
+                    usage = usage ?: m.usage,
+                    error = error,
+                )
+            }
+        }
+
+        override suspend fun onToolResult(
+            call: ToolCallItem,
+            argsJson: String,
+            result: String,
+            ok: Boolean,
+            durationMs: Long,
+        ): ChatMessage {
+            val toolMsg = ChatMessage(
+                role = Role.TOOL,
+                content = result,
+                toolCallId = call.id,
+                toolName = call.name,
+                toolArgs = argsJson,
+                toolOk = ok,
+                model = selectedModel,
+            )
+            appendMessage(convId, toolMsg, persist = true)
+            return toolMsg
+        }
+
+        override suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean {
+            val approval = PendingToolApproval(
+                id = newId("appr"),
+                toolName = tool.name,
+                description = tool.description,
+                args = args.toString(),
+                deferred = CompletableDeferred(),
+            )
+            pendingApproval = approval
+            return try {
+                approval.deferred.await()
+            } finally {
+                if (pendingApproval?.id == approval.id) pendingApproval = null
+            }
+        }
     }
 
     fun retryLast() {
@@ -337,6 +526,7 @@ class AppController(private val scope: CoroutineScope) {
         (pluginManager.kernel.root.get("ui.pages") as? PageRegistry)?.adminTabs ?: emptyList()
 
     init {
+        syncWorkspace(config)
         // 内核状态变化（插件启停/重载/配置更新/服务上下线）时刷新界面
         pluginManager.onChanged = {
             ticker++

@@ -7,6 +7,8 @@ data class ToolDef(
     val name: String,
     val description: String,
     val parameters: JsonObject,
+    /** 为 true 时每次执行前都需要用户在对话界面确认（写文件、执行命令等有副作用的工具） */
+    val requiresApproval: Boolean = false,
     val handler: (JsonObject) -> String,
 )
 

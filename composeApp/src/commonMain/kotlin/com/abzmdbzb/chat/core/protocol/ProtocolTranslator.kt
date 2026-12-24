@@ -28,6 +28,23 @@ data class ChatDelta(
     val reasoning: String = "",
     val finishReason: String? = null,
     val usage: UsageInfo? = null,
+    /** 工具调用增量：OpenAI/Anthropic 按 index 分片返回，Gemini/Ollama 一次性返回完整调用 */
+    val toolCalls: List<ToolCallDelta> = emptyList(),
+)
+
+/** 工具调用增量：id/name/arguments 都可能分片到达，由调用方按 index 累积拼接。 */
+data class ToolCallDelta(
+    val index: Int,
+    val id: String = "",
+    val name: String = "",
+    val arguments: String = "",
+)
+
+/** 发送给模型的工具声明（JSON Schema 描述参数）。 */
+data class ToolSpec(
+    val name: String,
+    val description: String,
+    val parameters: JsonObject,
 )
 
 data class BuiltRequest(
@@ -53,6 +70,8 @@ class StreamParseState {
     var sawDone: Boolean = false
     var finished: Boolean = false
     var anthropicInputTokens: Int = 0
+    /** Gemini / Ollama 的工具调用没有 index 字段，用自增序号区分 */
+    var toolSeq: Int = 0
 }
 
 /**
@@ -78,6 +97,7 @@ object ProtocolTranslator {
         stream: Boolean = true,
         systemPrompt: String = "",
         temperature: Float? = null,
+        tools: List<ToolSpec> = emptyList(),
     ): BuiltRequest {
         val system = buildString {
             if (systemPrompt.isNotBlank()) append(systemPrompt.trim())
@@ -99,6 +119,23 @@ object ProtocolTranslator {
                         addJsonObject {
                             put("role", m.role.openAiName())
                             put("content", m.content)
+                            if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                                putJsonArray("tool_calls") {
+                                    m.toolCalls.forEach { tc ->
+                                        addJsonObject {
+                                            put("id", tc.id)
+                                            put("type", "function")
+                                            putJsonObject("function") {
+                                                put("name", tc.name)
+                                                put("arguments", tc.arguments.ifBlank { "{}" })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (m.role == Role.TOOL) {
+                                put("tool_call_id", m.toolCallId)
+                            }
                         }
                     }
                 }
@@ -107,6 +144,20 @@ object ProtocolTranslator {
                     put("messages", arr)
                     put("stream", stream)
                     if (temperature != null) put("temperature", temperature)
+                    if (tools.isNotEmpty()) {
+                        putJsonArray("tools") {
+                            tools.forEach { t ->
+                                addJsonObject {
+                                    put("type", "function")
+                                    putJsonObject("function") {
+                                        put("name", t.name)
+                                        put("description", t.description)
+                                        put("parameters", t.parameters)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }.toString()
                 BuiltRequest(
                     url = "${trimBase(provider)}/chat/completions",
@@ -120,11 +171,49 @@ object ProtocolTranslator {
 
             ProtocolType.ANTHROPIC -> {
                 val arr = buildJsonArray {
-                    chatMessages.forEach { m ->
+                    var i = 0
+                    while (i < chatMessages.size) {
+                        val m = chatMessages[i]
+                        if (m.role == Role.TOOL) {
+                            // 连续的 tool 结果合并为一条 user 消息的多个 tool_result 块
+                            addJsonObject {
+                                put("role", "user")
+                                putJsonArray("content") {
+                                    while (i < chatMessages.size && chatMessages[i].role == Role.TOOL) {
+                                        val tm = chatMessages[i]
+                                        addJsonObject {
+                                            put("type", "tool_result")
+                                            put("tool_use_id", tm.toolCallId)
+                                            put("content", tm.content)
+                                        }
+                                        i++
+                                    }
+                                }
+                            }
+                            continue
+                        }
                         addJsonObject {
                             put("role", if (m.role == Role.ASSISTANT) "assistant" else "user")
-                            put("content", m.content)
+                            if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                                putJsonArray("content") {
+                                    if (m.content.isNotBlank()) addJsonObject {
+                                        put("type", "text")
+                                        put("text", m.content)
+                                    }
+                                    m.toolCalls.forEach { tc ->
+                                        addJsonObject {
+                                            put("type", "tool_use")
+                                            put("id", tc.id)
+                                            put("name", tc.name)
+                                            put("input", parseArgsObject(tc.arguments))
+                                        }
+                                    }
+                                }
+                            } else {
+                                put("content", m.content)
+                            }
                         }
+                        i++
                     }
                 }
                 val body = buildJsonObject {
@@ -134,6 +223,17 @@ object ProtocolTranslator {
                     put("messages", arr)
                     put("stream", stream)
                     if (temperature != null) put("temperature", temperature)
+                    if (tools.isNotEmpty()) {
+                        putJsonArray("tools") {
+                            tools.forEach { t ->
+                                addJsonObject {
+                                    put("name", t.name)
+                                    put("description", t.description)
+                                    put("input_schema", t.parameters)
+                                }
+                            }
+                        }
+                    }
                 }.toString()
                 val base = trimBase(provider)
                 val url = if (base.endsWith("/v1")) "$base/messages" else "$base/v1/messages"
@@ -151,10 +251,37 @@ object ProtocolTranslator {
             ProtocolType.GEMINI -> {
                 val contents = buildJsonArray {
                     chatMessages.forEach { m ->
-                        addJsonObject {
-                            put("role", if (m.role == Role.ASSISTANT) "model" else "user")
-                            putJsonArray("parts") {
-                                addJsonObject { put("text", m.content) }
+                        when (m.role) {
+                            Role.ASSISTANT -> addJsonObject {
+                                put("role", "model")
+                                putJsonArray("parts") {
+                                    if (m.content.isNotBlank()) addJsonObject { put("text", m.content) }
+                                    m.toolCalls.forEach { tc ->
+                                        addJsonObject {
+                                            putJsonObject("functionCall") {
+                                                put("name", tc.name)
+                                                put("args", parseArgsObject(tc.arguments))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Role.TOOL -> addJsonObject {
+                                put("role", "user")
+                                putJsonArray("parts") {
+                                    addJsonObject {
+                                        putJsonObject("functionResponse") {
+                                            put("name", m.toolName)
+                                            putJsonObject("response") { put("result", m.content) }
+                                        }
+                                    }
+                                }
+                            }
+                            else -> addJsonObject {
+                                put("role", "user")
+                                putJsonArray("parts") {
+                                    addJsonObject { put("text", m.content) }
+                                }
                             }
                         }
                     }
@@ -168,6 +295,21 @@ object ProtocolTranslator {
                     put("contents", contents)
                     if (temperature != null) {
                         putJsonObject("generationConfig") { put("temperature", temperature) }
+                    }
+                    if (tools.isNotEmpty()) {
+                        putJsonArray("tools") {
+                            addJsonObject {
+                                putJsonArray("functionDeclarations") {
+                                    tools.forEach { t ->
+                                        addJsonObject {
+                                            put("name", t.name)
+                                            put("description", t.description)
+                                            put("parameters", t.parameters)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }.toString()
                 val base = trimBase(provider).removeSuffix("/v1beta")
@@ -193,6 +335,21 @@ object ProtocolTranslator {
                         addJsonObject {
                             put("role", m.role.openAiName())
                             put("content", m.content)
+                            if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                                putJsonArray("tool_calls") {
+                                    m.toolCalls.forEach { tc ->
+                                        addJsonObject {
+                                            putJsonObject("function") {
+                                                put("name", tc.name)
+                                                put("arguments", parseArgsObject(tc.arguments))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (m.role == Role.TOOL && m.toolName.isNotBlank()) {
+                                put("tool_name", m.toolName)
+                            }
                         }
                     }
                 }
@@ -202,6 +359,20 @@ object ProtocolTranslator {
                     put("stream", stream)
                     if (temperature != null) {
                         putJsonObject("options") { put("temperature", temperature) }
+                    }
+                    if (tools.isNotEmpty()) {
+                        putJsonArray("tools") {
+                            tools.forEach { t ->
+                                addJsonObject {
+                                    put("type", "function")
+                                    putJsonObject("function") {
+                                        put("name", t.name)
+                                        put("description", t.description)
+                                        put("parameters", t.parameters)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }.toString()
                 BuiltRequest(
@@ -248,8 +419,18 @@ object ProtocolTranslator {
         val reasoning = delta?.str("reasoning_content").takeIf { !it.isNullOrEmpty() } ?: delta?.str("reasoning") ?: ""
         val finish = choice.str("finish_reason").takeIf { it.isNotEmpty() }
         val usage = obj["usage"]?.let { it as? JsonObject }?.toUsage()
-        if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null) return emptyList()
-        return listOf(ChatDelta(content, reasoning, finish, usage))
+        val toolCalls = (delta?.get("tool_calls") as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val fn = o["function"] as? JsonObject
+            ToolCallDelta(
+                index = o.int("index"),
+                id = o.str("id"),
+                name = fn?.str("name") ?: "",
+                arguments = fn?.str("arguments") ?: "",
+            )
+        } ?: emptyList()
+        if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null && toolCalls.isEmpty()) return emptyList()
+        return listOf(ChatDelta(content, reasoning, finish, usage, toolCalls))
     }
 
     private fun parseAnthropicStreamLine(line: String, state: StreamParseState): List<ChatDelta> {
@@ -258,11 +439,37 @@ object ProtocolTranslator {
         val payload = line.removePrefix("data:").trim()
         val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return emptyList()
         return when (obj.str("type")) {
+            "content_block_start" -> {
+                val cb = obj["content_block"] as? JsonObject
+                if (cb?.str("type") == "tool_use") {
+                    listOf(
+                        ChatDelta(
+                            toolCalls = listOf(
+                                ToolCallDelta(
+                                    index = obj.int("index"),
+                                    id = cb.str("id"),
+                                    name = cb.str("name"),
+                                )
+                            )
+                        )
+                    )
+                } else emptyList()
+            }
             "content_block_delta" -> {
                 val delta = obj["delta"]?.let { it as? JsonObject } ?: return emptyList()
                 when (delta.str("type")) {
                     "text_delta" -> listOf(ChatDelta(content = delta.str("text")))
                     "thinking_delta" -> listOf(ChatDelta(reasoning = delta.str("thinking")))
+                    "input_json_delta" -> listOf(
+                        ChatDelta(
+                            toolCalls = listOf(
+                                ToolCallDelta(
+                                    index = obj.int("index"),
+                                    arguments = delta.str("partial_json"),
+                                )
+                            )
+                        )
+                    )
                     else -> emptyList()
                 }
             }
@@ -311,6 +518,7 @@ object ProtocolTranslator {
         val parts = cand["content"]?.let { it as? JsonObject }?.get("parts")?.let { it as? JsonArray } ?: emptyList()
         val content = StringBuilder()
         val reasoning = StringBuilder()
+        val toolDeltas = ArrayList<ToolCallDelta>()
         parts.forEach { p ->
             val po = p as? JsonObject ?: return@forEach
             val text = po.str("text")
@@ -320,6 +528,18 @@ object ProtocolTranslator {
                 } else {
                     content.append(text)
                 }
+            }
+            val fc = po["functionCall"] as? JsonObject
+            if (fc != null) {
+                val idx = state.toolSeq++
+                toolDeltas.add(
+                    ToolCallDelta(
+                        index = idx,
+                        id = "call_$idx",
+                        name = fc.str("name"),
+                        arguments = fc["args"]?.toString() ?: "{}",
+                    )
+                )
             }
         }
         val finish = when (val raw = cand.str("finishReason")) {
@@ -331,8 +551,8 @@ object ProtocolTranslator {
         val usage = obj["usageMetadata"]?.let { it as? JsonObject }?.let {
             UsageInfo(it.int("promptTokenCount"), it.int("candidatesTokenCount"), it.int("totalTokenCount"))
         }
-        if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null) return emptyList()
-        return listOf(ChatDelta(content.toString(), reasoning.toString(), finish, usage))
+        if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null && toolDeltas.isEmpty()) return emptyList()
+        return listOf(ChatDelta(content.toString(), reasoning.toString(), finish, usage, toolDeltas))
     }
 
     private fun parseOllamaStreamLine(line: String, state: StreamParseState): List<ChatDelta> {
@@ -342,6 +562,16 @@ object ProtocolTranslator {
         val msg = obj["message"]?.let { it as? JsonObject }
         val content = msg?.str("content") ?: ""
         val thinking = msg?.str("thinking") ?: ""
+        val toolDeltas = (msg?.get("tool_calls") as? JsonArray)?.mapNotNull { el ->
+            val fn = (el as? JsonObject)?.get("function") as? JsonObject ?: return@mapNotNull null
+            val idx = state.toolSeq++
+            ToolCallDelta(
+                index = idx,
+                id = "call_$idx",
+                name = fn.str("name"),
+                arguments = fn["arguments"]?.toString() ?: "{}",
+            )
+        } ?: emptyList()
         val done = obj["done"]?.let { (it as? JsonPrimitive)?.booleanOrNull } ?: false
         if (done) {
             state.sawDone = true
@@ -352,8 +582,8 @@ object ProtocolTranslator {
             val e = obj.int("eval_count")
             UsageInfo(p, e, p + e)
         } else null
-        if (content.isEmpty() && thinking.isEmpty() && !done) return emptyList()
-        return listOf(ChatDelta(content, thinking, if (done) "stop" else null, usage))
+        if (content.isEmpty() && thinking.isEmpty() && !done && toolDeltas.isEmpty()) return emptyList()
+        return listOf(ChatDelta(content, thinking, if (done) "stop" else null, usage, toolDeltas))
     }
 
     // ------------------------------------------------------------------
@@ -533,6 +763,14 @@ private fun Role.openAiName(): String = when (this) {
     Role.SYSTEM -> "system"
     Role.USER -> "user"
     Role.ASSISTANT -> "assistant"
+    Role.TOOL -> "tool"
+}
+
+/** 把工具调用参数字符串解析为 JsonObject；不是合法对象时退回空对象，避免构造请求时崩溃。 */
+private fun parseArgsObject(raw: String): JsonObject {
+    val t = raw.trim()
+    if (t.isEmpty()) return JsonObject(emptyMap())
+    return runCatching { Json.parseToJsonElement(t) as? JsonObject }.getOrNull() ?: JsonObject(emptyMap())
 }
 
 private fun JsonObject.str(key: String): String =

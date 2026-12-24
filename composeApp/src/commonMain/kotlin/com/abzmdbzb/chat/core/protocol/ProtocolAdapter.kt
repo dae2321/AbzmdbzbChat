@@ -18,6 +18,7 @@ interface ProtocolAdapter {
         stream: Boolean = true,
         systemPrompt: String = "",
         temperature: Float? = null,
+        tools: List<ToolSpec> = emptyList(),
     ): BuiltRequest
 
     fun parseStreamLine(protocol: ProtocolType, rawLine: String, state: StreamParseState): List<ChatDelta>
@@ -42,8 +43,9 @@ object DefaultProtocolAdapter : ProtocolAdapter {
         stream: Boolean,
         systemPrompt: String,
         temperature: Float?,
+        tools: List<ToolSpec>,
     ): BuiltRequest = ProtocolTranslator.buildChatRequest(
-        provider, key, model, messages, stream, systemPrompt, temperature,
+        provider, key, model, messages, stream, systemPrompt, temperature, tools,
     )
 
     override fun parseStreamLine(protocol: ProtocolType, rawLine: String, state: StreamParseState): List<ChatDelta> =

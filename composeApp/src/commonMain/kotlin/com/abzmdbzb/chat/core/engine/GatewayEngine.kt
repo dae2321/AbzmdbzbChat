@@ -13,6 +13,7 @@ import com.abzmdbzb.chat.core.protocol.DefaultProtocolAdapter
 import com.abzmdbzb.chat.core.protocol.ProtocolAdapter
 import com.abzmdbzb.chat.core.protocol.ProtocolException
 import com.abzmdbzb.chat.core.protocol.StreamParseState
+import com.abzmdbzb.chat.core.protocol.ToolSpec
 import com.abzmdbzb.chat.core.scheduler.BucketKey
 import com.abzmdbzb.chat.core.scheduler.KeyRef
 import com.abzmdbzb.chat.core.scheduler.SurgeScheduler
@@ -20,6 +21,7 @@ import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.stream.ResumeBufferRegistry
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Role
+import com.abzmdbzb.chat.model.ToolCallItem
 import com.abzmdbzb.chat.model.UsageInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -45,6 +47,8 @@ data class ChatResult(
     val attempts: Int = 0,
     val resumes: Int = 0,
     val elapsedMs: Long = 0,
+    /** 模型请求调用的工具（流式分片已按 index 累积拼装完成） */
+    val toolCalls: List<ToolCallItem> = emptyList(),
 )
 
 /**
@@ -127,6 +131,7 @@ class GatewayEngine(
         messages: List<ChatMessage>,
         systemPrompt: String = "",
         temperature: Float? = null,
+        tools: List<ToolSpec> = emptyList(),
         onDelta: suspend (ChatDelta) -> Unit = {},
     ): ChatResult = mutex.withLock {
         val started = nowMillis()
@@ -148,6 +153,7 @@ class GatewayEngine(
         val tried = LinkedHashSet<BucketKey>()
         val content = StringBuilder()
         val reasoning = StringBuilder()
+        val toolAcc = sortedMapOf<Int, ToolCallAccumulator>()
         var usage: UsageInfo? = null
         var finish: String? = null
         var lastError: String? = null
@@ -191,6 +197,7 @@ class GatewayEngine(
                     stream = true,
                     systemPrompt = sys,
                     temperature = temperature,
+                    tools = tools,
                 )
                 val state = StreamParseState()
                 transport.stream(
@@ -210,10 +217,16 @@ class GatewayEngine(
                         if (d.reasoning.isNotEmpty()) reasoning.append(d.reasoning)
                         if (d.usage != null) usage = d.usage
                         if (d.finishReason != null) finish = d.finishReason
+                        for (td in d.toolCalls) {
+                            val acc = toolAcc.getOrPut(td.index) { ToolCallAccumulator() }
+                            if (td.id.isNotEmpty()) acc.id = td.id
+                            if (td.name.isNotEmpty()) acc.name.append(td.name)
+                            if (td.arguments.isNotEmpty()) acc.arguments.append(td.arguments)
+                        }
                         onDelta(d)
                     }
                 }
-                val empty = content.isEmpty() && reasoning.isEmpty() && finish == null
+                val empty = content.isEmpty() && reasoning.isEmpty() && finish == null && toolAcc.isEmpty()
                 if (empty) throw ProtocolException("上游返回空响应")
                 val rt = (nowMillis() - attemptStart) / 1000.0
                 scheduler.recordResponse(selected.providerId, selected.keyId, model, success = true, rtSeconds = rt, statusCode = 200)
@@ -251,6 +264,7 @@ class GatewayEngine(
                         "流中断，已收 ${content.length} 字，启动流式续传 #$resumes",
                     )
                     workMessages = buildResumeMessages(messages, content.toString())
+                    toolAcc.clear()
                     tried.clear()
                     continue
                 }
@@ -275,7 +289,22 @@ class GatewayEngine(
             attempts = attempts,
             resumes = resumes,
             elapsedMs = nowMillis() - started,
+            toolCalls = if (success) {
+                toolAcc.map { (index, acc) ->
+                    ToolCallItem(
+                        id = acc.id.ifBlank { "call_$index" },
+                        name = acc.name.toString().trim(),
+                        arguments = acc.arguments.toString().ifBlank { "{}" },
+                    )
+                }.filter { it.name.isNotEmpty() }
+            } else emptyList(),
         )
+    }
+
+    private class ToolCallAccumulator {
+        var id: String = ""
+        val name = StringBuilder()
+        val arguments = StringBuilder()
     }
 
     private fun buildResumeMessages(original: List<ChatMessage>, partial: String): List<ChatMessage> {

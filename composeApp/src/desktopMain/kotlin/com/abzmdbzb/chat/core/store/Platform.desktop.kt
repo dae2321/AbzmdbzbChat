@@ -8,6 +8,11 @@ actual fun platformDataDir(): String {
     return dir.absolutePath
 }
 
+actual fun defaultWorkspaceDir(): String {
+    val dir = File(System.getProperty("user.home"))
+    return dir.absolutePath
+}
+
 actual fun nowMillis(): Long = System.currentTimeMillis()
 
 actual fun readTextFile(path: String): String? {

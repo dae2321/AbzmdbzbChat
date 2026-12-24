@@ -6,8 +6,16 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 enum class Role {
-    SYSTEM, USER, ASSISTANT
+    SYSTEM, USER, ASSISTANT, TOOL
 }
+
+/** 一次工具调用的完整信息（由模型返回，id 用于关联工具结果）。 */
+@Serializable
+data class ToolCallItem(
+    val id: String = "",
+    val name: String = "",
+    val arguments: String = "{}",
+)
 
 @Serializable
 data class UsageInfo(
@@ -26,6 +34,13 @@ data class ChatMessage(
     val createdAt: Long = nowMillis(),
     val error: String? = null,
     val usage: UsageInfo? = null,
+    /** 助手消息：本轮模型发起的工具调用列表 */
+    val toolCalls: List<ToolCallItem> = emptyList(),
+    /** 工具消息：关联的调用 id、工具名、参数 JSON 与执行是否成功 */
+    val toolCallId: String = "",
+    val toolName: String = "",
+    val toolArgs: String = "",
+    val toolOk: Boolean = true,
 )
 
 @Serializable

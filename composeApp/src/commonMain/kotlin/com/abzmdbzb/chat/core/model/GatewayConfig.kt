@@ -41,6 +41,10 @@ data class AppSettings(
     val streamResumeEnabled: Boolean = true,
     val maxRetries: Int = 6,
     val systemPrompt: String = "",
+    /** Agent 模式：允许模型调用工具（多步循环）；桌面端提供文件、命令、网页工具 */
+    val agentEnabled: Boolean = true,
+    /** Agent 工作目录（相对路径基于此解析）；留空使用平台默认目录 */
+    val workspaceDir: String = "",
 )
 
 @Serializable

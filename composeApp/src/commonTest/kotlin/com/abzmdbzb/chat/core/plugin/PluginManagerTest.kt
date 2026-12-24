@@ -41,7 +41,9 @@ class PluginManagerTest {
                 assertTrue(expected in services, "缺少服务 $expected")
             }
             val tools = manager.toolRegistry!!.list().map { it.name }
-            assertEquals(listOf("current_time", "calculator"), tools)
+            val expectedTools = com.abzmdbzb.chat.core.tools.BuiltinTools.all.map { it.name } +
+                com.abzmdbzb.chat.core.tools.platformToolDefs { "" }.map { it.name }
+            assertEquals(expectedTools, tools)
 
             val pages = (manager.kernel.root.get("ui.pages") as PageRegistry).rootPages.map { it.id }
             assertEquals(listOf("chat", "admin"), pages)
@@ -78,12 +80,14 @@ class PluginManagerTest {
         val (store, path) = tempStore()
         try {
             val manager = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
-            assertEquals(2, manager.toolRegistry!!.list().size)
+            val expectedCount = com.abzmdbzb.chat.core.tools.BuiltinTools.all.size +
+                com.abzmdbzb.chat.core.tools.platformToolDefs { "" }.size
+            assertEquals(expectedCount, manager.toolRegistry!!.list().size)
             manager.setEnabled("tools.builtin", false)
             assertEquals(0, manager.toolRegistry!!.list().size)
             assertEquals(FiberState.ACTIVE, manager.stateOf("core.tools"))
             manager.setEnabled("tools.builtin", true)
-            assertEquals(2, manager.toolRegistry!!.list().size)
+            assertEquals(expectedCount, manager.toolRegistry!!.list().size)
         } finally {
             deleteFile(path)
         }
