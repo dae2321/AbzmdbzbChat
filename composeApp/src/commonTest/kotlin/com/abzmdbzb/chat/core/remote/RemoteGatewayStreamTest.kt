@@ -224,4 +224,86 @@ class RemoteGatewayStreamTest {
         assertEquals(3, sent.size)
         assertEquals(1, sent.count { it.url.endsWith("/api/chat") })
     }
+
+    private val firstWithToken = first.dropLast(1) + ""","resumeKey":"replay-token"}"""
+
+    private class ScriptedReplayTransport(
+        private val onCall: (index: Int, isReplay: Boolean) -> List<String>,
+    ) : HttpTransport {
+        var calls = 0
+        val afterSeqs = mutableListOf<Int>()
+        override fun stream(request: HttpRequest): Flow<String> = flow {
+            val isReplay = request.url.endsWith("/api/chat/replay")
+            val index = calls++
+            val requestId = Json.parseToJsonElement(request.body!!).jsonObject.getValue("requestId").jsonPrimitive.content
+            if (isReplay) {
+                afterSeqs += Json.parseToJsonElement(request.body).jsonObject.getValue("afterSeq").jsonPrimitive.content.toInt()
+            }
+            onCall(index, isReplay).forEach {
+                when (it) {
+                    "HTTP410" -> throw com.abzmdbzb.chat.core.net.HttpStatusException(410, "replay_unavailable")
+                    "RESET" -> throw java.io.IOException("stream was reset: INTERNAL_ERROR")
+                    else -> emit(it.replace("REQUEST", requestId))
+                }
+            }
+        }
+        override suspend fun execute(request: HttpRequest): HttpResult = error("no")
+    }
+
+    private suspend fun chatWithScript(transport: HttpTransport) =
+        RemoteGatewayClient(transport).chat(GatewayConfig(), "demo", history, onDelta = { seen += it.content })
+
+    @Test
+    fun replay410IsRetriedInsteadOfAbortingImmediately() = runTest {
+        sent.clear(); seen.clear()
+        val second = """{"type":"delta","content":"B","requestId":"REQUEST","attemptId":"a2","seq":2}"""
+        val done = """{"type":"done","content":"AB","success":true,"requestId":"REQUEST","attemptId":"a2","seq":3}"""
+        val t = ScriptedReplayTransport { _, isReplay ->
+            if (!isReplay) listOf(firstWithToken, "RESET")
+            else listOf(second, done)
+        }
+        val r = chatWithScript(t)
+        assertTrue(r.success, r.error)
+        assertEquals("AB", r.content)
+        assertEquals(2, t.calls)
+    }
+    @Test
+    fun replayCheckpointsPollUntilDoneWithoutConsumingResumeBudget() = runTest {
+        seen.clear()
+        val cp1 = """{"type":"replay_checkpoint","requestId":"REQUEST","seq":1}"""
+        val second = """{"type":"delta","content":"B","requestId":"REQUEST","attemptId":"a2","seq":2}"""
+        val cp2 = """{"type":"replay_checkpoint","requestId":"REQUEST","seq":2}"""
+        val done = """{"type":"done","content":"ABC","success":true,"requestId":"REQUEST","attemptId":"a2","seq":4}"""
+        val third = """{"type":"delta","content":"C","requestId":"REQUEST","attemptId":"a2","seq":3}"""
+        var replayRound = 0
+        val t = ScriptedReplayTransport { _, isReplay ->
+            if (!isReplay) listOf(firstWithToken, "RESET")
+            else when (replayRound++) {
+                0 -> listOf(cp1, cp2)
+                1 -> listOf(second, cp2)
+                2 -> listOf(third, done)
+                else -> error("unexpected extra replay call")
+            }
+        }
+        val r = chatWithScript(t)
+        assertTrue(r.success, r.error)
+        assertEquals("ABC", r.content)
+        assertEquals(listOf("A", "B", "C"), seen)
+        assertEquals(listOf(1, 1, 2), t.afterSeqs)
+        assertEquals(1, r.resumes, "checkpoints alone do not inflate resume count")
+    }
+
+    @Test
+    fun persistentReplay410StopsBoundedWithClearMessageAndKeepsContent() = runTest {
+        seen.clear()
+        val t = ScriptedReplayTransport { _, isReplay ->
+            if (!isReplay) listOf(firstWithToken, "RESET") else listOf("HTTP410")
+        }
+        val r = chatWithScript(t)
+        assertFalse(r.success)
+        assertEquals("A", r.content)
+        assertTrue(r.error!!.contains("缓存已失效") || r.error!!.contains("410"), r.error!!)
+        val replayCalls = t.calls - 1
+        assertTrue(replayCalls in 2..5, "bounded retry count, got $replayCalls")
+    }
 }

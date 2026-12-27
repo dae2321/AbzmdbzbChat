@@ -1051,4 +1051,20 @@ class AgentRuntimeTest {
         assertEquals(88, updates.usage?.totalTokens)
         assertEquals(("A" + "b".repeat(500) + "CD") to "R", frames.last())
     }
+
+    @Test
+    fun burstOutputIsPacedSmoothlyAndFlushesImmediatelyAtEnd() = kotlinx.coroutines.test.runTest {
+        val frames = mutableListOf<String>()
+        val updates = StreamingReply(paceMs = 120L) { content, _, _ -> frames += content }
+        updates.accept(com.abzmdbzb.chat.core.protocol.ChatDelta(content = "A"), 1_000L)
+        assertEquals("A", frames.last(), "first chunk shows immediately")
+        updates.accept(com.abzmdbzb.chat.core.protocol.ChatDelta(content = "B".repeat(120)), 1_005L)
+        // Still inside the pacing window: tail must not be published all at once
+        assertEquals("A", frames.last(), "burst tail held inside pacing window: ${frames.last().length}")
+        updates.advancePacing(1_050L)
+        val midLen = frames.last().length
+        assertTrue(midLen in 8..60, "paced partial reveal, got $midLen")
+        updates.flush()
+        assertEquals("A" + "B".repeat(120), frames.last(), "flush always publishes full verified tail")
+    }
 }

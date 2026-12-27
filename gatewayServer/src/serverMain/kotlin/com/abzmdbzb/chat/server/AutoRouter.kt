@@ -245,9 +245,18 @@ class GatewayAutoRouter(private val controller: ServerController) {
             else result.copy(model = AUTO_MODEL_ID)
         }
         if (mainPool.isNotEmpty()) {
+            val reserve = (eligible + fallback).filterNot { it in mainPool }
+            val effectiveHedgeDelayMs = when {
+                hedge != null -> (plan.hedgeSeconds * 1000).toLong()
+                reserve.isNotEmpty() && plan.raceEnabled && mainPool.size > 1 -> {
+                    // 纯文本 auto 没有工具亲和 pin 时：主批 3 秒无有效输出即并发补入后续候选，避免整批失败后才串行换批
+                    (maxOf(plan.hedgeSeconds, 3.0) * 1000).toLong()
+                }
+                else -> 0L
+            }
             val primary = runBatch(mainPool, config, request, onDelta, plan,
                 if (hedge == null) raceTimeoutSec else minOf(raceTimeoutSec, 30), fallbackAll.isNotEmpty(),
-                hedgeDelayMs = if (hedge == null) 0L else (plan.hedgeSeconds * 1000).toLong())
+                hedgeDelayMs = effectiveHedgeDelayMs, reserveCandidates = reserve, raceTimeoutCapMs = raceTimeoutSec * 1000L)
             if (primary.success || primary.content.isNotEmpty() || primary.reasoning.isNotEmpty()) {
                 return primary.copy(model = primary.model.ifBlank { mainPool.first() })
             }
@@ -340,12 +349,19 @@ class GatewayAutoRouter(private val controller: ServerController) {
         timeoutSec: Int,
         hasFallback: Boolean,
         hedgeDelayMs: Long = 0,
+        reserveCandidates: List<String> = emptyList(),
+        raceTimeoutCapMs: Long? = null,
     ): ChatResult {
         val remaining = kotlin.coroutines.coroutineContext[UpstreamAttempts]?.remainingAttempts?.invoke() ?: Int.MAX_VALUE
         val batch = AutoBatch(remaining, models.size, hasFallback && remaining > models.size)
         return withContext(batch) {
-            if (models.size > 1) race(models, config, request, onDelta, plan.raceTuning, timeoutSec, hedgeDelayMs)
-            else controller.executeModel(config, models.first(), request, onDelta = onDelta)
+            if (models.size > 1 || (hedgeDelayMs > 0L && reserveCandidates.isNotEmpty())) {
+                val effectiveModels = (models + reserveCandidates).distinct()
+                race(effectiveModels, config, request, onDelta, plan.raceTuning, timeoutSec, hedgeDelayMs,
+                    initialActiveCount = models.size, raceTimeoutCapMs = raceTimeoutCapMs)
+            } else if (models.size > 1) {
+                race(models, config, request, onDelta, plan.raceTuning, timeoutSec, hedgeDelayMs)
+            } else controller.executeModel(config, models.first(), request, onDelta = onDelta)
         }
     }
 
@@ -375,10 +391,12 @@ class GatewayAutoRouter(private val controller: ServerController) {
         timeoutSecOverride: Int? = null,
         hedgeDelayMs: Long = 0,
         window: RaceWindow? = null,
+        initialActiveCount: Int? = null,
+        raceTimeoutCapMs: Long? = null,
     ): ChatResult = coroutineScope {
         val raceStart = nowMillis()
         val timeoutSec = (timeoutSecOverride ?: controller.serverSettings.autoRaceTimeoutSec).coerceIn(5, 180)
-        val overallDeadline = raceStart + timeoutSec * 1000L
+        val overallDeadline = raceStart + (raceTimeoutCapMs?.takeIf { it > 0 } ?: (timeoutSec * 1000L))
         // 并发事件循环里不直接触碰调度器状态：启动前预取各候选的模型级实测首字 P90
         val ttfbP90 = models.associateWith { m ->
             runCatching { controller.engine.modelTtfbP90(m) }.getOrDefault(0.0)
@@ -426,29 +444,33 @@ class GatewayAutoRouter(private val controller: ServerController) {
         }
 
         fun active(i: Int): Boolean = started[i] && !completed[i] && !closed[i]
-        fun waitingForStandby() = window != null && window.standby >= 0 && !started[window.standby]
+        fun waitingForStandby() = (window?.standby ?: -1) >= 0 && !started[window!!.standby]
         fun fill(now: Long) {
-            if (window == null) return
-            if (waitingForStandby() && now < standbyAt && failed.none { it }) return
-            var capacity = minOf(window.width - models.indices.count(::active), remaining?.invoke() ?: n)
+            val extraPoolMode = initialActiveCount != null
+            if (window == null && !extraPoolMode) return
+            if (!extraPoolMode && waitingForStandby() && now < standbyAt && failed.none { it }) return
+            if (extraPoolMode && now < standbyAt && failed.none { it }) return
+            val widthLimit = if (extraPoolMode) n else window!!.width
+            var capacity = minOf(widthLimit - models.indices.count(::active), remaining?.invoke() ?: n)
             var amd = models.indices.count { active(it) && models[it].startsWith("amd/", true) }
+            val amdSlots = if (extraPoolMode) 0 else (window?.amdSlots ?: 0)
             fun startIfFree(i: Int) {
                 if (capacity <= 0 || started[i]) return
-                if (models[i].startsWith("amd/", true)) {
-                    if (window.amdSlots > 0 && amd >= window.amdSlots) return
+                if (!extraPoolMode && models[i].startsWith("amd/", true)) {
+                    if (amdSlots > 0 && amd >= amdSlots) return
                     amd++
                 }
                 start(i)
                 capacity--
             }
-            if (waitingForStandby()) startIfFree(window.standby)
+            if (!extraPoolMode && waitingForStandby()) startIfFree(window!!.standby)
             for (i in models.indices) {
                 if (capacity <= 0) break
                 startIfFree(i)
             }
         }
 
-        for (i in 0 until (window?.width ?: n)) {
+        for (i in 0 until minOf(n, initialActiveCount ?: window?.width ?: n)) {
             if (i != window?.held) start(i)
         }
         fun allFinished(): Boolean = models.indices.none(::active)
@@ -568,7 +590,7 @@ class GatewayAutoRouter(private val controller: ServerController) {
             }
             val endAt = when {
                 provisional >= 0 -> minOf(graceDeadline, overallDeadline)
-                waitingForStandby() && now < standbyAt -> minOf(standbyAt, overallDeadline)
+                (waitingForStandby() || (initialActiveCount != null && models.indices.any { !started[it] })) && now < standbyAt -> minOf(standbyAt, overallDeadline)
                 else -> overallDeadline
             }
             val waitMs = (endAt - now).coerceAtLeast(1L)

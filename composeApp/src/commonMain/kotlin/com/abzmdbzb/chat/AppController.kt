@@ -128,6 +128,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.io.encoding.Base64
@@ -2051,14 +2052,23 @@ fun archivedConversations(): List<Conversation> =
                     listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
                 )
                 generationStatus = "等待模型首段"
-                val updates = StreamingReply { content, reasoning, usage ->
-                    updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
-                        val elapsed = (nowMillis() - startedAt).coerceAtLeast(0L)
-                        m.copy(
-                            content = content, reasoning = reasoning, usage = usage ?: m.usage,
-                            firstDeltaMs = m.firstDeltaMs ?: elapsed.takeIf { content.isNotEmpty() || reasoning.isNotEmpty() },
-                            generationDurationMs = elapsed,
-                        )
+                val updates = StreamingReply(
+                    publish = { content, reasoning, usage ->
+                        updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
+                            val elapsed = (nowMillis() - startedAt).coerceAtLeast(0L)
+                            m.copy(
+                                content = content, reasoning = reasoning, usage = usage ?: m.usage,
+                                firstDeltaMs = m.firstDeltaMs ?: elapsed.takeIf { content.isNotEmpty() || reasoning.isNotEmpty() },
+                                generationDurationMs = elapsed,
+                            )
+                        }
+                    },
+                    paceMs = AgentRuntime.PACING_WINDOW_MS,
+                )
+                val ticker = scope.launch {
+                    while (isActive) {
+                        kotlinx.coroutines.delay(24L)
+                        if (updates.hasPendingReveal) updates.advancePacing(nowMillis())
                     }
                 }
                 val result = try {
@@ -2071,6 +2081,7 @@ fun archivedConversations(): List<Conversation> =
                         onDelta = { updates.accept(it) },
                     )
                 } finally {
+                    ticker.cancel()
                     updates.flush()
                 }
                 if (!result.success && queuedMessages.isNotEmpty()) queuePaused = true

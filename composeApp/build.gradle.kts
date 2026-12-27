@@ -66,8 +66,8 @@ android {
         applicationId = "com.abzmdbzb.chat"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = libs.versions.androidTargetSdk.get().toInt()
-        versionCode = 22
-        versionName = "1.6.0"
+        versionCode = 23
+        versionName = "1.6.1"
     }
 
     packaging {
@@ -100,7 +100,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "YunRuan"
-            packageVersion = "1.6.0"
+            packageVersion = "1.6.1"
             description = "YunRuan — 远程网关多模型桌面客户端"
             vendor = "YunRuan"
             windows {

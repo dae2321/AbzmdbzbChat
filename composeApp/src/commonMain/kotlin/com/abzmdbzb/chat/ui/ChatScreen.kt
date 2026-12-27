@@ -1435,9 +1435,15 @@ private fun GenerationParamControl(controller: AppController, compact: Boolean =
     val isAuto = modelKey == "auto"
     val spec = if (isAuto) null else info?.reasoning
     val gen = controller.config.settings.generationFor(modelKey)
-    val options = if (isAuto) emptyList() else ModelMetaFormat.thinkingOptions(spec)
+    val options = if (isAuto) listOf(
+        "auto" to "自动（均衡）",
+        "low" to "低 · 更快出字",
+        "medium" to "中 · 均衡",
+        "high" to "高 · 更深入",
+        "off" to "关闭思考",
+    ) else ModelMetaFormat.thinkingOptions(spec)
     val label = when {
-        isAuto -> "自动"
+        isAuto -> if (gen.reasoningEffort.isBlank() || gen.reasoningEffort == "auto") "自动" else ModelMetaFormat.thinkingLabel(null, gen.reasoningEffort)
         spec != null && (!spec.supported || spec.style == "none") -> "不支持"
         spec != null && (spec.style == "always" || (spec.style == "switch" && !spec.canDisable)) -> "常开"
         else -> ModelMetaFormat.thinkingLabel(spec, gen.reasoningEffort)
@@ -1445,7 +1451,7 @@ private fun GenerationParamControl(controller: AppController, compact: Boolean =
     val normalizedSelected = when {
         gen.reasoningEffort.isBlank() || gen.reasoningEffort == "auto" -> "auto"
         gen.reasoningEffort == "none" || gen.reasoningEffort == "off" -> "off"
-        spec?.style == "switch" -> "high"
+        !isAuto && spec?.style == "switch" -> "high"
         else -> gen.reasoningEffort
     }
     val interaction = remember { MutableInteractionSource() }
@@ -1970,7 +1976,7 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
     // 回复不再带重复的头像与品牌名，直接以正文列呈现；模型、速度、耗时与用量信息收进底部元信息行。
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (msg.reasoning.isNotBlank()) {
-            ReasoningPanel(msg.reasoning, thinking = generating && msg.content.isBlank())
+            ReasoningPanel(msg.reasoning, thinking = generating && msg.content.isBlank(), startedAtMs = msg.generationStartedAtMs)
         }
         if (msg.mediaMode.isNotBlank()) {
             if (msg.media.isNotEmpty()) {
@@ -1988,7 +1994,7 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
             }
         }
         if (msg.content.isNotBlank()) {
-            MarkdownContent(msg.content)
+            MarkdownContent(msg.content, cacheKey = msg.id)
         } else if (generating && msg.error == null && msg.mediaMode.isBlank()) {
             val phase = when {
                 controller.stopping -> "正在停止"
@@ -2520,6 +2526,7 @@ private fun MobileInputActions(controller: AppController, picker: AttachmentPick
         IconButton(onClick = picker.camera, modifier = Modifier.size(42.dp)) {
             Icon(AppIcons.Camera, "拍照提问", Modifier.size(21.dp))
         }
+        GenerationParamControl(controller, compact = true)
         IconButton(onClick = { controller.updateSettings(settings.copy(webSearchEnabled = !settings.webSearchEnabled)) },
             modifier = Modifier.size(42.dp).background(if (settings.webSearchEnabled) colors.primaryContainer else Color.Transparent, CircleShape)) {
             Icon(AppIcons.Globe, if (settings.webSearchEnabled) "关闭联网搜索" else "开启联网搜索", Modifier.size(21.dp),

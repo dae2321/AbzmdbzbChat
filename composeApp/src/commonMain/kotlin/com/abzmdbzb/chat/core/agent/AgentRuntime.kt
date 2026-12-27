@@ -34,6 +34,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -42,14 +45,20 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
 internal class StreamingReply(
+    /** >0 时开启展示平滑：成批到达的分片在不超过该窗口内匀速展示，避免整段一次性砸到屏幕。 */
+    private val paceMs: Long = 0L,
     private val publish: suspend (String, String, UsageInfo?) -> Unit,
 ) {
     private val content = StringBuilder()
     private val reasoning = StringBuilder()
     private var lastFlush = 0L
     private var pending = false
+    private var shownContent = 0
+    private var shownReasoning = 0
     var usage: UsageInfo? = null
         private set
+
+    val hasPendingReveal: Boolean get() = shownContent < content.length || shownReasoning < reasoning.length
 
     suspend fun accept(delta: ChatDelta, now: Long = nowMillis()) {
         val firstText = content.isEmpty() && delta.content.isNotEmpty()
@@ -58,16 +67,66 @@ internal class StreamingReply(
         if (delta.reasoning.isNotEmpty()) reasoning.append(delta.reasoning)
         usage = delta.usage ?: usage
         pending = pending || delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.usage != null
-        if (firstText || firstReasoning || now - lastFlush >= 32L || now < lastFlush || delta.finishReason != null) {
+        if (paceMs <= 0L) {
+            if (firstText || firstReasoning || now - lastFlush >= 32L || now < lastFlush || delta.finishReason != null) {
+                flush(now)
+            }
+            return
+        }
+        // 平滑模式：首段正文立即亮相；其余按 24ms 步进匀速揭示，突发积压最多 160ms 追平
+        if (firstText || firstReasoning) {
+            shownContent = minOf(content.length, if (delta.content.isNotEmpty()) minOf(content.length, 12) else shownContent)
+            shownReasoning = if (delta.reasoning.isNotEmpty()) minOf(reasoning.length, 12) else shownReasoning
+            if (delta.content.isEmpty()) shownContent = 0
             lastFlush = now
+            emitRevealed()
+            return
+        }
+        if (delta.finishReason != null) {
             flush()
+            return
+        }
+        if (now - lastFlush >= 24L || now < lastFlush) {
+            revealSlice(now)
         }
     }
 
-    suspend fun flush() {
+    /** 由外部定时器驱动的推进步：把缓存里尚未展示的部分切出下一小片。 */
+    suspend fun advancePacing(now: Long = nowMillis()) {
+        if (paceMs <= 0L || !hasPendingReveal) return
+        if (now - lastFlush >= 24L || now < lastFlush) revealSlice(now)
+    }
+
+    private suspend fun revealSlice(now: Long) {
+        val cRem = content.length - shownContent
+        val rRem = reasoning.length - shownReasoning
+        if (cRem <= 0 && rRem <= 0) return
+        val steps = (paceMs.coerceAtLeast(48L) / 24L).toInt().coerceIn(2, 8)
+        val cStep = maxOf(2, (cRem + steps - 1) / steps)
+        val rStep = maxOf(2, (rRem + steps - 1) / steps)
+        shownContent = minOf(content.length, shownContent + cStep)
+        shownReasoning = minOf(reasoning.length, shownReasoning + rStep)
+        lastFlush = now
+        pending = true
+        emitRevealed()
+    }
+
+    private suspend fun emitRevealed() {
         if (!pending) return
         pending = false
-        publish(content.toString(), reasoning.toString(), usage)
+        publish(content.substring(0, shownContent), reasoning.substring(0, shownReasoning), usage)
+    }
+
+    suspend fun flush(now: Long = nowMillis()) {
+        if (!pending && shownContent == content.length && shownReasoning == reasoning.length) {
+            lastFlush = now
+            return
+        }
+        shownContent = content.length
+        shownReasoning = reasoning.length
+        pending = true
+        lastFlush = now
+        emitRevealed()
     }
 }
 
@@ -232,10 +291,18 @@ class AgentRuntime(
             }
 
             val assistantId = session.onAssistantStart(displayModel)
-            val updates = StreamingReply { content, reasoning, usage ->
-                session.onAssistantDelta(assistantId, content, reasoning, usage)
-            }
+            val updates = StreamingReply(
+                publish = { content, reasoning, usage -> session.onAssistantDelta(assistantId, content, reasoning, usage) },
+                paceMs = PACING_WINDOW_MS,
+            )
             val request = ChatRequestContext(newId("req"), goalId, assistantId, preferredModel)
+            val pacerScope = kotlinx.coroutines.CoroutineScope(kotlin.coroutines.coroutineContext)
+            val ticker = pacerScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                while (isActive) {
+                    delay(24L)
+                    if (updates.hasPendingReveal) updates.advancePacing(nowMillis())
+                }
+            }
             val result = try {
                 withContext(request) {
                     engine.chat(
@@ -249,6 +316,7 @@ class AgentRuntime(
                     )
                 }
             } finally {
+                ticker.cancel()
                 updates.flush()
             }
             if (result.success && result.model.isNotBlank()) preferredModel = result.model
@@ -535,6 +603,8 @@ class AgentRuntime(
     companion object {
         const val MAX_STEPS = 40
         const val CONTEXT_BUDGET_CHARS = 120_000
+        /** 展示平滑窗口（毫秒）：突发分片在该窗口内分多帧匀速揭示。 */
+        const val PACING_WINDOW_MS = 120L
         private const val MAX_TOOL_RESULT = 16_000
 
         fun buildSystemPrompt(

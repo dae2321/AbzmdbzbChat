@@ -106,11 +106,13 @@ data class ServerHttpSettings(
     // ---- Auto 智能路由 ----
     val autoRouteEnabled: Boolean = true,
     val autoRaceCandidates: Int = 3,
-    val autoRaceTimeoutSec: Int = 55,
+    val autoRaceTimeoutSec: Int = 70,
     val maxConcurrentChats: Int = 4,
     val maxRequestBytes: Int = 8 * 1024 * 1024,
     val maxUpstreamAttempts: Int = 6,
     val requestTimeoutSec: Int = 240,
+    /** 单次上游等待首段有效输出的超时（秒），0 表示回退默认 30 秒；慢推理上游可调高。 */
+    val firstOutputTimeoutSec: Int = 40,
 )
 
 private val serverJson = Json {
@@ -302,7 +304,7 @@ class ServerController(
         val context = ChatRequestContext(requestId, runId, stepId, canonicalModel(preferredModel))
         val width = if (serverSettings.autoRouteEnabled) minOf(limit, serverSettings.autoRaceCandidates.coerceIn(1, 6)) else 1
         val attempts = UpstreamAttempts(
-            firstOutputTimeoutMs = 30_000L,
+            firstOutputTimeoutMs = serverSettings.firstOutputTimeoutSec.takeIf { it > 0 }?.times(1000L)?.coerceIn(5_000L, 300_000L) ?: 30_000L,
             remainingAttempts = { (limit - count.get()).coerceAtLeast(0) },
             concurrency = serverSettings.maxConcurrentChats.coerceIn(1, 16) * width,
         ) {
@@ -624,6 +626,7 @@ class ServerController(
             maxRequestBytes = next.maxRequestBytes.coerceIn(1024, 32 * 1024 * 1024),
             maxUpstreamAttempts = next.maxUpstreamAttempts.coerceIn(1, 16),
             requestTimeoutSec = next.requestTimeoutSec.coerceIn(1, 900),
+            firstOutputTimeoutSec = next.firstOutputTimeoutSec.coerceIn(5, 300),
             notifyEmail = next.notifyEmail.trim(),
             smtpHost = next.smtpHost.trim(),
             smtpUser = next.smtpUser.trim(),
@@ -732,6 +735,23 @@ internal class GatewayDiagnostics(dataDir: String) {
             if (first != null) put("firstMs", first)
             put("lastMs", last)
             put("elapsedMs", elapsed)
+        }
+        runCatching {
+            if (log.length() > 2_000_000L) java.nio.file.Files.move(
+                log.toPath(), File(log.parentFile, "requests.log.1").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+            log.appendText("$entry\n")
+        }
+    }
+
+    @Synchronized
+    fun recordReplay(requestId: String, result: String, afterSeq: Int) {
+        val entry = buildJsonObject {
+            put("at", nowMillis())
+            put("requestId", requestId.take(64))
+            put("kind", "replay")
+            put("result", result)
+            put("afterSeq", afterSeq)
         }
         runCatching {
             if (log.length() > 2_000_000L) java.nio.file.Files.move(

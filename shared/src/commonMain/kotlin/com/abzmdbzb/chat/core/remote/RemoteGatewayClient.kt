@@ -423,39 +423,68 @@ class RemoteGatewayClient(
         var sequence = 0
         var lastLine = ""
         var finish: String? = null
+        var streamStartedOriginalHint = false
         var legacy = false
         var attemptId = ""
         var resumes = 0
         val progress = kotlin.coroutines.coroutineContext[StreamProgress]
         progress?.report(StreamPhase.CONNECTING)
-        suspend fun collectEvents(path: String, payload: String) {
+        fun nowMillisSafe(): Long = com.abzmdbzb.chat.core.store.nowMillis()
+        data class RoundOutcome(
+            var sawCheckpoint: Boolean = false,
+            var receivedDelta: Boolean = false,
+            var httpStatus: Int? = null,
+            var networkError: String? = null,
+        )
+        suspend fun collectEvents(path: String, payload: String, replay: Boolean = false): RoundOutcome {
             var streamStarted = false
+            var outcome = RoundOutcome()
+            val headersMap = headers(settings.gatewayToken) + if (replay) mapOf("X-Replay-Wait-Ms" to "3000") else emptyMap()
             transport.stream(HttpRequest(
-                url = "$url$path", method = "POST", headers = headers(settings.gatewayToken), body = payload,
+                url = "$url$path", method = "POST", headers = headersMap, body = payload,
                 readTimeoutMs = when {
-                resumes > 0 -> 10_000
+                replay -> 10_000
                 serviceDefaults && settings.streamResumeEnabled -> 20_000
                 else -> 300_000
             },
             gatewayStream = true,
             )).catch { e ->
-                if (e !is Exception || e is CancellationException || e is IllegalArgumentException ||
-                    e is IllegalStateException || e is HttpStatusException) throw e
-                if (done == null) {
-                    if (resumes >= 2 || legacy || !settings.streamResumeEnabled || resumeKey.isBlank()) throw e
-                    val message = e.message.orEmpty()
-                    if (!streamStarted && !message.contains("reset", true) &&
-                        !message.contains("unexpected end of stream", true) &&
-                        !message.contains("timeout", true) && !message.contains("timed out", true)) throw e
+                if (!replay) {
+                    // 非续传流：严格保持原有重试/重抛契约（OFFLINE/HTTP 直接抛；reset/timeout 进入外层续传）
+                    if (e !is Exception || e is CancellationException || e is IllegalArgumentException ||
+                        e is IllegalStateException || e is HttpStatusException) throw e
+                    if (done == null) {
+                        if (resumes >= 2 || legacy || !settings.streamResumeEnabled || resumeKey.isBlank()) throw e
+                        val message = e.message.orEmpty()
+                        if (!streamStarted && !message.contains("reset", true) &&
+                            !message.contains("unexpected end of stream", true) &&
+                            !message.contains("timeout", true) && !message.contains("timed out", true)) throw e
+                    }
+                    return@catch
                 }
+                if (done != null || e is CancellationException) return@catch
+                if (e is IllegalArgumentException || e is IllegalStateException) throw e
+                if (e is HttpStatusException) {
+                    outcome.httpStatus = e.code
+                    return@catch
+                }
+                outcome.networkError = e.message ?: "续传连接中断"
             }.collect { raw ->
-                if (!streamStarted && resumes == 0) progress?.report(StreamPhase.WAITING)
-                streamStarted = true
                 val line = raw.trim()
                 if (line.isEmpty()) return@collect
+                if (!streamStarted && resumes == 0 && !replay) { progress?.report(StreamPhase.WAITING); streamStartedOriginalHint = true }
+                streamStarted = true
                 val obj = runCatching { Json.parseToJsonElement(line).jsonObject }
                     .getOrElse { throw IllegalArgumentException("网关响应格式损坏") }
                 val kind = obj["type"]?.jsonPrimitive?.contentOrNull
+                if (kind == "replay_checkpoint") {
+                    // 新版网关短轮询检查点：只确认服务端流仍在，不占用重试预算、不改动分片序号
+                    require(!legacy && obj["requestId"]?.jsonPrimitive?.contentOrNull == id) { "网关响应不属于本次请求" }
+                    val cpSeq = obj["seq"]?.jsonPrimitive?.intOrNull ?: 0
+                    require(cpSeq >= sequence) { "续传检查点序号早于已确认分片" }
+                    outcome.sawCheckpoint = true
+                    return@collect
+                }
                 val terminal = kind == "done" || (kind == null && "success" in obj)
                 val seq = obj["seq"]?.jsonPrimitive?.intOrNull
                 if (seq != null) {
@@ -481,25 +510,65 @@ class RemoteGatewayClient(
                     val ev = json.decodeFromJsonElement<RemoteDeltaEvent>(obj)
                     require(finish == null || ev.content.isEmpty() && ev.reasoning.isEmpty() && ev.finishReason == null) { "网关结束后仍返回分片" }
                     ev.finishReason?.let { finish = it }
-                    if (sequence == 1 && !legacy) resumeKey = ev.resumeKey
+                    if (sequence == 1 && !legacy && !replay) resumeKey = ev.resumeKey
                     if (ev.content.isNotEmpty() || ev.reasoning.isNotEmpty()) progress?.report(StreamPhase.RECEIVING)
-                accContent.append(ev.content)
+                    accContent.append(ev.content)
                     accReasoning.append(ev.reasoning)
                     require(accContent.length + accReasoning.length <= 8_000_000) { "网关响应超出限制" }
+                    outcome.receivedDelta = true
                     onDelta(ChatDelta(ev.content, ev.reasoning, ev.finishReason, ev.usage, attemptId = attemptId))
                 }
             }
+            return outcome
         }
         return try {
             collectEvents("/api/chat", body)
-            while (done == null && !legacy && resumeKey.isNotBlank() && settings.streamResumeEnabled && resumes < 2) {
-                val cursor = sequence
-                resumes++
+            var consecutive410 = 0
+            var softPoll = false
+            val loopStartedAt = nowMillisSafe()
+            var loopRounds = 0
+            while (done == null && !legacy && resumeKey.isNotBlank() && settings.streamResumeEnabled) {
+                if (nowMillisSafe() - loopStartedAt > 90_000L || loopRounds++ > 120) {
+                    throw IllegalStateException("续传等待超时，已保留确认收到的内容。")
+                }
+                val isReconnectRound = !softPoll
+                if (isReconnectRound) {
+                    if (resumes >= 2) throw IllegalStateException("连接多次中断，已保留确认收到的内容。")
+                    resumes++
+                }
                 progress?.report(StreamPhase.RESUMING)
-                collectEvents("/api/chat/replay", json.encodeToString(ReplayRequest(id, resumeKey, cursor)))
-                if (sequence <= cursor) break
+                val cursorBefore = sequence
+                val round = collectEvents(
+                    "/api/chat/replay",
+                    json.encodeToString(ReplayRequest(id, resumeKey, cursorBefore)),
+                    replay = true,
+                )
+                if (done != null) break
+                when {
+                    round.httpStatus == 410 -> {
+                        consecutive410++
+                        if (consecutive410 > 3) throw HttpStatusException(410, "缓存已失效")
+                        kotlinx.coroutines.delay(500L)
+                        softPoll = true
+                        continue
+                    }
+                    round.httpStatus != null -> throw HttpStatusException(round.httpStatus!!, "续传请求被拒绝")
+                    round.sawCheckpoint -> {
+                        consecutive410 = 0
+                        if (!round.receivedDelta) kotlinx.coroutines.delay(300L)
+                        softPoll = true
+                    }
+
+                    round.receivedDelta -> {
+                        consecutive410 = 0
+                        softPoll = false
+                    }
+                    else -> Unit
+                }
+                // 与原契约完全一致：本轮未收到新分片且未收到 checkpoint，则不再开启下一轮非 checkpoint 重连
+                if (sequence <= cursorBefore && !round.sawCheckpoint) break
             }
-            val d = done ?: error("网关连接中断，未收到完整响应。已保留现有内容。")
+            val d = done ?: throw java.io.IOException("网关连接中断，未收到完整响应")
             require(accContent.isEmpty() || d.content.isEmpty() || d.content == accContent.toString()) { "网关终态正文与分片不一致" }
             require(accReasoning.isEmpty() || d.reasoning.isEmpty() || d.reasoning == accReasoning.toString()) { "网关终态思考与分片不一致" }
             if (d.success) {
@@ -523,13 +592,18 @@ class RemoteGatewayClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Exception) {
+            val errorText = when {
+                resumes == 0 -> friendlyError(t)
+                t is HttpStatusException && t.code == 410 ->
+                    if (accContent.isNotEmpty()) "服务端缓存已失效（410），已保留收到的内容，可点「重试」。"
+                    else "服务端缓存已失效（HTTP 410），请重试。"
+                t is IllegalArgumentException -> "续传校验失败，已停止接收。"
+                sequence > 0 || accContent.isNotEmpty() -> (t.message?.takeIf { it.contains("保留") || it.contains("续传") } ?: "连接中断，已保留确认收到的内容。")
+                else -> "连接中断，网关未能恢复本次请求。"
+            }
             ChatResult(
                 success = false, content = accContent.toString(), reasoning = accReasoning.toString(),
-                error = if (resumes == 0) friendlyError(t) else when {
-                    t is IllegalArgumentException -> "续传校验失败，已停止接收。"
-                    sequence > 0 -> "续传中断，已保留确认收到的内容。"
-                    else -> "连接中断，网关未能恢复本次请求。"
-                },
+                error = errorText,
                 resumes = resumes,
                 model = model, requestId = id, attemptId = attemptId,
             )

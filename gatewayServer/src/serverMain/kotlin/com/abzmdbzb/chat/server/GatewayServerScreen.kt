@@ -1357,6 +1357,7 @@ private fun ServerAutomationPanel(controller: ServerController) {
     var autoRouteEnabled by remember(settings) { mutableStateOf(settings.autoRouteEnabled) }
     var autoRaceCandidates by remember(settings) { mutableStateOf(settings.autoRaceCandidates.toString()) }
     var autoRaceTimeoutSec by remember(settings) { mutableStateOf(settings.autoRaceTimeoutSec.toString()) }
+    var firstOutputTimeoutSec by remember(settings) { mutableStateOf(settings.firstOutputTimeoutSec.toString()) }
     var saveMsg by remember { mutableStateOf<String?>(null) }
     var taskResult by remember { mutableStateOf<String?>(null) }
     var taskRunning by remember { mutableStateOf(false) }
@@ -1380,6 +1381,7 @@ private fun ServerAutomationPanel(controller: ServerController) {
                 autoRouteEnabled = autoRouteEnabled,
                 autoRaceCandidates = autoRaceCandidates.toIntOrNull() ?: settings.autoRaceCandidates,
                 autoRaceTimeoutSec = autoRaceTimeoutSec.toIntOrNull() ?: settings.autoRaceTimeoutSec,
+                firstOutputTimeoutSec = firstOutputTimeoutSec.toIntOrNull() ?: settings.firstOutputTimeoutSec,
             )
         )
         saveMsg = if (saved) "已保存自动巡检与 Auto 路由设置" else null
@@ -1484,7 +1486,15 @@ private fun ServerAutomationPanel(controller: ServerController) {
                 label = "竞速超时（秒）",
                 singleLine = true,
                 mono = true,
-                modifier = Modifier.width(160.dp),
+                modifier = Modifier.width(130.dp),
+            )
+            StudioTextField(
+                firstOutputTimeoutSec,
+                { firstOutputTimeoutSec = it.filter(Char::isDigit) },
+                label = "首段超时（秒）",
+                singleLine = true,
+                mono = true,
+                modifier = Modifier.width(130.dp),
             )
             Column(Modifier.weight(1f)) {
                 Text(

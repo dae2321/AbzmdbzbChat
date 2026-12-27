@@ -364,6 +364,8 @@ class GatewayHttpServer(
         val raw = readBody(ex)
         val req = runCatching { json.decodeFromString<ReplayRequest>(raw) }.getOrNull()
             ?: return sendJson(ex, 400, """{"error":"invalid_replay_request"}""")
+        // 短轮询窗口：客户端带 X-Replay-Wait-Ms（默认 0 保持旧版“挂到结束”行为，兼容旧客户端）
+        val waitMs = ex.requestHeaders.getFirst("X-Replay-Wait-Ms")?.toLongOrNull()?.coerceIn(0L, 4_000L) ?: 0L
         val registry = controller.engine.resumeRegistry
         val streamId = "${req.requestId}:${req.resumeKey}"
         val reader = ReplayReader(req.afterSeq)
@@ -378,30 +380,75 @@ class GatewayHttpServer(
             } else {
                 val live = activeReplays[streamId] ?: return@synchronized null
                 val previous = live.reader
-                if (previous != null && req.afterSeq <= previous.afterSeq) return@synchronized null
                 if (buffer.pendingAfter(req.afterSeq) == null) return@synchronized null
                 live.reader = reader
                 previous?.changed?.offer(Unit)
                 buffer to live
             }
-        } ?: return sendJson(ex, 410, """{"error":"replay_unavailable","message":"无完整缓存，请从检查点继续"}""")
+        } ?: run {
+            controller.diagnostics.recordReplay(req.requestId, "410_unavailable", req.afterSeq)
+            return sendJson(ex, 410, """{"error":"replay_unavailable","message":"无完整缓存，请从检查点继续"}""")
+        }
+        var shortPollClosed = false
+        var replayLoggedDone = false
         try {
             startChatStream(ex)
             ex.responseBody.bufferedWriter(Charsets.UTF_8).use { out ->
                 var cursor = req.afterSeq
+                val deadline = if (waitMs > 0) System.currentTimeMillis() + waitMs else Long.MAX_VALUE
+                var sentAny = false
                 while (true) {
                     val (events, ended) = synchronized(registry) {
                         if (live != null && live.reader !== reader) return
-                        val tail = buffer.pendingAfter(cursor) ?: return
+                        val tail = buffer.pendingAfter(cursor) ?: run {
+                            shortPollClosed = true
+                            return@synchronized emptyList<String>() to true
+                        }
                         tail to (buffer.isFinished || activeReplays[streamId] !== live)
                     }
-                    if (events.isEmpty()) out.newLine()
-                    events.forEach { out.write(it); out.newLine() }
-                    out.flush()
-                    if (events.isNotEmpty() && cursor == req.afterSeq) controller.engine.scheduler.recordResume()
-                    cursor += events.size
-                    if (ended || live == null) return
-                    reader.changed.poll(2, TimeUnit.SECONDS)
+                    if (shortPollClosed) {
+                        controller.diagnostics.recordReplay(req.requestId, "truncated_tail", req.afterSeq)
+                        replayLoggedDone = true
+                        return
+                    }
+                    if (events.isNotEmpty()) {
+                        if (!sentAny) {
+                            synchronized(registry) { controller.engine.scheduler.recordResume() }
+                        }
+                        sentAny = true
+                        events.forEach { out.write(it); out.newLine() }
+                        out.flush()
+                        cursor += events.size
+                    } else if (ended) {
+                        out.newLine()
+                        out.flush()
+                    }
+                    if (ended || live == null) {
+                        if (!replayLoggedDone) {
+                            controller.diagnostics.recordReplay(req.requestId, "done", cursor)
+                            replayLoggedDone = true
+                        }
+                        return
+                    }
+                    if (waitMs > 0 && System.currentTimeMillis() >= deadline && !ended) {
+                        // 已吐出本次可用分片或窗口到期：发一个检查点事件告知客户端游标，然后关闭本次短轮询
+                        val cp = buildJsonObject {
+                            put("type", "replay_checkpoint")
+                            put("requestId", req.requestId)
+                            put("seq", cursor)
+                        }.toString()
+                        out.write(cp); out.newLine(); out.flush()
+                        if (!replayLoggedDone) {
+                            controller.diagnostics.recordReplay(req.requestId, "checkpoint", cursor)
+                            replayLoggedDone = true
+                        }
+                        return
+                    }
+                    // 若本轮没有吐出新事件且仍需继续等：先把游标处后续是否有事件的判断交给唤醒队列
+                    val waitSlice = if (waitMs > 0) {
+                        minOf(2_000L, (deadline - System.currentTimeMillis()).coerceAtLeast(1L))
+                    } else 2_000L
+                    reader.changed.poll(waitSlice, TimeUnit.MILLISECONDS)
                 }
             }
         } finally {
@@ -2134,7 +2181,7 @@ class GatewayHttpServer(
     }
 
     companion object {
-        const val VERSION = "1.2.0"
+        const val VERSION = "1.2.1"
     }
 }
 
