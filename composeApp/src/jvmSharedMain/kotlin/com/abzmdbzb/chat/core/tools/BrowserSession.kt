@@ -255,6 +255,84 @@ class BrowserSession private constructor(
         }
     }
 
+    fun currentUrl(): String = evaluate("location.href")
+
+    fun currentTitle(): String = evaluate("document.title")
+
+    /** 调整页面视口（内置浏览器侧栏按面板像素尺寸同步）。 */
+    fun setViewport(width: Int, height: Int) {
+        send(
+            "Emulation.setDeviceMetricsOverride",
+            buildJsonObject {
+                put("width", width.coerceAtLeast(200))
+                put("height", height.coerceAtLeast(200))
+                put("deviceScaleFactor", 1)
+                put("mobile", false)
+            },
+        )
+    }
+
+    fun reload() {
+        send("Page.reload", buildJsonObject { put("ignoreCache", false) })
+        Thread.sleep(300)
+        runCatching { waitReady() }
+    }
+
+    fun goBack() {
+        evaluate("history.back(); 'OK'")
+        Thread.sleep(350)
+        runCatching { waitReady(6_000) }
+    }
+
+    fun goForward() {
+        evaluate("history.forward(); 'OK'")
+        Thread.sleep(350)
+        runCatching { waitReady(6_000) }
+    }
+
+    fun clickAt(x: Int, y: Int) {
+        val base = buildJsonObject {
+            put("x", x)
+            put("y", y)
+            put("button", "left")
+            put("clickCount", 1)
+        }
+        send("Input.dispatchMouseEvent", buildJsonObject {
+            put("type", "mouseMoved")
+            put("x", x)
+            put("y", y)
+        })
+        buildJsonObject { base.forEach { (k, v) -> put(k, v) }; put("type", "mousePressed") }.let {
+            send("Input.dispatchMouseEvent", it)
+        }
+        buildJsonObject { base.forEach { (k, v) -> put(k, v) }; put("type", "mouseReleased") }.let {
+            send("Input.dispatchMouseEvent", it)
+        }
+        Thread.sleep(260)
+        runCatching { waitReady(5_000) }
+        Thread.sleep(150)
+    }
+
+    fun scrollAt(x: Int, y: Int, deltaY: Double) {
+        send(
+            "Input.dispatchMouseEvent",
+            buildJsonObject {
+                put("type", "mouseWheel")
+                put("x", x)
+                put("y", y)
+                put("deltaX", 0)
+                put("deltaY", deltaY)
+            },
+        )
+        Thread.sleep(220)
+    }
+
+    fun captureScreenshotPng(): ByteArray {
+        val res = send("Page.captureScreenshot", buildJsonObject { put("format", "png"); put("fromSurface", true) }, 30_000)
+        val b64 = (res["data"] as? JsonPrimitive)?.content ?: throw BrowserException("截图失败：浏览器未返回图片数据")
+        return Base64.getDecoder().decode(b64)
+    }
+
     fun snapshot(maxChars: Int = 9000): String {
         val raw = evaluate(SNAPSHOT_JS)
         return formatSnapshot(raw, maxChars)
@@ -550,11 +628,11 @@ class BrowserSession private constructor(
             return args
         }
 
-        fun launch(visible: Boolean = false): BrowserSession {
+        fun launch(visible: Boolean = false, profileSubdir: String = "browser-profile"): BrowserSession {
             val exe = findBrowserExecutable()
                 ?: throw BrowserException("未找到可用的 Chromium 浏览器（Edge / Chrome），无法启动内置浏览器")
             val port = ServerSocket(0).use { it.localPort }
-            val profileDir = File(platformDataDir(), "browser-profile").apply { mkdirs() }
+            val profileDir = File(platformDataDir(), profileSubdir).apply { mkdirs() }
             val args = buildBrowserArgs(exe, port, profileDir, visible)
             val pb = ProcessBuilder(args)
             pb.redirectErrorStream(true)

@@ -2,15 +2,18 @@ package com.abzmdbzb.chat.core.net
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -43,6 +46,10 @@ class OkHttpTransport(proxyUrl: String = "") : HttpTransport {
         .retryOnConnectionFailure(false)
         .apply { clientProxy?.let { proxy(it) } }
         .build()
+
+    private val gatewayClient by lazy {
+        streamClient.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build()
+    }
 
     private val callClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -79,49 +86,54 @@ class OkHttpTransport(proxyUrl: String = "") : HttpTransport {
 
     override fun stream(request: HttpRequest): Flow<String> = callbackFlow {
         val producerScope = this
-        val call = timeoutClient(streamClient, request.readTimeoutMs).newCall(buildRequest(request))
+        val client = if (request.gatewayStream) gatewayClient else streamClient
+        val call = timeoutClient(client, request.readTimeoutMs).newCall(buildRequest(request))
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 close(e)
             }
 
             override fun onResponse(call: Call, response: Response) {
+                var failure: Throwable? = null
                 try {
-                    if (!response.isSuccessful) {
-                        val body = response.body?.string().orEmpty()
-                        close(HttpStatusException(response.code, body, response.headers.toFlatMap()))
-                        return
-                    }
-                    val source = response.body?.source()
-                    if (source == null) {
-                        close()
-                        return
-                    }
-                    while (producerScope.isActive) {
-                        val line = source.readUtf8Line() ?: break
-                        if (line.isNotEmpty()) {
-                            if (!trySend(line).isSuccess) break
+                    response.use {
+                        if (!it.isSuccessful) {
+                            val body = it.body?.string().orEmpty()
+                            throw HttpStatusException(it.code, body, it.headers.toFlatMap())
+                        }
+                        val source = it.body?.source() ?: return
+                        while (producerScope.isActive) {
+                            val line = source.readUtf8Line() ?: break
+                            if ((request.gatewayStream || line.isNotEmpty()) && trySendBlocking(line).isFailure) return
                         }
                     }
-                    close()
                 } catch (t: Throwable) {
-                    close(t)
+                    failure = t
                 } finally {
-                    response.close()
+                    if (response.protocol == Protocol.HTTP_1_0 && !response.header("Connection").equals("keep-alive", true)) {
+                        streamClient.connectionPool.evictAll()
+                    }
+                    close(failure)
                 }
             }
         })
         awaitClose { call.cancel() }
     }
 
-    override suspend fun execute(request: HttpRequest): HttpResult = withContext(Dispatchers.IO) {
-        timeoutClient(callClient, request.readTimeoutMs).newCall(buildRequest(request)).execute().use { resp ->
-            HttpResult(
-                code = resp.code,
-                body = resp.body?.string().orEmpty(),
-                headers = resp.headers.toFlatMap(),
-            )
-        }
+    override suspend fun execute(request: HttpRequest): HttpResult = suspendCancellableCoroutine { continuation ->
+        val call = timeoutClient(callClient, request.readTimeoutMs).newCall(buildRequest(request))
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWith(Result.failure(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resumeWith(runCatching {
+                    response.use { HttpResult(it.code, it.body?.string().orEmpty(), it.headers.toFlatMap()) }
+                })
+            }
+        })
     }
 
     override suspend fun download(request: HttpRequest, destPath: String): Long = withContext(Dispatchers.IO) {

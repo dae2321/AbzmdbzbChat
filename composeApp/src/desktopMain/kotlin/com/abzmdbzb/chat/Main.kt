@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,8 +45,11 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.abzmdbzb.chat.ui.BrandLogo
+import com.abzmdbzb.chat.ui.GitPanel
+import com.abzmdbzb.chat.ui.LocalDesktopGit
+import com.abzmdbzb.chat.ui.LocalExplorer
+import com.abzmdbzb.chat.ui.ProjectFilesPanel
 import com.abzmdbzb.chat.ui.theme.AppTheme
-import java.awt.BasicStroke
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.Frame
@@ -55,8 +59,9 @@ import java.awt.Rectangle
 import java.awt.Toolkit
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
-import java.awt.geom.Path2D
 import java.awt.image.BufferedImage
+import javax.imageio.ImageIO
+import javax.imageio.stream.MemoryCacheImageInputStream
 import kotlin.math.roundToInt
 
 fun main() {
@@ -77,7 +82,7 @@ fun main() {
 
         Window(
             onCloseRequest = ::exitApplication,
-            title = "Abzmdbzb AI",
+            title = "YunRuan",
             undecorated = true,
             transparent = false,
             resizable = true,
@@ -112,7 +117,7 @@ fun main() {
             val initialDark = isSystemInDarkTheme()
             var darkTheme by remember { mutableStateOf(initialDark) }
 
-            AppTheme(darkTheme = darkTheme) {
+            AppTheme(darkTheme = darkTheme, desktopClient = true) {
                 val colors = MaterialTheme.colorScheme
                 Box(Modifier.fillMaxSize().background(colors.background)) {
                     Column(Modifier.fillMaxSize()) {
@@ -137,13 +142,9 @@ fun main() {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Spacer(Modifier.width(13.dp))
-                            BrandLogo(size = 16.dp)
+                            BrandLogo(size = 20.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text("Abzmdbzb", fontSize = 12.sp, color = colors.onSurface, fontWeight = FontWeight.SemiBold)
-                            Spacer(Modifier.width(9.dp))
-                            Box(Modifier.width(1.dp).height(10.dp).background(colors.outline))
-                            Spacer(Modifier.width(9.dp))
-                            Text("AI Agent", fontSize = 11.5.sp, color = colors.onSurfaceVariant)
+                            Text("YunRuan", fontSize = 13.sp, color = colors.onSurface, fontWeight = FontWeight.SemiBold)
                             Spacer(Modifier.weight(1f))
                             ChromeWindowButton(kind = "min", colors.onSurfaceVariant, colors.surfaceContainerHigh, Color.White) {
                                 window.extendedState = Frame.ICONIFIED
@@ -157,7 +158,9 @@ fun main() {
                         }
                         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.8f)))
                         Box(Modifier.weight(1f).fillMaxWidth()) {
-                            App(onDarkThemeChanged = { darkTheme = it })
+                            CompositionLocalProvider(LocalDesktopGit provides GitPanel, LocalExplorer provides ProjectFilesPanel) {
+                                App(onDarkThemeChanged = { darkTheme = it })
+                            }
                         }
                     }
 
@@ -294,72 +297,13 @@ private fun WindowResizeHandles(window: Frame, borderColor: Color) {
 }
 
 private fun createBrandWindowIcon(): BufferedImage {
-    val s = 64
-    val img = BufferedImage(s, s, BufferedImage.TYPE_INT_ARGB)
-    val g = img.createGraphics()
-    try {
-        g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON)
-        g.setRenderingHint(java.awt.RenderingHints.KEY_STROKE_CONTROL, java.awt.RenderingHints.VALUE_STROKE_PURE)
-        // 与 BrandLogo 相同的 108 网格几何：曜石蓝底 + 冰白/钴蓝折面 A
-        val k = s / 108f
-        fun px(v: Float) = v * k
-        val tileShape = java.awt.geom.RoundRectangle2D.Float(0f, 0f, s.toFloat(), s.toFloat(), px(52f), px(52f))
-        val oldClip = g.clip
-        g.clip(tileShape)
-        g.paint = java.awt.GradientPaint(px(16f), 0f, java.awt.Color(0x1D, 0x27, 0x40), px(92f), s.toFloat(), java.awt.Color(0x07, 0x0A, 0x13))
-        g.fillRect(0, 0, s, s)
-        g.paint = java.awt.RadialGradientPaint(
-            java.awt.geom.Point2D.Float(px(54f), px(60f)),
-            px(64f),
-            floatArrayOf(0f, 1f),
-            arrayOf(java.awt.Color(0x3D, 0x5B, 0xFF, 92), java.awt.Color(0x3D, 0x5B, 0xFF, 0)),
-        )
-        g.fillRect(0, 0, s, s)
-        g.clip = oldClip
-
-        fun path(points: List<Pair<Float, Float>>): Path2D.Float = Path2D.Float().apply {
-            moveTo(px(points.first().first), px(points.first().second))
-            for ((x, y) in points.drop(1)) lineTo(px(x), px(y))
-            closePath()
+    val stream = Thread.currentThread().contextClassLoader.getResourceAsStream("brand-icon.png")
+    if (stream != null) {
+        stream.use { input ->
+            val image = MemoryCacheImageInputStream(input)
+            ImageIO.read(image)?.let { return it }
+            image.close()
         }
-        val left = path(listOf(
-            50.2f to 20f, 54f to 20f, 54f to 43f, 46.2f to 61f, 54f to 61f, 54f to 70f,
-            44.3f to 70f, 38f to 82f, 23f to 82f,
-        ))
-        val right = path(listOf(
-            54f to 20f, 57.8f to 20f, 85f to 82f, 70f to 82f, 63.7f to 70f, 54f to 70f,
-            54f to 61f, 61.8f to 61f, 54f to 43f,
-        ))
-        val highlight = path(listOf(54f to 20f, 57.8f to 20f, 71.5f to 53f, 54f to 43f))
-
-        val oldTransform = g.transform
-        g.translate(px(1.1f).toDouble(), px(1.4f).toDouble())
-        g.color = java.awt.Color(0, 0, 0, 88)
-        g.fill(left)
-        g.fill(right)
-        g.transform = oldTransform
-
-        g.paint = java.awt.GradientPaint(px(54f), px(20f), java.awt.Color(0x9C, 0xC8, 0xFF), px(85f), px(82f), java.awt.Color(0x3D, 0x5B, 0xFF))
-        g.fill(right)
-        g.paint = java.awt.GradientPaint(px(55f), px(20f), java.awt.Color(255, 255, 255, 122), px(70f), px(52f), java.awt.Color(255, 255, 255, 10))
-        g.fill(highlight)
-        g.paint = java.awt.GradientPaint(px(23f), px(24f), java.awt.Color(255, 255, 255, 255), px(54f), px(82f), java.awt.Color(0xAD, 0xC5, 0xFF))
-        g.fill(left)
-
-        g.color = java.awt.Color(255, 255, 255, 105)
-        g.stroke = BasicStroke(px(0.7f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.draw(java.awt.geom.Line2D.Float(px(54f), px(20f), px(54f), px(43f)))
-        g.color = java.awt.Color(255, 255, 255, 42)
-        g.draw(java.awt.geom.Line2D.Float(px(46.2f), px(61f), px(61.8f), px(61f)))
-
-        // 圆角描边
-        g.stroke = BasicStroke(px(1.1f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.color = java.awt.Color(255, 255, 255, 68)
-        g.draw(java.awt.geom.RoundRectangle2D.Float(px(0.9f), px(0.9f), px(106.2f), px(106.2f), px(50.4f), px(50.4f)))
-    } finally {
-        g.dispose()
     }
-    return img
+    return BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB)
 }
-
-

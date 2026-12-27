@@ -21,7 +21,9 @@ kotlin {
     }
 
     sourceSets {
-        val commonMain by getting
+        val commonMain by getting {
+            kotlin.srcDirs("../shared/src/commonMain/kotlin")
+        }
         commonMain.dependencies {
             implementation(compose.runtime)
             implementation(compose.foundation)
@@ -29,9 +31,6 @@ kotlin {
             implementation(compose.ui)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
-        }
-        val jvmSharedMain by creating {
-            dependsOn(commonMain)
         }
         val commonTest by getting {
             dependencies {
@@ -48,9 +47,9 @@ kotlin {
             implementation(libs.pdfbox.android)
         }
         val desktopMain by getting {
-            dependsOn(jvmSharedMain)
+            kotlin.srcDirs("src/jvmSharedMain/kotlin", "../shared/src/jvmSharedMain/kotlin")
         }
-        jvmSharedMain.dependencies {
+        desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
             implementation(libs.okhttp)
             implementation(libs.rhino)
@@ -67,8 +66,8 @@ android {
         applicationId = "com.abzmdbzb.chat"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = libs.versions.androidTargetSdk.get().toInt()
-        versionCode = 19
-        versionName = "1.5.0"
+        versionCode = 22
+        versionName = "1.6.0"
     }
 
     packaging {
@@ -89,18 +88,24 @@ android {
     }
 }
 
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    if (name.endsWith("UnitTest")) {
+        systemProperty("abzmdbzb.dataDir", "build/tmp/$name/app-data")
+    }
+}
+
 compose.desktop {
     application {
         mainClass = "com.abzmdbzb.chat.MainKt"
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
-            packageName = "AbzmdbzbAI"
-            packageVersion = "1.5.0"
-            description = "Abzmdbzb AI — 远程网关多模型桌面客户端"
-            vendor = "Abzmdbzb"
+            packageName = "YunRuan"
+            packageVersion = "1.6.0"
+            description = "YunRuan — 远程网关多模型桌面客户端"
+            vendor = "YunRuan"
             windows {
                 iconFile.set(project.file("src/desktopMain/resources/app-icon.ico"))
-                menuGroup = "Abzmdbzb AI"
+                menuGroup = "YunRuan"
                 shortcut = true
                 dirChooser = true
                 perUserInstall = true

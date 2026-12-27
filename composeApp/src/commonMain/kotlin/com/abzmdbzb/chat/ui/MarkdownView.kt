@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.abzmdbzb.chat.ui.theme.AppColors
 import com.abzmdbzb.chat.ui.theme.LocalDarkTheme
+import com.abzmdbzb.chat.ui.theme.appMonoFont
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.sin
@@ -58,37 +59,37 @@ fun ReasoningPanel(reasoning: String, thinking: Boolean) {
     LaunchedEffect(thinking, reasoning.length > 0) {
         if (thinking && reasoning.isNotBlank()) expanded = true
     }
-    val arrow by animateFloatAsState(if (expanded) 180f else 0f, spring(dampingRatio = 0.75f, stiffness = 400f), label = "reasoning_arrow")
-    val shape = RoundedCornerShape(14.dp)
-    Column(
-        Modifier.fillMaxWidth().clip(shape)
-            .background(colors.surfaceContainerHigh.copy(alpha = 0.7f))
-            .border(1.dp, colors.outlineVariant, shape),
-    ) {
+    val arrow by animateFloatAsState(if (expanded) 180f else 0f, spring(dampingRatio = 0.82f, stiffness = 520f), label = "reasoning_arrow")
+    Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().clickable { expanded = !expanded }
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+            Modifier.clip(RoundedCornerShape(6.dp)).clickable { expanded = !expanded }
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(AppIcons.Bolt, null, Modifier.size(14.dp), tint = colors.primary)
+            Text(
+                if (thinking) "正在思考" else "思考过程",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (thinking) colors.onSurface else colors.onSurfaceVariant,
+            )
             Spacer(Modifier.width(6.dp))
             Text(
-                if (thinking) "正在思考… ${reasoning.length} 字" else "已深度思考 · ${reasoning.length} 字",
-                fontSize = 12.sp,
-                fontWeight = if (thinking) FontWeight.Medium else FontWeight.Normal,
-                color = if (thinking) colors.primary else colors.onSurfaceVariant,
+                "${reasoning.length} 字",
+                fontSize = 10.5.sp,
+                fontFamily = appMonoFont(),
+                color = colors.onSurfaceVariant.copy(alpha = 0.7f),
             )
-            Spacer(Modifier.weight(1f))
-            Icon(AppIcons.Expand, null, Modifier.size(16.dp).rotate(arrow), tint = colors.onSurfaceVariant)
+            Spacer(Modifier.width(4.dp))
+            Icon(AppIcons.Expand, null, Modifier.size(14.dp).rotate(arrow), tint = colors.onSurfaceVariant.copy(alpha = 0.75f))
         }
         AnimatedVisibility(visible = expanded) {
             SelectionContainer {
                 Text(
                     reasoning,
                     fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
+                    lineHeight = 20.sp,
                     color = colors.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 11.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 4.dp, bottom = 6.dp),
                 )
             }
         }
@@ -96,7 +97,7 @@ fun ReasoningPanel(reasoning: String, thinking: Boolean) {
 }
 
 @Composable
-fun TypingDots(alpha: Float = 1f) {
+fun TypingDots(alpha: Float = 1f, label: String = "生成中") {
     val colors = MaterialTheme.colorScheme
     val transition = rememberInfiniteTransition(label = "typing")
     val phase by transition.animateFloat(
@@ -109,16 +110,16 @@ fun TypingDots(alpha: Float = 1f) {
         repeat(3) { i ->
             val v = sin(((phase + i * 0.18f) * 2f * PI)).toFloat().coerceIn(0f, 1f)
             Box(
-                Modifier.padding(horizontal = 2.5.dp).size(6.dp)
+                Modifier.padding(horizontal = 2.5.dp).size(5.dp)
                     .graphicsLayer {
-                        translationY = -3.5f * v * density
-                        this.alpha = (0.35f + 0.65f * v) * alpha
+                        translationY = -3f * v * density
+                        this.alpha = (0.25f + 0.6f * v) * alpha
                     }
-                    .clip(CircleShape).background(colors.primary),
+                    .clip(CircleShape).background(colors.onSurfaceVariant),
             )
         }
-        Spacer(Modifier.width(6.dp))
-        Text("生成中", fontSize = 11.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f * alpha))
+        Spacer(Modifier.width(8.dp))
+        if (label.isNotEmpty()) Text(label, fontSize = 11.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.8f * alpha))
     }
 }
 
@@ -126,49 +127,53 @@ fun TypingDots(alpha: Float = 1f) {
 fun MarkdownContent(text: String, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val blocks = remember(text) { parseMarkdownBlocks(text) }
-    val codeBg = colors.surfaceContainerHigh
+    // 行内代码不再铺底色、不再染成亮蓝：与正文保持同一明度，只靠等宽字形区分。
+    val inlineCodeBg = Color.Transparent
+    val inlineCodeFg = colors.onSurface.copy(alpha = 0.92f)
     val link = colors.primary
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         for (block in blocks) {
             when (block) {
                 is MdBlock.Paragraph -> Text(
-                    buildInlineMarkdown(block.text, codeBg, link, link),
+                    buildInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, link),
                     fontSize = 15.sp,
-                    lineHeight = 24.sp,
+                    lineHeight = 25.sp,
                     color = colors.onSurface,
                 )
                 is MdBlock.Heading -> Text(
-                    buildInlineMarkdown(block.text, codeBg, link, link),
+                    buildInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, link),
                     fontSize = when (block.level) {
-                        1 -> 19.sp
+                        1 -> 20.sp
                         2 -> 17.sp
-                        3 -> 16.sp
+                        3 -> 15.5.sp
                         else -> 15.sp
                     },
-                    fontWeight = FontWeight.Bold,
-                    lineHeight = 25.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 26.sp,
                     color = colors.onSurface,
                 )
                 is MdBlock.CodeBlock -> CodeBlockView(block.lang, block.code)
                 is MdBlock.BulletItem -> Row(Modifier.fillMaxWidth()) {
-                    Text(block.marker, fontSize = 14.sp, lineHeight = 23.sp, color = colors.primary,
-                        modifier = Modifier.padding(end = 6.dp))
                     Text(
-                        buildInlineMarkdown(block.text, codeBg, link, link),
-                        fontSize = 14.5.sp, lineHeight = 23.sp, color = colors.onSurface,
+                        block.marker, fontSize = if (block.ordered) 13.5.sp else 14.sp, lineHeight = 24.sp,
+                        color = colors.onSurfaceVariant.copy(alpha = 0.65f),
+                        fontFamily = if (block.ordered) appMonoFont() else null,
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                    Text(
+                        buildInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, link),
+                        fontSize = 14.5.sp, lineHeight = 24.sp, color = colors.onSurface,
                         modifier = Modifier.weight(1f),
                     )
                 }
                 is MdBlock.Quote -> Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                        .background(colors.surfaceContainerHigh.copy(alpha = 0.7f))
-                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(2.dp)),
                 ) {
-                    Box(Modifier.width(3.dp).height(18.dp).clip(RoundedCornerShape(2.dp)).background(colors.primary))
-                    Spacer(Modifier.width(9.dp))
+                    Box(Modifier.width(2.dp).height(18.dp).clip(RoundedCornerShape(1.dp)).background(colors.outline))
+                    Spacer(Modifier.width(12.dp))
                     Text(
-                        buildInlineMarkdown(block.text, codeBg, link, link),
-                        fontSize = 13.5.sp, lineHeight = 20.sp, color = colors.onSurfaceVariant,
+                        buildInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, link),
+                        fontSize = 13.5.sp, lineHeight = 21.sp, color = colors.onSurfaceVariant,
                     )
                 }
                 is MdBlock.Divider -> Box(
@@ -181,24 +186,25 @@ fun MarkdownContent(text: String, modifier: Modifier = Modifier) {
 
 @Composable
 private fun CodeBlockView(lang: String, code: String) {
+    val colors = MaterialTheme.colorScheme
     val dark = LocalDarkTheme.current
-    val bg = if (dark) Color(0xFF0D1016) else Color(0xFFF7F8FB)
-    val fg = if (dark) Color(0xFFE6EAF2) else Color(0xFF232733)
-    val header = if (dark) Color(0xFF141925) else Color(0xFFEEF1F6)
-    val dim = if (dark) Color(0xFF8E99AE) else Color(0xFF6B7280)
-    val shape = RoundedCornerShape(14.dp)
-    Column(Modifier.fillMaxWidth().clip(shape).background(bg).border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)) {
+    val bg = if (dark) Color(0xFF15130F) else Color(0xFFF1EEE7)
+    val fg = if (dark) Color(0xFFE4DFD4) else Color(0xFF28251F)
+    val dim = colors.onSurfaceVariant
+    val shape = RoundedCornerShape(8.dp)
+    Column(Modifier.fillMaxWidth().clip(shape).background(bg).border(1.dp, colors.outlineVariant, shape)) {
         Row(
-            Modifier.fillMaxWidth().background(header).padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(lang.ifBlank { "code" }, fontSize = 10.5.sp, color = dim, fontFamily = FontFamily.Monospace,
+            Text(lang.ifBlank { "code" }, fontSize = 10.5.sp, color = dim, fontFamily = appMonoFont(),
                 modifier = Modifier.weight(1f))
             CopyChip(text = code, compact = true)
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
         Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
             Text(
-                code, fontSize = 12.5.sp, lineHeight = 19.sp, fontFamily = FontFamily.Monospace,
+                code, fontSize = 12.5.sp, lineHeight = 20.sp, fontFamily = appMonoFont(),
                 color = fg, modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
             )
         }
@@ -216,22 +222,22 @@ fun CopyChip(text: String, compact: Boolean = false) {
         }
     }
     Row(
-        Modifier.clip(RoundedCornerShape(50)).clickable(enabled = text.isNotBlank()) {
+        Modifier.clip(RoundedCornerShape(5.dp)).clickable(enabled = text.isNotBlank()) {
             copyText(text)
             copied = true
-        }.padding(horizontal = if (compact) 6.dp else 4.dp, vertical = if (compact) 3.dp else 2.dp),
+        }.padding(horizontal = if (compact) 6.dp else 4.dp, vertical = if (compact) 3.dp else 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             if (copied) AppIcons.Check else AppIcons.Copy,
             contentDescription = "复制",
-            modifier = Modifier.size(14.dp),
-            tint = if (copied) AppColors.Emerald else colors.onSurfaceVariant,
+            modifier = Modifier.size(13.dp),
+            tint = if (copied) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.8f),
         )
         if (!compact) {
             Spacer(Modifier.width(4.dp))
             Text(if (copied) "已复制" else "复制", fontSize = 11.sp,
-                color = if (copied) AppColors.Emerald else colors.onSurfaceVariant)
+                color = if (copied) colors.onSurface else colors.onSurfaceVariant)
         }
     }
 }

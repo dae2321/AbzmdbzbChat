@@ -399,7 +399,7 @@ private class StdioTransport(private val server: McpServerConfig, private val js
         val s = expandHome(raw.trim())
         if (s.isEmpty()) return null
         val f = File(s)
-        val target = if (f.isAbsolute) f else File(AgentWorkspace.root.ifBlank { System.getProperty("user.home") }, s)
+        val target = if (f.isAbsolute) f else File(AgentWorkspace.effectiveRoot.ifBlank { System.getProperty("user.home") }, s)
         if (!target.isDirectory) throw IllegalArgumentException("MCP 工作目录不存在：${target.absolutePath}")
         return target
     }

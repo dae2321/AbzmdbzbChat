@@ -30,6 +30,13 @@ class MobileChatPolicyTest {
     }
 
     @Test
+    fun keepsUserVisibleMarkdownWhenThereIsNoToolMarkup() {
+        val markdown = "第一段  \n换行\n\n第二段\n\n```text\n  item\n\n  next\n```"
+        assertEquals(markdown, MobileChatPolicy.cleanAssistantOutput(markdown))
+        assertEquals("第一段\n\n第二段", MobileChatPolicy.cleanAssistantOutput("第一段\n\n第二段<run_command>ls</run_command>"))
+    }
+
+    @Test
     fun cleanHistoryDropsLegacyAgentAndPseudoToolReplies() {
         val messages = listOf(
             ChatMessage(role = Role.USER, content = "你好"),

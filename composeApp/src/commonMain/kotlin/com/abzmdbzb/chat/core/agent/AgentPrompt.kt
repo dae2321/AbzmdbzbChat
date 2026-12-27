@@ -32,7 +32,7 @@ object AgentPrompt {
         referenceContext: String = "",
     ): String {
         val base = config.settings.systemPrompt.trim()
-        val workspace = AgentWorkspace.root.ifBlank { config.settings.workspaceDir.trim() }
+        val workspace = AgentWorkspace.effectiveRoot.ifBlank { config.settings.workspaceDir.trim() }
         val instructions = InstructionsLoader.load(workspace, includeGlobal = true)
         val reference = referenceContext.trim()
         if (tools.isEmpty() && skills.isEmpty() && instructions.isEmpty && reference.isEmpty()) return base

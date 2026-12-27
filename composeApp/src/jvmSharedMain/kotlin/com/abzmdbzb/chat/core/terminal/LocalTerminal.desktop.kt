@@ -17,14 +17,17 @@ class JvmLocalTerminal : LocalTerminal {
     override fun start(workingDir: String, onOutput: (String) -> Unit, onExit: (Int) -> Unit) {
         stop()
         val pb = if (isWindows) {
-            ProcessBuilder("cmd.exe", "/Q", "/K", "chcp 65001>nul")
+            ProcessBuilder("cmd.exe", "/D", "/Q", "/K", "chcp 65001>nul")
         } else {
             ProcessBuilder("/bin/bash", "-l")
         }
-        if (workingDir.isNotBlank()) {
-            val dir = File(workingDir)
-            if (dir.isDirectory) pb.directory(dir)
+        val dir = File(workingDir)
+        if (workingDir.isBlank() || !dir.isDirectory) {
+            onOutput("工作目录不存在或不可用，请重新选择项目。\n")
+            onExit(-1)
+            return
         }
+        pb.directory(dir)
         pb.redirectErrorStream(true)
         if (!isWindows) {
             val env = pb.environment()
@@ -78,9 +81,15 @@ class JvmLocalTerminal : LocalTerminal {
         process = null
         runCatching { writer?.close() }
         writer = null
-        runCatching { p?.destroy() }
+        p?.terminateTree()
         readerThread = null
     }
+}
+
+internal fun Process.terminateTree() {
+    val children = runCatching { descendants().use { it.toList() } }.getOrDefault(emptyList())
+    runCatching { destroyForcibly() }
+    children.asReversed().forEach { child -> runCatching { child.destroyForcibly() } }
 }
 
 actual fun createLocalTerminal(): LocalTerminal = JvmLocalTerminal()

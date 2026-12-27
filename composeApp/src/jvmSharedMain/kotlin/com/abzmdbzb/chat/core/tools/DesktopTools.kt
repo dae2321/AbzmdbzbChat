@@ -2,6 +2,9 @@ package com.abzmdbzb.chat.core.tools
 
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.terminal.PersistentTerminalSession
+import com.abzmdbzb.chat.core.terminal.terminateTree
+import com.abzmdbzb.chat.model.ToolReceipt
+import com.abzmdbzb.chat.model.ToolStatus
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
@@ -18,6 +21,9 @@ import java.util.concurrent.TimeUnit
 
 /** 桌面端 Agent 工具：工作目录文件读写、修改、终端命令、网页抓取、内置浏览器与电脑操控。 */
 actual fun platformToolDefs(workspaceDir: () -> String): List<ToolDef> = DesktopTools.build(workspaceDir)
+
+internal actual suspend fun runToolInterruptibly(action: () -> Result<ToolOutput>): Result<ToolOutput> =
+    kotlinx.coroutines.runInterruptible(kotlinx.coroutines.Dispatchers.IO, action)
 
 object DesktopTools {
     private const val MAX_TOOL_OUTPUT = 20_000
@@ -179,10 +185,12 @@ object DesktopTools {
             val content = arg(args, "content") ?: throw IllegalArgumentException("缺少参数 content")
             val file = resolve(rawPath, base)
             if (file.isDirectory) throw IllegalArgumentException("目标是目录，无法写入：${file.absolutePath}")
-            val before = if (file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrNull() else null
+            val before = if (file.isFile) file.readText(Charsets.UTF_8) else null
             file.parentFile?.mkdirs()
             file.writeText(content, Charsets.UTF_8)
+            check(file.readText(Charsets.UTF_8) == content) { "写入后内容不一致，请核对文件：${file.absolutePath}" }
             ToolOutput(
+                receipt = ToolReceipt(ToolStatus.SUCCESS),
                 text = "已写入 ${display(file, base)}（${content.length} 字符，${file.length()} 字节）",
                 fileChanges = listOf(FileDiff.create(display(file, base), file.absolutePath, before, content)),
             )
@@ -234,7 +242,9 @@ object DesktopTools {
             if (count == 0) throw IllegalArgumentException("文件中未找到要替换的文本（需要精确匹配，含空格与换行）")
             val replaced = text.replace(oldText, newText)
             file.writeText(replaced, Charsets.UTF_8)
+            check(file.readText(Charsets.UTF_8) == replaced) { "写入后内容不一致，请核对文件：${file.absolutePath}" }
             ToolOutput(
+                receipt = ToolReceipt(ToolStatus.SUCCESS),
                 text = "已在 ${display(file, base)} 中替换 $count 处",
                 fileChanges = listOf(FileDiff.create(display(file, base), file.absolutePath, text, replaced)),
             )
@@ -257,13 +267,15 @@ object DesktopTools {
                 }
                 putJsonObject("timeout_sec") {
                     put("type", "integer")
+                    put("minimum", 1)
+                    put("maximum", 300)
                     put("description", "超时秒数，默认 60，最大 300")
                 }
             }
             putJsonArray("required") { add(JsonPrimitive("command")) }
         },
         requiresApproval = true,
-        handler = { args ->
+        richHandler = { args ->
             val base = baseDir(workspaceDir)
             val command = arg(args, "command")?.trim().orEmpty()
             if (command.isEmpty()) throw IllegalArgumentException("缺少参数 command")
@@ -272,7 +284,7 @@ object DesktopTools {
             val timeoutSec = (argInt(args, "timeout_sec") ?: 60).coerceIn(1, 300)
             val isWindows = System.getProperty("os.name").lowercase().contains("win")
             val pb = if (isWindows) {
-                ProcessBuilder("cmd.exe", "/c", "chcp 65001>nul & $command")
+                ProcessBuilder("cmd.exe", "/D", "/c", "chcp 65001>nul & $command")
             } else {
                 ProcessBuilder("sh", "-c", command)
             }
@@ -284,6 +296,7 @@ object DesktopTools {
                 throw IllegalStateException("无法启动命令：${e.message}")
             }
             val out = StringBuilder()
+            var truncated = false
             val reader = Thread {
                 try {
                     proc.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
@@ -291,26 +304,45 @@ object DesktopTools {
                         while (true) {
                             val n = br.read(buf)
                             if (n < 0) break
-                            if (out.length < 400_000) out.append(buf, 0, n)
+                            synchronized(out) {
+                                out.append(buf, 0, n)
+                                if (out.length > MAX_TOOL_OUTPUT) {
+                                    out.delete(12_000, out.length - 7000)
+                                    truncated = true
+                                }
+                            }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (_: java.io.IOException) {
+                    synchronized(out) { truncated = true }
                 }
             }.apply { isDaemon = true; start() }
-            val finished = proc.waitFor(timeoutSec.toLong(), TimeUnit.SECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                proc.waitFor(3, TimeUnit.SECONDS)
-            }
-            reader.join(1500)
-            val exit = if (finished) proc.exitValue() else -1
-            val raw = out.toString().trim().ifEmpty { "(无输出)" }
-            val body = if (raw.length <= MAX_TOOL_OUTPUT) raw else raw.take(16_000) + "\n…（输出过长已截断）\n" + raw.takeLast(3_500)
-            buildString {
-                append("退出码: ").append(exit)
-                if (!finished) append("（命令超过 ${timeoutSec}s 超时，已终止）")
-                append("\n工作目录: ").append(cwd.absolutePath)
-                append("\n").append(body)
+            try {
+                proc.outputStream.close()
+                val finished = proc.waitFor(timeoutSec.toLong(), TimeUnit.SECONDS)
+                if (!finished) proc.terminateTree()
+                reader.join(1500)
+                val exit = if (finished) proc.exitValue() else null
+                val status = when (exit) {
+                    null -> ToolStatus.TIMED_OUT
+                    0 -> ToolStatus.SUCCESS
+                    else -> ToolStatus.FAILED
+                }
+                synchronized(out) {
+                    if (reader.isAlive) truncated = true
+                    if (truncated) out.insert(minOf(out.length, 12_000), "\n…（输出已截断）\n")
+                    ToolOutput(
+                        text = buildString {
+                            if (finished) append("退出码: $exit") else append("命令超过 ${timeoutSec}s 超时，已请求终止")
+                            append("\n工作目录: ").append(cwd.absolutePath)
+                            append("\n").append(out.toString().trim().ifEmpty { "(无输出)" })
+                        },
+                        receipt = ToolReceipt(status, exit, truncated),
+                    )
+                }
+            } finally {
+                if (proc.isAlive) proc.terminateTree()
+                if (reader.isAlive) runCatching { proc.inputStream.close() }
             }
         },
     )
@@ -331,20 +363,22 @@ object DesktopTools {
                 }
                 putJsonObject("timeout_sec") {
                     put("type", "integer")
+                    put("minimum", 1)
+                    put("maximum", 300)
                     put("description", "超时秒数，默认 60，最大 300")
                 }
             }
             putJsonArray("required") { add(JsonPrimitive("command")) }
         },
         requiresApproval = true,
-        handler = { args ->
+        richHandler = { args ->
             val base = baseDir(workspaceDir)
             val command = arg(args, "command")?.trim().orEmpty()
             if (command.isEmpty()) throw IllegalArgumentException("缺少参数 command")
             val cwd = resolve(arg(args, "working_dir") ?: ".", base)
             if (!cwd.isDirectory) throw IllegalArgumentException("工作目录不存在：${cwd.absolutePath}")
             val timeoutSec = (argInt(args, "timeout_sec") ?: 60).coerceIn(1, 300)
-            session.run(command, cwd.absolutePath, timeoutSec)
+            session.runOutput(command, cwd.absolutePath, timeoutSec)
         },
     )
 
@@ -382,7 +416,7 @@ object DesktopTools {
                 conn.connectTimeout = 15_000
                 conn.readTimeout = 20_000
                 conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AbzmdbzbAI/1.0")
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) YunRuan/1.0")
                 conn.setRequestProperty("Accept", "text/html,application/json,text/plain,*/*")
                 val code = conn.responseCode
                 if (code !in 200..299) {

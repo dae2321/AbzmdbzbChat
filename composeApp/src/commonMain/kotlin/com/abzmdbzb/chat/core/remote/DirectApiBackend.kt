@@ -17,12 +17,10 @@ import com.abzmdbzb.chat.core.net.HttpTransport
 import com.abzmdbzb.chat.core.protocol.ChatDelta
 import com.abzmdbzb.chat.core.protocol.ProtocolException
 import com.abzmdbzb.chat.core.protocol.ProtocolTranslator
-import com.abzmdbzb.chat.core.protocol.StreamParseState
+import com.abzmdbzb.chat.core.protocol.ChatStream
 import com.abzmdbzb.chat.core.protocol.ToolSpec
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.model.ChatMessage
-import com.abzmdbzb.chat.model.ToolCallItem
-import com.abzmdbzb.chat.model.UsageInfo
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -59,11 +57,7 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
         }
         val displayModel = "${provider.name} / $modelId"
         val key = provider.keys.first()
-        val content = StringBuilder()
-        val reasoning = StringBuilder()
-        val toolAcc = sortedMapOf<Int, ToolCallAccumulator>()
-        var usage: UsageInfo? = null
-        var finish: String? = null
+        val stream = ChatStream(provider.protocol)
         return try {
             val gen = config.settings.generationFor(model)
             val built = ProtocolTranslator.buildChatRequest(
@@ -78,7 +72,6 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
                 maxTokens = resolveRequestMaxTokens(maxTokens, maxOutputTokens, gen),
                 reasoningEffort = gen.reasoningEffort,
             )
-            val state = StreamParseState()
             transport.stream(
                 HttpRequest(
                     url = built.url,
@@ -88,58 +81,31 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
                     readTimeoutMs = 300_000,
                 )
             ).collect { rawLine ->
-                val deltas = ProtocolTranslator.parseStreamLine(provider.protocol, rawLine, state)
-                for (d in deltas) {
-                    if (d.content.isNotEmpty()) content.append(d.content)
-                    if (d.reasoning.isNotEmpty()) reasoning.append(d.reasoning)
-                    if (d.usage != null) usage = d.usage
-                    if (d.finishReason != null) finish = d.finishReason
-                    for (td in d.toolCalls) {
-                        val acc = toolAcc.getOrPut(td.index) { ToolCallAccumulator() }
-                        if (td.id.isNotEmpty()) acc.id = td.id
-                        if (td.name.isNotEmpty()) acc.name.append(td.name)
-                        if (td.arguments.isNotEmpty()) acc.arguments.append(td.arguments)
-                    }
-                    onDelta(d)
+                for (delta in ProtocolTranslator.parseStreamLine(provider.protocol, rawLine, stream.state)) {
+                    stream.append(delta, onDelta)
                 }
             }
-            if (content.isEmpty() && reasoning.isEmpty() && finish == null && toolAcc.isEmpty()) {
-                ChatResult(
-                    success = false,
-                    error = "上游返回空响应",
-                    model = displayModel,
-                    providerName = provider.name,
-                    attempts = 1,
-                    elapsedMs = nowMillis() - started,
-                )
-            } else {
-                ChatResult(
-                    success = true,
-                    content = content.toString(),
-                    reasoning = reasoning.toString(),
-                    finishReason = finish,
-                    usage = usage,
-                    model = displayModel,
-                    providerName = provider.name,
-                    keyLabel = "直连",
-                    attempts = 1,
-                    elapsedMs = nowMillis() - started,
-                    toolCalls = toolAcc.map { (index, acc) ->
-                        ToolCallItem(
-                            id = acc.id.ifBlank { "call_$index" },
-                            name = acc.name.toString().trim(),
-                            arguments = acc.arguments.toString().ifBlank { "{}" },
-                        )
-                    }.filter { it.name.isNotEmpty() },
-                )
-            }
+            val calls = stream.complete(onDelta)
+            ChatResult(
+                success = true,
+                content = stream.content.toString(),
+                reasoning = stream.reasoning.toString(),
+                finishReason = stream.finish,
+                usage = stream.usage,
+                model = displayModel,
+                providerName = provider.name,
+                keyLabel = "直连",
+                attempts = 1,
+                elapsedMs = nowMillis() - started,
+                toolCalls = calls,
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             ChatResult(
                 success = false,
-                content = content.toString(),
-                reasoning = reasoning.toString(),
+                content = stream.content.toString(),
+                reasoning = stream.reasoning.toString(),
                 error = friendlyError(t),
                 model = displayModel,
                 providerName = provider.name,
@@ -207,11 +173,5 @@ class DirectApiBackend(private val transport: HttpTransport) : ChatBackend {
                 else -> msg
             }
         }
-    }
-
-    private class ToolCallAccumulator {
-        var id: String = ""
-        val name = StringBuilder()
-        val arguments = StringBuilder()
     }
 }

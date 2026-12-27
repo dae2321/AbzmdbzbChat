@@ -3,6 +3,9 @@ package com.abzmdbzb.chat.core.agent
 import com.abzmdbzb.chat.core.agent.AgentLoopGuard.Action
 import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.engine.ChatBackend
+import com.abzmdbzb.chat.core.engine.ChatRequestContext
+import com.abzmdbzb.chat.core.engine.ChatResult
+import com.abzmdbzb.chat.core.model.newId
 import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.protocol.ChatDelta
@@ -13,6 +16,11 @@ import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.ToolOutput
 import com.abzmdbzb.chat.core.tools.ToolRegistry
 import com.abzmdbzb.chat.core.tools.truncateToolOutput
+import com.abzmdbzb.chat.core.tools.runToolInterruptibly
+import com.abzmdbzb.chat.core.tools.validateToolArguments
+import com.abzmdbzb.chat.model.ToolReceipt
+import com.abzmdbzb.chat.model.isVerificationCommand
+import com.abzmdbzb.chat.model.ToolStatus
 import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.FileChange
@@ -21,7 +29,8 @@ import com.abzmdbzb.chat.model.PlanStepStatus
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
 import com.abzmdbzb.chat.model.UsageInfo
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -31,6 +40,36 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+
+internal class StreamingReply(
+    private val publish: suspend (String, String, UsageInfo?) -> Unit,
+) {
+    private val content = StringBuilder()
+    private val reasoning = StringBuilder()
+    private var lastFlush = 0L
+    private var pending = false
+    var usage: UsageInfo? = null
+        private set
+
+    suspend fun accept(delta: ChatDelta, now: Long = nowMillis()) {
+        val firstText = content.isEmpty() && delta.content.isNotEmpty()
+        val firstReasoning = reasoning.isEmpty() && delta.reasoning.isNotEmpty()
+        if (delta.content.isNotEmpty()) content.append(delta.content)
+        if (delta.reasoning.isNotEmpty()) reasoning.append(delta.reasoning)
+        usage = delta.usage ?: usage
+        pending = pending || delta.content.isNotEmpty() || delta.reasoning.isNotEmpty() || delta.usage != null
+        if (firstText || firstReasoning || now - lastFlush >= 32L || now < lastFlush || delta.finishReason != null) {
+            lastFlush = now
+            flush()
+        }
+    }
+
+    suspend fun flush() {
+        if (!pending) return
+        pending = false
+        publish(content.toString(), reasoning.toString(), usage)
+    }
+}
 
 data class AgentRunResult(
     val success: Boolean,
@@ -45,6 +84,7 @@ data class AgentRunResult(
 /** Agent 运行时与界面/存储之间的回调：控制器负责把每一步助手消息与工具结果写入会话并刷新 UI。 */
 interface AgentSession {
     suspend fun onAssistantStart(model: String): String
+    suspend fun onStepResponse(messageId: String, result: ChatResult) {}
     suspend fun onAssistantDelta(messageId: String, content: String, reasoning: String, usage: UsageInfo?)
     suspend fun onAssistantDone(
         messageId: String,
@@ -67,7 +107,10 @@ interface AgentSession {
         ok: Boolean,
         durationMs: Long,
         fileChanges: List<FileChange> = emptyList(),
+        receipt: ToolReceipt,
     ): ChatMessage
+
+    suspend fun beforeToolExecution(call: ToolCallItem, tool: ToolDef, approval: String): String? = null
 
     /** 有副作用的工具执行前询问用户是否允许 */
     suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean
@@ -114,6 +157,7 @@ class AgentRuntime(
         val ok: Boolean,
         val images: List<String> = emptyList(),
         val fileChanges: List<FileChange> = emptyList(),
+        val receipt: ToolReceipt = ToolReceipt(if (ok) ToolStatus.SUCCESS else ToolStatus.SKIPPED),
     )
 
     suspend fun run(
@@ -129,6 +173,7 @@ class AgentRuntime(
         referenceContext: String = "",
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
+        val advertised = tools.associateBy { it.name }
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
         val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps, referenceContext)
         val toolSchemaChars = specs.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
@@ -139,6 +184,31 @@ class AgentRuntime(
                 ?: CONTEXT_BUDGET_CHARS
         }
         val loopGuard = AgentLoopGuard()
+        val previous = history.drop(history.indexOfLast { it.role == Role.USER && !it.guidance }.coerceAtLeast(0))
+        val goalId = previous.firstOrNull { it.role == Role.USER && !it.guidance }?.runId.orEmpty()
+        var preferredModel = previous.lastOrNull { it.role == Role.ASSISTANT && it.error == null && it.model.isNotBlank() }?.model.orEmpty()
+        val completed = mutableSetOf<String>()
+        val passedChecks = mutableSetOf<String>()
+        val declarations = previous.filter { it.toolCalls.isNotEmpty() }.associateBy { it.id }
+        for (result in previous.filter { it.role == Role.TOOL }) {
+            val receipt = result.toolReceipt ?: continue
+            val call = declarations[result.stepId]?.toolCalls?.firstOrNull { it.id == result.toolCallId } ?: continue
+            val args = runCatching { Json.parseToJsonElement(call.arguments).jsonObject }.getOrNull() ?: continue
+            val signature = AgentLoopGuard.signature(call.name, args)
+            if (receipt.status in setOf(ToolStatus.CANCELLED, ToolStatus.SKIPPED)) continue
+            if (!receipt.readOnly && receipt.ok && result.fileChanges.isNotEmpty()) {
+                loopGuard.onProgress()
+                passedChecks.clear()
+            }
+            if (receipt.ok && result.isVerificationCommand()) {
+                passedChecks += signature
+            } else if (receipt.ok && !receipt.readOnly && call.name != "update_plan" || receipt.status == ToolStatus.UNKNOWN) {
+                completed += signature
+            } else if (!receipt.ok) {
+                loopGuard.check(signature)
+                loopGuard.onFailure(signature, result.content)
+            }
+        }
         var toolRuns = 0
         var lastContent = ""
         var lastReasoning = ""
@@ -151,6 +221,9 @@ class AgentRuntime(
             if (guidance.isNotEmpty()) llmHistory.addAll(guidance)
             // 发送前压缩历史，避免长任务撑爆上下文窗口（预算已扣除输出预留、系统提示词与工具定义占用）
             val compacted = ContextCompactor.compact(llmHistory, effectiveBudgetChars)
+            if (compacted.afterChars > effectiveBudgetChars) {
+                return AgentRunResult(false, lastContent, lastReasoning, "目标、引导或附件超过可用上下文，请缩小范围后重试。", step - 1, toolRuns, anyCompacted)
+            }
             if (compacted.compacted) {
                 llmHistory.clear()
                 llmHistory.addAll(compacted.messages)
@@ -159,24 +232,28 @@ class AgentRuntime(
             }
 
             val assistantId = session.onAssistantStart(displayModel)
-            val accContent = StringBuilder()
-            val accReasoning = StringBuilder()
-            var stepUsage: UsageInfo? = null
-            val result = engine.chat(
-                config = config,
-                model = model,
-                messages = llmHistory,
-                systemPrompt = systemPrompt,
-                tools = specs,
-                maxOutputTokens = maxOutputTokens,
-                onDelta = { d: ChatDelta ->
-                    if (d.content.isNotEmpty()) accContent.append(d.content)
-                    if (d.reasoning.isNotEmpty()) accReasoning.append(d.reasoning)
-                    if (d.usage != null) stepUsage = d.usage
-                    session.onAssistantDelta(assistantId, accContent.toString(), accReasoning.toString(), stepUsage)
-                },
-            )
-            val usage = result.usage ?: stepUsage
+            val updates = StreamingReply { content, reasoning, usage ->
+                session.onAssistantDelta(assistantId, content, reasoning, usage)
+            }
+            val request = ChatRequestContext(newId("req"), goalId, assistantId, preferredModel)
+            val result = try {
+                withContext(request) {
+                    engine.chat(
+                        config = config,
+                        model = model,
+                        messages = llmHistory,
+                        systemPrompt = systemPrompt,
+                        tools = specs,
+                        maxOutputTokens = maxOutputTokens,
+                        onDelta = { updates.accept(it) },
+                    )
+                }
+            } finally {
+                updates.flush()
+            }
+            if (result.success && result.model.isNotBlank()) preferredModel = result.model
+            session.onStepResponse(assistantId, result.copy(requestId = result.requestId.ifBlank { request.requestId }))
+            val usage = result.usage ?: updates.usage
             if (!result.success) {
                 session.onAssistantDone(
                     assistantId, result.content, result.reasoning, emptyList(),
@@ -187,7 +264,13 @@ class AgentRuntime(
 
             lastContent = result.content
             lastReasoning = result.reasoning
-            val calls = result.toolCalls
+            val prepared = result.toolCalls.map { prepareCall(it, advertised[it.name]) }
+            val calls = prepared.map { it.call.copy(arguments = it.argsObj.toString()) }
+            if (calls.any { it.id.isBlank() || it.name.isBlank() } || calls.distinctBy { it.id }.size != calls.size) {
+                val error = "工具调用 ID 或名称无效，已停止执行。"
+                session.onAssistantDone(assistantId, result.content, result.reasoning, emptyList(), result.finishReason, usage, error)
+                return AgentRunResult(false, result.content, result.reasoning, error, step, toolRuns, anyCompacted)
+            }
             val assistantMsg = ChatMessage(
                 id = assistantId,
                 role = Role.ASSISTANT,
@@ -205,7 +288,7 @@ class AgentRuntime(
             if (calls.isEmpty()) {
                 // 模型刚准备给出最终答复时收到了运行中引导：继续下一轮，让模型结合引导补充或修正
                 val lateGuidance = session.takeGuidanceMessages()
-                if (lateGuidance.isNotEmpty() && step < maxSteps) {
+                if (lateGuidance.isNotEmpty()) {
                     llmHistory.addAll(lateGuidance)
                     emptyFinalRetries = 0
                     continue
@@ -213,106 +296,128 @@ class AgentRuntime(
                 // 个别思考模型偶尔只输出思考过程就结束回合；给一次明确提醒让它补上最终答复，避免界面出现空白回答。
                 if (result.content.isBlank() && emptyFinalRetries < 1 && step < maxSteps) {
                     emptyFinalRetries++
-                    llmHistory.add(ChatMessage(role = Role.USER, content = "请直接输出给用户的最终答复，不要只输出思考过程。"))
+                    llmHistory.add(ChatMessage(role = Role.USER, content = "请直接输出给用户的最终答复，不要只输出思考过程。", guidance = true))
                     continue
+                }
+                if (result.content.isBlank()) {
+                    return AgentRunResult(false, result.content, result.reasoning, "模型没有返回有效答复", step, toolRuns, anyCompacted)
                 }
                 return AgentRunResult(true, result.content, result.reasoning, null, step, toolRuns, anyCompacted)
             }
 
-            val prepared = calls.map { prepareCall(it) }
-            val guardDecisions = prepared.map { p ->
-                val signature = if (p.argsError == null) {
+            val signatures = prepared.map { p ->
+                if (p.argsError == null) {
                     AgentLoopGuard.signature(p.call.name, p.argsObj)
                 } else {
                     "${p.call.name}|raw:${p.call.arguments.trim()}"
                 }
-                loopGuard.check(signature)
             }
-            val stopDecision = guardDecisions.firstOrNull { it.action == Action.STOP }
-            if (stopDecision != null) {
-                val stopText = stopDecision.message.ifBlank { "检测到重复调用，已停止本轮。" }
-                prepared.forEachIndexed { index, p ->
-                    session.onToolStart(p.call, p.argsObj.toString())
-                    val msg = guardDecisions[index].message.takeIf { guardDecisions[index].action == Action.STOP } ?: stopText
-                    emitToolResult(session, llmHistory, p, ToolRunOutcome(msg, false), 0)
-                }
-                return AgentRunResult(false, lastContent, lastReasoning, stopText, step, toolRuns, anyCompacted)
-            }
-
             // 同一轮多个只读工具（非 update_plan）并行执行；有重复跳过项时退回顺序处理，便于逐条给出提示
-            val canRunParallel = prepared.size > 1 && guardDecisions.all { it.action == Action.ALLOW } && prepared.all {
-                it.argsError == null && it.tool != null && it.tool.readOnly && it.call.name != "update_plan"
+            val readBatch = prepared.size > 1 && signatures.distinct().size == prepared.size && prepared.all {
+                it.argsError == null && it.tool != null && it.tool.readOnly && !it.tool.requiresApproval && it.call.name != "update_plan"
             }
+            val guardDecisions = if (readBatch) signatures.map(loopGuard::check) else emptyList()
+            val canRunParallel = readBatch && guardDecisions.all { it.action == Action.ALLOW }
             if (canRunParallel) {
-                prepared.forEach { session.onToolStart(it.call, it.argsObj.toString()) }
-                val started = nowMillis()
-                val outputs = withContext(Dispatchers.Default) {
-                    coroutineScope {
-                        prepared.map { p ->
-                            async { registry.executeOutput(p.call.name, p.argsObj) }
+                for (batch in prepared.chunked(4)) {
+                    val results = coroutineScope {
+                        batch.map { p ->
+                            session.onToolStart(p.call, p.argsObj.toString())
+                            val blocked = session.beforeToolExecution(p.call.copy(arguments = p.argsObj.toString()), requireNotNull(p.tool), "")
+                            async {
+                                val started = nowMillis()
+                                val outcome = if (blocked == null) executeRegistered(p) else ToolRunOutcome(blocked, false)
+                                outcome to (nowMillis() - started).coerceAtLeast(1)
+                            }
                         }.awaitAll()
                     }
-                }
-                val elapsedEach = ((nowMillis() - started) / prepared.size).coerceAtLeast(1)
-                outputs.forEachIndexed { index, exec ->
-                    val p = prepared[index]
-                    val outcome = exec.fold(
-                        onSuccess = { out -> ToolRunOutcome(truncateToolOutput(out.text, MAX_TOOL_RESULT), true, out.imagesBase64, out.fileChanges) },
-                        onFailure = { e -> ToolRunOutcome("工具执行失败：${e.message ?: e::class.simpleName ?: "未知错误"}", false) },
-                    )
-                    toolRuns++
-                    emitToolResult(session, llmHistory, p, outcome, elapsedEach)
+                    results.forEachIndexed { index, (outcome, elapsed) ->
+                        val p = batch[index]
+                        if (outcome.receipt.status != ToolStatus.SKIPPED) toolRuns++
+                        if (!outcome.ok) loopGuard.onFailure(AgentLoopGuard.signature(p.call.name, p.argsObj), outcome.text)
+                        emitToolResult(session, llmHistory, p, outcome, elapsed)
+                    }
                 }
                 continue
             }
 
+            val pendingGuidance = mutableListOf<ChatMessage>()
             for ((index, p) in prepared.withIndex()) {
-                val decision = guardDecisions[index]
-                val argsJson = p.argsObj.toString()
-                session.onToolStart(p.call, argsJson)
+                currentCoroutineContext().ensureActive()
+                val decision = guardDecisions.getOrNull(index) ?: loopGuard.check(signatures[index])
+                if (decision.action == Action.STOP) {
+                    val stopText = decision.message.ifBlank { "检测到重复调用，已停止本轮。" }
+                    for (remaining in prepared.drop(index)) {
+                        session.onToolStart(remaining.call, remaining.argsObj.toString())
+                        emitToolResult(session, llmHistory, remaining, ToolRunOutcome(stopText, false), 0)
+                    }
+                    return AgentRunResult(false, lastContent, lastReasoning, stopText, step, toolRuns, anyCompacted)
+                }
+                session.onToolStart(p.call, p.argsObj.toString())
                 val started = nowMillis()
-                val outcome: ToolRunOutcome = if (decision.action == Action.SKIP) {
-                    ToolRunOutcome(decision.message, false)
-                } else when {
+                var approval = ""
+                val tool = p.tool
+                val outcome = when {
+                    decision.action == Action.SKIP -> ToolRunOutcome(decision.message, false)
+                    signatures[index] in completed || signatures[index] in passedChecks -> ToolRunOutcome("检查点已记录相同操作，未重复执行。请核对已有回执。", false)
+                    tool == null -> ToolRunOutcome("未知工具：${p.call.name}（可用工具：${advertised.keys.joinToString("、")}）", false)
                     p.argsError != null -> ToolRunOutcome(p.argsError, false)
+                    accessMode == AgentAccessMode.READ_ONLY && !tool.readOnly ->
+                        ToolRunOutcome("当前为只读模式，工具 ${p.call.name} 不可用。", false, receipt = ToolReceipt(ToolStatus.REJECTED))
                     p.call.name == "update_plan" -> applyPlanTool(p.argsObj, session)
-                    p.tool == null -> ToolRunOutcome(
-                        "未知工具：${p.call.name}（可用工具：${registry.list().joinToString("、") { it.name }}）",
-                        false,
-                    )
-                    accessMode == AgentAccessMode.READ_ONLY && !p.tool.readOnly -> ToolRunOutcome(
-                        "当前为只读模式，工具 ${p.call.name} 不可用。请只使用只读工具完成任务，或提示用户切换 Agent 权限模式。",
-                        false,
-                    )
-                    accessMode != AgentAccessMode.AUTO && p.tool.requiresApproval -> {
-                        val approval = session.requestApprovalDecision(p.tool, p.argsObj)
-                        if (approval == ApprovalDecision.REJECT) {
-                            ToolRunOutcome("用户拒绝执行工具 ${p.call.name}，请换一种方式或先向用户说明。", false)
-                        } else {
-                            executeRegistered(p)
+                    else -> {
+                        if (!tool.readOnly || tool.requiresApproval) pendingGuidance += session.takeGuidanceMessages()
+                        if (pendingGuidance.isEmpty() && accessMode != AgentAccessMode.AUTO && tool.requiresApproval) {
+                            approval = session.requestApprovalDecision(tool, p.argsObj).name
+                            pendingGuidance += session.takeGuidanceMessages()
+                        } else if (!tool.readOnly && pendingGuidance.isEmpty()) {
+                            approval = if (accessMode == AgentAccessMode.AUTO) "AUTO" else "PREAPPROVED"
+                        }
+                        currentCoroutineContext().ensureActive()
+                        when {
+                            pendingGuidance.isNotEmpty() -> ToolRunOutcome("收到新引导，旧动作未执行，请结合最新要求重新判断。", false)
+                            approval == ApprovalDecision.REJECT.name -> ToolRunOutcome(
+                                "用户拒绝执行工具 ${p.call.name}，请向用户说明。", false, receipt = ToolReceipt(ToolStatus.REJECTED),
+                            )
+                            registry.get(tool.name) !== tool -> ToolRunOutcome("工具已变更，本次未执行。", false)
+                            else -> {
+                                val blocked = session.beforeToolExecution(p.call.copy(arguments = p.argsObj.toString()), tool, approval)
+                                if (blocked != null) ToolRunOutcome(blocked, false)
+                                else {
+                                    currentCoroutineContext().ensureActive()
+                                    toolRuns++
+                                    executeRegistered(p)
+                                }
+                            }
                         }
                     }
-                    else -> executeRegistered(p)
                 }
                 if (decision.action == Action.ALLOW) {
-                    toolRuns++
-                    // 成功的写/改/终端/浏览器等变更操作改变了环境，允许之后重新执行相同命令（例如改完代码再跑测试）
-                    if (outcome.ok && p.tool != null && !p.tool.readOnly && p.call.name != "update_plan") {
-                        loopGuard.onProgress()
+                    if (!outcome.ok && pendingGuidance.isEmpty()) {
+                        loopGuard.onFailure(signatures[index], outcome.text)
+                    } else if (outcome.ok && tool != null && !tool.readOnly && p.call.name != "update_plan") {
+                        if (p.call.name in setOf("run_command", "terminal_run")) {
+                            if (isVerificationCommand(p.call.name, p.argsObj.toString())) passedChecks += signatures[index]
+                            else completed += signatures[index]
+                        } else {
+                            loopGuard.onProgress(keepLast = index < prepared.lastIndex)
+                            if (outcome.fileChanges.isNotEmpty()) passedChecks.clear()
+                        }
                     }
                 }
-                val elapsed = nowMillis() - started
-                emitToolResult(session, llmHistory, p, outcome, elapsed)
+                val recorded = outcome.copy(receipt = outcome.receipt.copy(approval = approval))
+                emitToolResult(session, llmHistory, p, recorded, (nowMillis() - started).coerceAtLeast(0))
             }
+            llmHistory += pendingGuidance
         }
 
         val err = "已达到最大工具调用轮数（$maxSteps 轮），已停止。"
         return AgentRunResult(false, lastContent, lastReasoning, err, maxSteps, toolRuns, anyCompacted)
     }
 
-    private fun prepareCall(call: ToolCallItem): PreparedCall {
-        val tool = registry.get(call.name)
-        val cleaned = removeTrailingCommas(stripWrappingFence(call.arguments)).ifBlank { "{}" }
+    private fun prepareCall(call: ToolCallItem, advertised: ToolDef?): PreparedCall {
+        val tool = advertised?.takeIf { registry.get(call.name) === it }
+        val cleaned = removeTrailingCommas(stripWrappingFence(call.arguments))
         val parsed = runCatching { Json.parseToJsonElement(cleaned).jsonObject }
         val argsObj = parsed.getOrNull() ?: JsonObject(emptyMap())
         val error = parsed.exceptionOrNull()?.let {
@@ -326,19 +431,23 @@ class AgentRuntime(
         return PreparedCall(
             call = call,
             argsObj = argsObj,
-            argsError = error,
+            argsError = error ?: tool?.let { validateToolArguments(argsObj, it.parameters) },
             tool = tool,
         )
     }
 
     private suspend fun executeRegistered(p: PreparedCall): ToolRunOutcome {
-        val executedOutput = withContext(Dispatchers.Default) { registry.executeOutput(p.call.name, p.argsObj) }
+        val tool = requireNotNull(p.tool)
+        if (registry.get(p.call.name) !== tool) return ToolRunOutcome("工具已变更，本次未执行。", false)
+        val executedOutput = runToolInterruptibly { registry.executeOutput(tool, p.argsObj) }
         return executedOutput.fold(
             onSuccess = { out: ToolOutput ->
-                ToolRunOutcome(truncateToolOutput(out.text, MAX_TOOL_RESULT), true, out.imagesBase64, out.fileChanges)
+                val text = truncateToolOutput(out.text, MAX_TOOL_RESULT)
+                val receipt = out.receipt.copy(truncated = out.receipt.truncated || text != out.text)
+                ToolRunOutcome(text, receipt.ok, out.imagesBase64, out.fileChanges, receipt)
             },
             onFailure = { cause ->
-                ToolRunOutcome("工具执行失败：${cause.message ?: cause::class.simpleName ?: "未知错误"}", false)
+                ToolRunOutcome("工具执行失败：${cause.message ?: cause::class.simpleName ?: "未知错误"}", false, receipt = ToolReceipt(ToolStatus.FAILED))
             },
         )
     }
@@ -387,13 +496,15 @@ class AgentRuntime(
         elapsedMs: Long,
     ) {
         val argsJson = p.argsObj.toString()
-        val emitted = session.onToolResult(p.call, argsJson, outcome.text, outcome.ok, elapsedMs, outcome.fileChanges)
+        val receipt = outcome.receipt.copy(readOnly = p.tool?.readOnly == true)
+        val emitted = session.onToolResult(p.call, argsJson, outcome.text, receipt.ok, elapsedMs, outcome.fileChanges, receipt)
         llmHistory.add(
             emitted.copy(
                 role = Role.TOOL,
                 toolCallId = p.call.id,
                 toolName = p.call.name,
-                toolArgs = argsJson,
+                toolArgs = "",
+                toolReceipt = receipt,
                 content = outcome.text,
                 imagesBase64 = outcome.images,
             )

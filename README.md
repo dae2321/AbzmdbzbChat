@@ -1,4 +1,4 @@
-# Abzmdbzb AI
+# YunRun AI
 
 基于 Kotlin + Compose Multiplatform 的 AI 对话与 Agent 套件：
 
@@ -60,7 +60,7 @@ gatewayServer/              # Ubuntu arm64 网关服务端桌面程序（复用 
 环境：JDK 17+（推荐 21）、Android SDK（`local.properties` 中填写 `sdk.dir`）。
 
 ```bash
-# Windows 客户端运行 / 打包（输出：composeApp/build/compose/binaries/main/app/AbzmdbzbAI）
+# Windows 客户端运行 / 打包（输出：composeApp/build/compose/binaries/main/app/YunRunAI）
 ./gradlew :composeApp:run
 ./gradlew :composeApp:createDistributable
 
@@ -97,7 +97,7 @@ cd AbzmdbzbGateway
 - **客户端默认目录**：Windows `%USERPROFILE%\.abzmdbzb-chat`，Android 应用私有目录 `files/`；可用环境变量 `ABZMDBZB_DATA_DIR` 或 JVM 参数 `-Dabzmdbzb.dataDir=<目录>` 覆盖。包含 `gateway_config.json`（客户端只保存 `gatewayUrl` / `gatewayToken`、工作区、主题、MCP 与 Skill 设置）、`conversations.json`、`plugins.json`；浏览器配置与截图保存在 `browser-profile/`、`browser-screenshots/`、`computer-screenshots/`。
 - **服务端目录**：默认 `~/.abzmdbzb-gateway`，可用 `--data-dir <目录>` 覆盖。包含 `gateway_config.json`（上游渠道、密钥池、调度算法）与 `server_config.json`（监听地址、端口、访问令牌）。
 
-> 提示：若 Windows 安全软件拦截新编译的未签名 `AbzmdbzbAI.exe` 写入用户目录，请将其加入信任，或设置 `ABZMDBZB_DATA_DIR` 指向可写目录。
+> 提示：若 Windows 安全软件拦截新编译的未签名 `YunRunAI.exe` 写入用户目录，请将其加入信任，或设置 `ABZMDBZB_DATA_DIR` 指向可写目录。
 
 ## 下载
 

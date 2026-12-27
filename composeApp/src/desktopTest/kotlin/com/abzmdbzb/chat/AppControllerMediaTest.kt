@@ -154,6 +154,7 @@ class AppControllerMediaTest {
         mock.start()
 
         try {
+            com.abzmdbzb.chat.core.store.ConfigStore().save(localTestConfig())
             val controller = AppController(scope)
             controller.saveGatewayConnection(baseUrl, "tok")
             waitUntil { controller.gatewayState == GatewayConnectionState.ONLINE && controller.mediaModels.isNotEmpty() }
@@ -205,7 +206,7 @@ class AppControllerMediaTest {
             controller.generateMedia("雪地里的橘猫", "image")
             waitUntil {
                 val last = controller.activeConversation().messages.lastOrNull()
-                last?.role == Role.ASSISTANT && last.mediaStatus == "completed"
+                last?.role == Role.ASSISTANT && last.mediaStatus == "completed" && controller.generatingConversationId == null
             }
             val imgConv = controller.activeConversation()
             assertEquals("雪地里的橘猫", imgConv.title)
@@ -242,7 +243,7 @@ class AppControllerMediaTest {
             controller.generateMedia("海浪拍打礁石", "video")
             waitUntil(timeoutMs = 25_000) {
                 val last = controller.activeConversation().messages.lastOrNull()
-                last?.role == Role.ASSISTANT && last.mediaStatus == "completed"
+                last?.role == Role.ASSISTANT && last.mediaStatus == "completed" && controller.generatingConversationId == null
             }
             val vidConv = controller.activeConversation()
             val vidAssistant = vidConv.messages.last()
@@ -266,26 +267,26 @@ class AppControllerMediaTest {
             controller.generateMedia("retry_video 测试", "video")
             waitUntil {
                 val last = controller.activeConversation().messages.lastOrNull()
-                last?.role == Role.ASSISTANT && last.mediaStatus == "failed"
+                last?.role == Role.ASSISTANT && last.mediaStatus == "failed" && controller.generatingConversationId == null
             }
             val failedMsg = controller.activeConversation().messages.last()
             assertNotNull(failedMsg.error)
             assertTrue(failedMsg.error!!.contains("mock failure"), failedMsg.error)
             assertEquals(0, failedMsg.media.size)
             assertNotNull(controller.notice)
-            controller.retryLast()
+            assertEquals(SendResult.ACCEPTED, controller.retryLast())
             waitUntil(timeoutMs = 25_000) {
                 val conv = controller.store.conversations.firstOrNull { it.id == retryConvId }
                 val last = conv?.messages?.lastOrNull()
-                last?.role == Role.ASSISTANT && last.mediaStatus == "completed"
+                last?.role == Role.ASSISTANT && last.mediaStatus == "completed" && controller.generatingConversationId == null
             }
             val retriedConv = controller.store.conversations.first { it.id == retryConvId }
             val retriedLast = retriedConv.messages.last()
             assertNull(retriedLast.error)
             assertEquals(1, retriedLast.media.size)
             assertEquals("/api/media/files/mockvid.mp4", retriedLast.media.single().fileUrl)
-            // 重试前移除了失败的助手消息，只保留重试后的用户 + 助手消息
-            assertEquals(2, retriedConv.messages.count { it.role == Role.USER || it.role == Role.ASSISTANT })
+            assertEquals(4, retriedConv.messages.count { it.role == Role.USER || it.role == Role.ASSISTANT })
+            assertEquals(failedMsg, retriedConv.messages.first { it.id == failedMsg.id })
             assertTrue(controller.generatingConversationId == null)
         } finally {
             scope.cancel()

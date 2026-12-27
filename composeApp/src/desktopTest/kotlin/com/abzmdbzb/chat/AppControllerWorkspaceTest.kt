@@ -19,6 +19,7 @@ class AppControllerWorkspaceTest {
         System.setProperty("user.home", tempHome.absolutePath)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
+            com.abzmdbzb.chat.core.store.ConfigStore().save(localTestConfig())
             val controller = AppController(scope)
 
             // 初始：仅默认工作区，初始会话归于默认工作区，Agent 目录为默认目录

@@ -10,6 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.sp
+import com.abzmdbzb.chat.ui.theme.appMonoFont
 
 sealed interface MdBlock {
     data class Paragraph(val text: String) : MdBlock
@@ -101,7 +102,7 @@ fun buildInlineMarkdown(
                     val code = text.substring(i + 1, end)
                     withStyle(
                         SpanStyle(
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = appMonoFont(),
                             background = codeBg,
                             color = codeFg,
                             fontSize = 13.sp,

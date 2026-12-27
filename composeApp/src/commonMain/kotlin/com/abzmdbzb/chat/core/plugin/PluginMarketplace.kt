@@ -16,7 +16,7 @@ class PluginMarketplace(private val transport: HttpTransport) {
                 method = "GET",
                 headers = mapOf(
                     "Accept" to "application/json",
-                    "User-Agent" to "AbzmdbzbAI/${com.abzmdbzb.chat.APP_VERSION_NAME}",
+                    "User-Agent" to "YunRuan/${com.abzmdbzb.chat.APP_VERSION_NAME}",
                 ),
             )
         )
@@ -31,7 +31,7 @@ class PluginMarketplace(private val transport: HttpTransport) {
                 method = "GET",
                 headers = mapOf(
                     "Accept" to "application/json, text/plain, */*",
-                    "User-Agent" to "AbzmdbzbAI/${com.abzmdbzb.chat.APP_VERSION_NAME}",
+                    "User-Agent" to "YunRuan/${com.abzmdbzb.chat.APP_VERSION_NAME}",
                 ),
             )
         )

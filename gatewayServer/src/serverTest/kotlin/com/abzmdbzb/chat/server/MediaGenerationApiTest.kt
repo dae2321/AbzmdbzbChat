@@ -85,6 +85,7 @@ class MediaGenerationApiTest {
         val videoBodies = CopyOnWriteArrayList<String>()
         val agnesQueries = CopyOnWriteArrayList<String>()
         val videoCreateCount = AtomicInteger(0)
+        val videoAttempts = AtomicInteger(0)
         val pollCounts = ConcurrentHashMap<String, AtomicInteger>()
         val imageAuthHeaders = CopyOnWriteArrayList<String>()
 
@@ -106,8 +107,13 @@ class MediaGenerationApiTest {
         mock.createContext("/v1/videos") { ex ->
             val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
             videoBodies.add(body)
-            val n = videoCreateCount.incrementAndGet()
-            jsonExchange(ex, 200, """{"video_id":"up-video-$n","status":"queued","progress":0}""")
+            val attempt = videoAttempts.incrementAndGet()
+            if (body.contains("queue_full_all") || attempt == 1) {
+                jsonExchange(ex, 503, """{"code":"video_queue_full","message":"video queue is full, please retry later","data":null}""")
+            } else {
+                val n = videoCreateCount.incrementAndGet()
+                jsonExchange(ex, 200, """{"video_id":"up-video-$n","status":"queued","progress":0}""")
+            }
         }
         mock.createContext("/agnesapi") { ex ->
             val raw = ex.requestURI.rawQuery.orEmpty()
@@ -157,7 +163,12 @@ class MediaGenerationApiTest {
                 )
             )
             val port = ServerSocket(0).use { it.localPort }
-            server = ServerController(dir.absolutePath, autoStart = false)
+            server = ServerController(
+                dir.absolutePath,
+                autoStart = false,
+                videoSubmitTimeoutMs = 2_500L,
+                videoRetryDelayMs = 150L,
+            )
             server.updateServerSettings("127.0.0.1", port, "secret-token")
             assertTrue(server.serverRunning, "服务端应成功监听：${server.serverError}")
             val baseUrl = "http://127.0.0.1:$port"
@@ -176,7 +187,7 @@ class MediaGenerationApiTest {
                 images.map { it.id },
             )
             assertEquals(
-                listOf("agnes-video-2.5-flash", "agnes-video-2.5"),
+                listOf("agnes-video-2.5-flash"),
                 videos.map { it.id },
             )
             assertEquals("agnes-image-2.5-flash", catalog.defaultImageModel)
@@ -188,7 +199,8 @@ class MediaGenerationApiTest {
             assertEquals(listOf("1K"), img20.sizes)
             assertEquals(listOf("1:1"), img20.aspectRatios)
             val vid25 = videos.first { it.id == "agnes-video-2.5-flash" }
-            assertEquals(listOf("720P", "1080P", "1K", "2K"), vid25.sizes)
+            assertEquals(listOf("720P"), vid25.sizes)
+            assertEquals(6, vid25.aspectRatios.size)
             assertEquals(4, vid25.minSeconds)
             assertEquals(12, vid25.maxSeconds)
 
@@ -235,7 +247,7 @@ class MediaGenerationApiTest {
                     prompt = "海浪拍打礁石",
                     mode = "text",
                     seconds = "6",
-                    size = "1080P",
+                    size = "720P",
                     aspectRatio = "9:16",
                 ),
             ).getOrElse { error("createVideoTask 失败：${it.message}") }
@@ -256,9 +268,31 @@ class MediaGenerationApiTest {
             val firstVideoBody = videoBodies.first()
             assertTrue(firstVideoBody.contains("\"model\":\"agnes-video-2.5-flash\""), firstVideoBody)
             assertTrue(firstVideoBody.contains("\"seconds\":\"6\""), firstVideoBody)
-            assertTrue(firstVideoBody.contains("\"size\":\"1080P\""), firstVideoBody)
+            assertTrue(firstVideoBody.contains("\"size\":\"720P\""), firstVideoBody)
             assertTrue(firstVideoBody.contains("\"aspect_ratio\":\"9:16\""), firstVideoBody)
             assertTrue(agnesQueries.any { it.contains("video_id=up-video-1") && it.contains("model_name=agnes-video-2.5-flash") })
+
+            // 队列满：本地任务立即返回排队中，后台自动轮换密钥重试；全部队列满且超过等待窗口后任务失败并给出队列繁忙原因
+            val queuedFull = client.createVideoTask(
+                baseUrl, token,
+                RemoteVideoRequest(
+                    model = "agnes-video-2.5-flash",
+                    prompt = "queue_full_all",
+                    mode = "text",
+                    seconds = "4",
+                    size = "720P",
+                    aspectRatio = "16:9",
+                ),
+            ).getOrElse { error("队列满时应先返回本地排队任务而不是直接失败：${it.message}") }
+            assertTrue(queuedFull.status == "queued" || queuedFull.status == "in_progress", "本地任务初始状态：${queuedFull.status}")
+            var fullTask = queuedFull
+            val fullDeadline = System.currentTimeMillis() + 15_000
+            while (fullTask.status != "failed" && fullTask.status != "completed" && System.currentTimeMillis() < fullDeadline) {
+                delay(200)
+                fullTask = client.videoTask(baseUrl, token, queuedFull.id).getOrElse { error("查询队列满任务失败：${it.message}") }
+            }
+            assertEquals("failed", fullTask.status, "全部队列满超过等待窗口后应失败：${fullTask.error}")
+            assertTrue(fullTask.error.orEmpty().contains("队列"), fullTask.error.orEmpty())
 
             // 视频任务取消
             val cancelCreated = client.createVideoTask(

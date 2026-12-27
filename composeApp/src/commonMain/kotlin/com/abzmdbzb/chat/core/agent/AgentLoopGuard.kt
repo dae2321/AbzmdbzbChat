@@ -18,6 +18,11 @@ class AgentLoopGuard(private val maxCallsWithoutProgress: Int = 3) {
 
     private var lastSignature: String = ""
     private val callCounts = mutableMapOf<String, Int>()
+    private val failed = mutableMapOf<String, String>()
+
+    fun onFailure(signature: String, evidence: String) {
+        failed[signature] = evidence.take(320)
+    }
 
     fun check(signature: String): Decision {
         val count = (callCounts[signature] ?: 0) + 1
@@ -31,6 +36,9 @@ class AgentLoopGuard(private val maxCallsWithoutProgress: Int = 3) {
                 "检测到重复调用同一工具且参数没有变化，已停止本轮以避免空转。请查看已有工具结果后再决定下一步。",
             )
         }
+        failed[signature]?.let {
+            return Decision(Action.SKIP, "重复调用已跳过，上次结果为 $it。请先检查失败原因或修改前置条件。")
+        }
         if (sameAsLast) {
             return Decision(
                 Action.SKIP,
@@ -41,9 +49,10 @@ class AgentLoopGuard(private val maxCallsWithoutProgress: Int = 3) {
     }
 
     /** 成功的变更类操作会改变环境，之前调用过的工具可能产生新结果，允许重新调用。 */
-    fun onProgress() {
-        lastSignature = ""
+    fun onProgress(keepLast: Boolean = false) {
+        if (!keepLast) lastSignature = ""
         callCounts.clear()
+        failed.clear()
     }
 
     companion object {

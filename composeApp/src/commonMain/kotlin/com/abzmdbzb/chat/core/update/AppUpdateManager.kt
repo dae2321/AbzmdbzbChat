@@ -47,7 +47,7 @@ class AppUpdateManager(private val transport: HttpTransport) {
                 method = "GET",
                 headers = mapOf(
                     "Accept" to "application/vnd.github+json",
-                    "User-Agent" to "AbzmdbzbAI/$APP_VERSION_NAME",
+                    "User-Agent" to "YunRuan/$APP_VERSION_NAME",
                     "X-GitHub-Api-Version" to "2022-11-28",
                 ),
             )
@@ -67,7 +67,7 @@ class AppUpdateManager(private val transport: HttpTransport) {
             HttpRequest(
                 url = asset.downloadUrl,
                 method = "GET",
-                headers = mapOf("User-Agent" to "AbzmdbzbAI/$APP_VERSION_NAME"),
+                headers = mapOf("User-Agent" to "YunRuan/$APP_VERSION_NAME"),
                 readTimeoutMs = 600_000,
             ),
             path,

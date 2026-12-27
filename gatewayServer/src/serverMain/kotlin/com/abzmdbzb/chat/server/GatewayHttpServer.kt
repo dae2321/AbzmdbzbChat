@@ -3,6 +3,10 @@ package com.abzmdbzb.chat.server
 import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.engine.ChatResult
 import com.abzmdbzb.chat.core.protocol.ToolSpec
+import com.abzmdbzb.chat.core.model.ReasoningResolver
+import com.abzmdbzb.chat.core.protocol.GenerationControls
+import com.abzmdbzb.chat.core.protocol.OutputSchema
+import com.abzmdbzb.chat.core.protocol.linkToolResults
 import com.abzmdbzb.chat.core.remote.RemoteAutoRouteField
 import com.abzmdbzb.chat.core.remote.RemoteAutoRouteInfo
 import com.abzmdbzb.chat.core.remote.RemoteAutoRouteSaveRequest
@@ -10,10 +14,10 @@ import com.abzmdbzb.chat.core.remote.RemoteChatRequest
 import com.abzmdbzb.chat.core.remote.RemoteDeltaEvent
 import com.abzmdbzb.chat.core.remote.RemoteDoneEvent
 import com.abzmdbzb.chat.core.remote.RemoteHealth
+import com.abzmdbzb.chat.core.remote.ReplayRequest
 import com.abzmdbzb.chat.core.remote.RemoteImageRequest
 import com.abzmdbzb.chat.core.remote.RemoteMediaModel
 import com.abzmdbzb.chat.core.remote.RemoteMediaModelsResponse
-import com.abzmdbzb.chat.core.remote.RemoteModelsResponse
 import com.abzmdbzb.chat.core.remote.RemoteVideoRequest
 import com.abzmdbzb.chat.core.remote.RemoteVideoTask
 import com.abzmdbzb.chat.core.store.nowMillis
@@ -26,6 +30,10 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -40,6 +48,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -50,7 +59,12 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.util.Base64
-import java.util.concurrent.Executors
+import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 /**
@@ -75,14 +89,46 @@ class GatewayHttpServer(
         explicitNulls = false
     }
     private var server: HttpServer? = null
-    private var executor = Executors.newCachedThreadPool { r ->
-        Thread(r, "abz-gateway-http").apply { isDaemon = true }
+    private val chatLimit = settings.maxConcurrentChats.coerceIn(1, 16)
+    private val chats = Semaphore(chatLimit)
+    private val replays = Semaphore(minOf(chatLimit + 1, 4))
+    private class ReplayReader(val afterSeq: Int) {
+        val changed = ArrayBlockingQueue<Unit>(1)
     }
+    private class LiveReplay {
+        @Volatile var reader: ReplayReader? = null
+    }
+    private val activeReplays = HashMap<String, LiveReplay>()
+    private val media = Semaphore(2)
+    private val embeddings = Semaphore(2)
+    private val maintenance = Semaphore(1)
+    private val active = AtomicInteger()
+    private val queueDelay = ThreadLocal<Long>()
+    private val maxBody = settings.maxRequestBytes.coerceIn(1024, 32 * 1024 * 1024)
+    @Volatile private var accepting = false
+    private fun newPool(): ThreadPoolExecutor {
+        val workers = chatLimit + 8
+        return ThreadPoolExecutor(
+            workers, workers, 30, TimeUnit.SECONDS, ArrayBlockingQueue(24),
+            { task -> Thread(task, "abz-gateway-http").apply { isDaemon = true } },
+            ThreadPoolExecutor.CallerRunsPolicy(),
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+    private var executor = newPool()
 
     fun start() {
-        val srv = HttpServer.create(InetSocketAddress(settings.host, settings.port), 0)
-        srv.executor = executor
+        val srv = HttpServer.create(InetSocketAddress(settings.host, settings.port), 48)
+        if (executor.isShutdown) executor = newPool()
+        val pool = executor
+        srv.executor = java.util.concurrent.Executor { task ->
+            val queued = System.nanoTime()
+            pool.execute {
+                queueDelay.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queued))
+                try { task.run() } finally { queueDelay.remove() }
+            }
+        }
         srv.createContext("/api/health") { ex -> handle(ex) { handleHealth(ex) } }
+        srv.createContext("/api/chat/replay") { ex -> handle(ex) { handleReplay(ex) } }
         srv.createContext("/api/models") { ex -> handle(ex) { handleModels(ex) } }
         srv.createContext("/api/auto-route") { ex -> handle(ex) { handleAutoRoute(ex) } }
         srv.createContext("/api/chat") { ex -> handle(ex) { handleChat(ex) } }
@@ -107,34 +153,71 @@ class GatewayHttpServer(
             if (ex.requestURI.path == "/") {
                 sendJson(
                     ex, 200,
-                    """{"name":"Abzmdbzb Gateway","version":"${VERSION}","api":["/api/health","/api/models","/api/auto-route","/api/chat","/api/embeddings","/api/automation/status","/api/automation/run","/api/automation/test-email","/api/media/models","/api/media/images","/api/media/video/tasks","/v1/models","/v1/embeddings","/v1/chat/completions","/v1/messages","/v1/images/generations","/v1/images/models","/v1/video/generations","/v1/video/results","/v1/video/models"]}""",
+                    """{"name":"YunRuan Gateway","version":"${VERSION}","api":["/api/health","/api/models","/api/auto-route","/api/chat","/api/embeddings","/api/automation/status","/api/automation/run","/api/automation/test-email","/api/media/models","/api/media/images","/api/media/video/tasks","/v1/models","/v1/embeddings","/v1/chat/completions","/v1/messages","/v1/images/generations","/v1/images/models","/v1/video/generations","/v1/video/results","/v1/video/models"]}""",
                 )
             } else {
                 sendJson(ex, 404, """{"error":"not_found"}""")
             }
         }
+        accepting = true
         srv.start()
         server = srv
     }
 
     fun stop() {
-        runCatching { server?.stop(0) }
+        accepting = false
+        runCatching { server?.stop(if (active.get() > 0) 2 else 0) }
         server = null
-        runCatching { executor.shutdownNow() }
-        executor = Executors.newCachedThreadPool { r ->
-            Thread(r, "abz-gateway-http").apply { isDaemon = true }
+        executor.shutdownNow()
+        synchronized(controller.engine.resumeRegistry) { controller.engine.resumeRegistry.clear() }
+    }
+
+    private class TooLarge : IOException()
+
+    private fun readBody(ex: HttpExchange): String {
+        val limit = if (ex.requestURI.path == "/api/chat/replay") 1024 else maxBody
+        val length = ex.requestHeaders.getFirst("Content-Length")?.toLongOrNull()
+        if (length != null && length > limit) {
+            if (length <= limit + 65_536L) ex.requestBody.skipNBytes(length)
+            throw TooLarge()
         }
+        val bytes = ex.requestBody.readNBytes(limit + 1)
+        if (bytes.size > limit) throw TooLarge()
+        return bytes.toString(Charsets.UTF_8)
     }
 
     private fun handle(ex: HttpExchange, block: () -> Unit) {
+        val path = ex.requestURI.path
+        val permits = when {
+            path == "/api/health" -> null
+            path == "/api/chat/replay" -> replays
+            path.startsWith("/api/chat") || path.startsWith("/v1/chat/completions") || path.startsWith("/v1/messages") -> chats
+            path.startsWith("/api/media/") || path.startsWith("/v1/video/") || path.startsWith("/v1/images/") -> media
+            path.startsWith("/api/embeddings") || path.startsWith("/v1/embeddings") -> embeddings
+            path.startsWith("/api/automation/") -> maintenance
+            else -> null
+        }
+        var acquired = false
+        active.incrementAndGet()
         try {
+            if (permits != null) {
+                if (!accepting || (queueDelay.get() ?: 0L) > 750 || !permits.tryAcquire()) {
+                    ex.responseHeaders.set("Retry-After", "1")
+                    return sendJson(ex, 429, """{"error":"overloaded","message":"网关繁忙，请稍后重试"}""")
+                }
+                acquired = true
+            }
             block()
+        } catch (large: TooLarge) {
+            ex.responseHeaders.set("Connection", "close")
+            runCatching { sendJson(ex, 413, """{"error":"request_too_large","message":"请求体超过网关限制"}""") }
         } catch (ce: CancellationException) {
             runCatching { ex.close() }
-        } catch (t: Throwable) {
-            runCatching {
-                sendJson(ex, 500, """{"error":${json.encodeToString(t.message ?: "internal_error")}}""")
-            }
+        } catch (t: Exception) {
+            if (ex.responseCode < 0) runCatching { sendJson(ex, 500, """{"error":"internal_error"}""") }
+        } finally {
+            if (acquired) permits?.release()
+            active.decrementAndGet()
             runCatching { ex.close() }
         }
     }
@@ -182,28 +265,21 @@ class GatewayHttpServer(
         val models = controller.remoteModels()
         val health = RemoteHealth(
             ok = true,
-            name = "Abzmdbzb Gateway",
+            name = "YunRuan Gateway",
             version = VERSION,
             uptimeSec = (nowMillis() - controller.startedAt) / 1000,
             providers = controller.config.providers.count { it.enabled },
             models = models.size,
+            ready = accepting && chats.availablePermits() > 0,
+            activeChats = chatLimit - chats.availablePermits(), chatLimit = chatLimit,
         )
-        sendJson(ex, 200, json.encodeToString(health))
+        sendJson(ex, 200, json.encodeToString(controller.diagnostics.health(health)))
     }
 
     private fun handleModels(ex: HttpExchange) {
         if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
         if (!authorized(ex)) return sendUnauthorized(ex)
-        val remote = controller.remoteModels()
-        val models = if (controller.serverSettings.autoRouteEnabled && remote.isNotEmpty()) {
-            listOf(com.abzmdbzb.chat.core.remote.RemoteModelInfo(AUTO_MODEL_ID, "Auto 智能路由")) + remote
-        } else {
-            remote
-        }
-        val default = controller.config.defaultModel.takeIf { m -> m.isNotBlank() && models.any { it.id == m } }
-            ?: models.firstOrNull { it.id != AUTO_MODEL_ID }?.id
-            ?: AUTO_MODEL_ID
-        sendJson(ex, 200, json.encodeToString(RemoteModelsResponse(models, default)))
+        sendJson(ex, 200, json.encodeToString(controller.modelCatalog()))
     }
 
     private fun handleAutoRoute(ex: HttpExchange) {
@@ -214,7 +290,7 @@ class GatewayHttpServer(
             }
             "POST", "PUT" -> {
                 if (!authorized(ex)) return sendUnauthorized(ex)
-                val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+                val raw = readBody(ex)
                 if (raw.length > 220_000) return sendJson(ex, 400, """{"error":"too_large","message":"配置超过 200KB，拒绝保存"}""")
                 val req = runCatching { json.decodeFromString<RemoteAutoRouteSaveRequest>(raw) }.getOrNull()
                     ?: return sendJson(ex, 400, """{"error":"bad_request","message":"请求 JSON 无法解析"}""")
@@ -275,31 +351,164 @@ class GatewayHttpServer(
         sendJson(ex, 200, json.encodeToString(info))
     }
 
+    private fun startChatStream(ex: HttpExchange) {
+        ex.responseHeaders.set("Content-Type", "application/x-ndjson; charset=utf-8")
+        ex.responseHeaders.set("Cache-Control", "no-store, no-transform")
+        ex.responseHeaders.set("X-Accel-Buffering", "no")
+        ex.sendResponseHeaders(200, 0)
+    }
+
+    private fun handleReplay(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val raw = readBody(ex)
+        val req = runCatching { json.decodeFromString<ReplayRequest>(raw) }.getOrNull()
+            ?: return sendJson(ex, 400, """{"error":"invalid_replay_request"}""")
+        val registry = controller.engine.resumeRegistry
+        val streamId = "${req.requestId}:${req.resumeKey}"
+        val reader = ReplayReader(req.afterSeq)
+        val (buffer, live) = synchronized(registry) {
+            registry.cleanupExpired()
+            if (!controller.config.settings.streamResumeEnabled || req.afterSeq < 0 ||
+                !req.requestId.matches(Regex("[A-Za-z0-9_-]{1,64}")) || !req.resumeKey.matches(Regex("[0-9a-f-]{36}"))) return@synchronized null
+            val buffer = registry.get(streamId) ?: return@synchronized null
+            if (buffer.isFinished) {
+                if (buffer.committedAfter(req.afterSeq) == null) return@synchronized null
+                buffer to null
+            } else {
+                val live = activeReplays[streamId] ?: return@synchronized null
+                val previous = live.reader
+                if (previous != null && req.afterSeq <= previous.afterSeq) return@synchronized null
+                if (buffer.pendingAfter(req.afterSeq) == null) return@synchronized null
+                live.reader = reader
+                previous?.changed?.offer(Unit)
+                buffer to live
+            }
+        } ?: return sendJson(ex, 410, """{"error":"replay_unavailable","message":"无完整缓存，请从检查点继续"}""")
+        try {
+            startChatStream(ex)
+            ex.responseBody.bufferedWriter(Charsets.UTF_8).use { out ->
+                var cursor = req.afterSeq
+                while (true) {
+                    val (events, ended) = synchronized(registry) {
+                        if (live != null && live.reader !== reader) return
+                        val tail = buffer.pendingAfter(cursor) ?: return
+                        tail to (buffer.isFinished || activeReplays[streamId] !== live)
+                    }
+                    if (events.isEmpty()) out.newLine()
+                    events.forEach { out.write(it); out.newLine() }
+                    out.flush()
+                    if (events.isNotEmpty() && cursor == req.afterSeq) controller.engine.scheduler.recordResume()
+                    cursor += events.size
+                    if (ended || live == null) return
+                    reader.changed.poll(2, TimeUnit.SECONDS)
+                }
+            }
+        } finally {
+            if (live != null) synchronized(registry) {
+                if (live.reader === reader) live.reader = null
+            }
+        }
+    }
+
+    private fun streamingChat(heartbeat: () -> Unit, request: suspend () -> ChatResult): ChatResult = runBlocking {
+        val owner = this
+        val monitor = launch {
+            while (isActive) {
+                delay(2_000)
+                try {
+                    heartbeat()
+                } catch (_: IOException) {
+                    owner.cancel(CancellationException("client disconnected"))
+                }
+            }
+        }
+        try {
+            request()
+        } finally {
+            monitor.cancel()
+        }
+    }
+
     private fun handleChat(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendUnauthorized(ex)
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         val req = runCatching { json.decodeFromString<RemoteChatRequest>(raw) }.getOrNull()
         if (req == null) return sendJson(ex, 400, """{"error":"bad_request","message":"请求 JSON 无法解析"}""")
 
-        ex.responseHeaders.set("Content-Type", "application/x-ndjson; charset=utf-8")
-        ex.responseHeaders.set("Cache-Control", "no-cache")
-        ex.sendResponseHeaders(200, 0)
-        val out = ex.responseBody
+        if (req.toolImages.keys.any { req.messages.getOrNull(it)?.role != Role.TOOL }) {
+            return sendJson(ex, 400, """{"error":"invalid_tool_image"}""")
+        }
+        val messages = req.messages.mapIndexed { index, msg ->
+            req.toolImages[index]?.let { msg.copy(imagesBase64 = it) } ?: msg
+        }
+        val id = req.requestId.ifBlank { UUID.randomUUID().toString() }
+        if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) return sendJson(ex, 400, """{"error":"invalid_request_id"}""")
+        val canReplay = req.supportsReplay && controller.config.settings.streamResumeEnabled
+        if (canReplay && req.resumeKey.isNotEmpty() &&
+            !req.resumeKey.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"))) {
+            return sendJson(ex, 400, """{"error":"invalid_resume_key"}""")
+        }
+        val replayKey = if (canReplay) req.resumeKey.ifEmpty { UUID.randomUUID().toString() } else ""
+        val registry = controller.engine.resumeRegistry
+        val streamId = "$id:$replayKey"
+        val live = if (canReplay) LiveReplay() else null
+        if (canReplay || req.requestId.isNotBlank()) {
+            val accepted = synchronized(registry) {
+                registry.cleanupExpired()
+                if (registry.hasRequest(id) || streamId in activeReplays) false else {
+                    if (live != null) {
+                        registry.ensure(streamId)
+                        activeReplays[streamId] = live
+                    }
+                    true
+                }
+            }
+            if (!accepted) return sendJson(ex, 409, """{"error":"duplicate_stream"}""")
+        }
+        var seq = 0
+        var terminal = false
+        var disconnectedAt = 0L
         // 请求的模型可能被自动解析为规范 ID（别名 / 大小写 / 省略前缀 / 单字偏差）
         var effectiveModel = req.model
 
+        fun writeLine(line: String) {
+            if (live?.reader != null) {
+                disconnectedAt = 0L
+                return
+            }
+            if (disconnectedAt == 0L) {
+                try {
+                    ex.responseBody.write((line + "\n").toByteArray(Charsets.UTF_8))
+                    ex.responseBody.flush()
+                    return
+                } catch (io: IOException) {
+                    if (live == null) throw io
+                    disconnectedAt = nowMillis()
+                }
+            }
+            if (nowMillis() - disconnectedAt >= 3_000) throw IOException("client disconnected")
+        }
+
         fun emit(line: String) {
+            if (canReplay) synchronized(registry) {
+                registry.put(streamId, line, seq)
+                if (terminal) registry.markFinished(streamId)
+                live?.reader?.changed?.offer(Unit)
+            }
             try {
-                out.write((line + "\n").toByteArray(Charsets.UTF_8))
-                out.flush()
-            } catch (io: IOException) {
+                writeLine(line)
+            } catch (_: IOException) {
                 throw CancellationException("client disconnected")
             }
         }
 
         fun emitDone(result: ChatResult) {
+            if (terminal) return
+            terminal = true
             val done = RemoteDoneEvent(
+                requestId = id, seq = ++seq, attemptId = result.attemptId,
                 success = result.success,
                 content = result.content,
                 reasoning = result.reasoning,
@@ -312,12 +521,15 @@ class GatewayHttpServer(
                 attempts = result.attempts,
                 resumes = result.resumes,
                 elapsedMs = result.elapsedMs,
-                toolCalls = result.toolCalls,
+                toolCalls = if (result.success) result.toolCalls else emptyList(),
             )
             emit(json.encodeToString(done))
         }
 
         try {
+            ex.responseHeaders.set("X-Request-Id", id)
+            startChatStream(ex)
+            if (live != null) writeLine("")
             val available = controller.availableModels().map { it.first }
             val validation = ModelValidator.validate(req.model, available, controller.modelAliases())
             if (!validation.valid) {
@@ -329,19 +541,23 @@ class GatewayHttpServer(
                 return
             }
             effectiveModel = validation.exactId ?: req.model
-            val result = runBlocking {
+            val result = streamingChat({ writeLine("") }) {
                 controller.chat(
                     model = effectiveModel,
-                    messages = req.messages,
+                    messages = messages,
                     systemPrompt = req.systemPrompt,
                     temperature = req.temperature,
                     tools = req.tools.map { ToolSpec(it.name, it.description, it.parameters) },
                     maxTokens = req.maxTokens,
                     reasoningEffort = req.reasoningEffort,
                     reasoningBudget = req.reasoningBudget,
+                    requestId = id, runId = req.runId, stepId = req.stepId,
+                    preferredModel = req.preferredModel, queueMs = queueDelay.get() ?: 0L,
                     onDelta = { d ->
                         if (d.content.isNotEmpty() || d.reasoning.isNotEmpty() || d.finishReason != null || d.usage != null) {
                             val ev = RemoteDeltaEvent(
+                                requestId = id, attemptId = d.attemptId, seq = ++seq,
+                                resumeKey = if (seq == 1) replayKey else "",
                                 content = d.content,
                                 reasoning = d.reasoning,
                                 finishReason = d.finishReason,
@@ -355,11 +571,16 @@ class GatewayHttpServer(
             emitDone(result)
             controller.tick()
         } catch (ce: CancellationException) {
-            runCatching { out.close() }
+            throw ce
         } catch (t: Throwable) {
             runCatching { emitDone(ChatResult(success = false, error = t.message ?: "服务端错误", model = effectiveModel)) }
         } finally {
-            runCatching { out.close() }
+            if (live != null) synchronized(registry) {
+                activeReplays.remove(streamId)
+                registry.release(streamId)
+                live.reader?.changed?.offer(Unit)
+            }
+            runCatching { ex.responseBody.close() }
             runCatching { ex.close() }
         }
     }
@@ -378,7 +599,7 @@ class GatewayHttpServer(
     private fun handleAutomationRun(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendUnauthorized(ex)
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         if (raw.isNotBlank() && runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() == null) {
             return sendJson(ex, 400, """{"error":"bad_request","message":"请求 JSON 无法解析"}""")
         }
@@ -422,7 +643,7 @@ class GatewayHttpServer(
     private fun handleEmbeddings(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendJson(ex, 401, """{"error":{"message":"访问令牌无效或缺失","type":"authentication_error"}}""")
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         if (raw.length > 300_000) {
             return sendJson(ex, 413, """{"error":{"message":"请求体过大","type":"invalid_request_error"}}""")
         }
@@ -495,6 +716,7 @@ class GatewayHttpServer(
         if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
         if (!authorized(ex)) return sendOpenAiError(ex, 401, "访问令牌无效或缺失", "authentication_error")
         val created = controller.startedAt / 1000
+        val now = nowMillis()
         val data = buildJsonArray {
             controller.availableModels().forEach { (id, provider) ->
                 val rec = if (id == AUTO_MODEL_ID) null else controller.automation.modelRecord(id)
@@ -504,8 +726,18 @@ class GatewayHttpServer(
                     put("created", created)
                     put("owned_by", provider.ifBlank { "abzmdbzb" })
                     if (rec != null) {
-                        put("context_length", rec.contextLength ?: 0)
-                        put("max_output_tokens", rec.maxOutputTokens ?: 0)
+                        rec.capability("tools", now)?.let { put("supports_tools", it) }
+                        rec.jsonOutput?.let { put("json_output", it) }
+                        rec.structuredOutputs?.let { put("structured_outputs", it) }
+                        rec.toolChoice?.let { put("supports_tool_choice", it) }
+                        rec.parallelTools?.let { put("parallel_tool_calls", it) }
+                        rec.topP?.let { put("supports_top_p", it) }
+                        rec.stopSequences?.let { put("supports_stop", it) }
+                        if (!rec.streaming || "streaming" in rec.upstreamFields || rec.source == "manual") put("supports_streaming", rec.streaming)
+                        rec.capability("vision", now)?.let { put("supports_vision", it) }
+                        rec.contextLength?.takeIf { it > 0 }?.let { put("context_length", it) }
+                        rec.maxInputTokens?.takeIf { it > 0 }?.let { put("max_input_tokens", it) }
+                        rec.maxOutputTokens?.takeIf { it > 0 }?.let { put("max_output_tokens", it) }
                         if (rec.aliases.isNotEmpty()) {
                             put("aliases", buildJsonArray { rec.aliases.forEach { add(JsonPrimitive(it)) } })
                         }
@@ -515,9 +747,12 @@ class GatewayHttpServer(
                                 put("style", r.style)
                                 put("field", r.field)
                                 put("can_disable", r.canDisable)
+                                r.adaptive?.let { put("adaptive", it) }
                                 put("note", r.note)
                                 put("values", buildJsonArray { r.tiers.forEach { add(JsonPrimitive(it)) } })
                                 if (r.budgetMax > 0) put("max_budget", r.budgetMax)
+                                if (r.budgetField.isNotBlank()) put("budget_field", r.budgetField)
+                                if (r.switchField.isNotBlank()) put("switch_field", r.switchField)
                             })
                         }
                     }
@@ -539,7 +774,111 @@ class GatewayHttpServer(
         val stream: Boolean,
         val includeUsage: Boolean,
         val maxTokens: Int?,
+        val reasoningEffort: String?,
+        val reasoningBudget: Int?,
+        val controls: GenerationControls,
     )
+
+    private fun parseControls(root: JsonObject, tools: List<ToolSpec>, claude: Boolean): GenerationControls {
+        fun value(obj: JsonObject, field: String) = obj[field]?.takeUnless { it is JsonNull }
+        fun flag(obj: JsonObject, field: String): Boolean? = value(obj, field)?.let {
+            (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.booleanOrNull
+                ?: throw IllegalArgumentException("$field 必须是布尔值")
+        }
+        val top = value(root, "top_p")?.let {
+            (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.doubleOrNull?.takeIf { p -> p in 0.0..1.0 }
+                ?: throw IllegalArgumentException("top_p 必须是 0 到 1 的数字")
+        }
+        val stopKey = if (claude) "stop_sequences" else "stop"
+        val stops = when (val raw = value(root, stopKey)) {
+            null -> emptyList()
+            is JsonArray -> raw.map {
+                require(it is JsonPrimitive && it.isString && it.content.isNotEmpty()) { "$stopKey 的值必须是非空字符串" }
+                it.content
+            }
+            else -> {
+                require(!claude && raw is JsonPrimitive && raw.isString && raw.content.isNotEmpty()) { "$stopKey 格式无效" }
+                listOf(raw.content)
+            }
+        }.distinct()
+        require(claude || stops.size <= 4) { "stop 最多允许 4 个停止词" }
+        fun toolName(obj: JsonObject?): String =
+            (obj?.get("name") as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+        var function: String? = null
+        val raw = value(root, "tool_choice")
+        val choice = when {
+            raw == null -> null
+            claude && raw is JsonObject -> when (raw.str("type")) {
+                "auto" -> "auto"
+                "none" -> "none"
+                "any" -> "required"
+                "tool" -> { function = toolName(raw); "required" }
+                else -> throw IllegalArgumentException("tool_choice.type 无效")
+            }
+            !claude && raw is JsonPrimitive && raw.isString && raw.content in setOf("auto", "none", "required") -> raw.content
+            !claude && raw is JsonObject && raw.str("type") == "function" -> {
+                function = toolName(raw["function"] as? JsonObject)
+                "required"
+            }
+            else -> throw IllegalArgumentException("不支持的 tool_choice，无法保证工具选择")
+        }
+        if (choice == "required") {
+            val definitions = root["tools"] as? JsonArray
+            require(tools.isNotEmpty() && definitions?.size == tools.size) { "tool_choice 要求提供有效的工具定义" }
+            require(tools.distinctBy { it.name }.size == tools.size) { "tool_choice 的工具名不能重复" }
+            for (definition in definitions) {
+                val tool = definition.jsonObject
+                val fn = if (claude) tool else tool["function"] as? JsonObject ?: tool
+                val schema = value(fn, if (claude) "input_schema" else "parameters")
+                require((claude || tool.str("type") in setOf("", "function")) && toolName(fn).isNotBlank() &&
+                    (schema == null || schema is JsonObject)) { "tool_choice 包含无效的函数定义" }
+            }
+        }
+        if (function != null) require(function.isNotBlank() && tools.count { it.name == function } == 1) {
+            "tool_choice 指定的工具不存在或名称重复"
+        }
+        val parallel = if (claude) (raw as? JsonObject)?.let { flag(it, "disable_parallel_tool_use")?.not() }
+            else flag(root, "parallel_tool_calls")
+        val output = if (claude) value(root, "output_config")?.let {
+            require(it is JsonObject) { "output_config 必须是对象" }
+            value(it, "format")
+        } else value(root, "response_format")
+        val format = if (output == null) null else {
+            require(output is JsonObject) { "response_format 或 output_config.format 必须是对象" }
+            when (output.str("type")) {
+                "text" -> null
+                "json_object" -> buildJsonObject { put("type", "json_object") }
+                "json_schema" -> {
+                    val wrapped = if (claude) output else output["json_schema"] as? JsonObject
+                    val schema = wrapped?.get("schema") as? JsonObject
+                    require(wrapped != null && schema != null) { "response_format 缺少有效的 JSON Schema" }
+                    val name = if (claude) "response" else wrapped.str("name")
+                    require(name.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "response_format 的 json_schema.name 无效" }
+                    val strict = if (claude) true else flag(wrapped, "strict")
+                    OutputSchema(schema).checkRequest()
+                    buildJsonObject {
+                        put("type", "json_schema")
+                        putJsonObject("json_schema") {
+                            put("name", name)
+                            put("schema", schema)
+                            strict?.let { put("strict", it) }
+                            wrapped.str("description").takeIf { it.isNotBlank() }?.let { put("description", it) }
+                        }
+                    }
+                }
+                else -> throw IllegalArgumentException("不支持的 response_format 或 output_config.format")
+            }
+        }
+        val manual = if (claude) (root["thinking"] as? JsonObject)?.str("type") == "enabled"
+            else value(root, "reasoning_budget") != null && !ReasoningResolver.isOff(root.str("reasoning_effort"))
+        return GenerationControls(top, stops, choice, function, parallel, format, manualThinking = manual)
+    }
+
+    private fun JsonObject.positiveInt(name: String): Int? {
+        val value = this[name]?.takeUnless { it is JsonNull } ?: return null
+        return (value as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+            ?: throw IllegalArgumentException("$name 必须是正整数")
+    }
 
     private fun parseOpenAiRequest(root: JsonObject): ParsedOpenAiRequest {
         val model = root.str("model").trim().ifBlank {
@@ -615,7 +954,10 @@ class GatewayHttpServer(
                             )
                         }
                     }
-                    messages.add(ChatMessage(role = Role.ASSISTANT, content = text.toString(), toolCalls = calls))
+                    messages.add(ChatMessage(
+                        role = Role.ASSISTANT, content = text.toString(), toolCalls = calls,
+                        reasoning = if (calls.isEmpty()) "" else obj.str("reasoning_content").ifBlank { obj.str("reasoning") },
+                    ))
                 }
                 "tool", "function" -> {
                     messages.add(
@@ -645,9 +987,19 @@ class GatewayHttpServer(
         val stream = (root["stream"] as? JsonPrimitive)?.booleanOrNull ?: false
         val includeUsage = ((root["stream_options"] as? JsonObject)?.get("include_usage") as? JsonPrimitive)?.booleanOrNull ?: false
         val temperature = (root["temperature"] as? JsonPrimitive)?.floatOrNull
-        val maxTokens = ((root["max_tokens"] as? JsonPrimitive)?.intOrNull
-            ?: (root["max_completion_tokens"] as? JsonPrimitive)?.intOrNull)?.takeIf { it > 0 }
-        return ParsedOpenAiRequest(model, messages, temperature, tools, stream, includeUsage, maxTokens)
+        val legacyMax = root.positiveInt("max_tokens")
+        val maxTokens = root.positiveInt("max_completion_tokens") ?: legacyMax
+        require(legacyMax == null || legacyMax == maxTokens) { "max_tokens 和 max_completion_tokens 不一致" }
+        val enabled = ((root["chat_template_kwargs"] as? JsonObject)?.get("enable_thinking") as? JsonPrimitive)?.booleanOrNull
+        val effort = when {
+            enabled == false -> "off"
+            root.str("reasoning_effort").isNotBlank() -> root.str("reasoning_effort").trim()
+            enabled == true -> "medium"
+            else -> null
+        }
+        val budget = root.positiveInt("reasoning_budget")
+        return ParsedOpenAiRequest(model, linkToolResults(messages), temperature, tools, stream, includeUsage, maxTokens,
+            effort, budget, parseControls(root, tools, claude = false))
     }
 
     private fun extractDataUrlBase64(url: String): String? {
@@ -695,7 +1047,7 @@ class GatewayHttpServer(
     private fun handleOpenAiChat(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendOpenAiError(ex, 401, "访问令牌无效或缺失", "authentication_error")
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
             ?: return sendOpenAiError(ex, 400, "请求体必须是合法 JSON 对象", "invalid_request_error")
         val parsed = runCatching { parseOpenAiRequest(root) }.getOrElse {
@@ -707,6 +1059,9 @@ class GatewayHttpServer(
             return sendOpenAiError(ex, 400, validation.message, "invalid_request_error", "model_not_found")
         }
         val resolvedModel = validation.exactId ?: parsed.model
+        controller.incompatibleRequest(resolvedModel, parsed.controls)?.let {
+            return sendOpenAiError(ex, 400, it, "invalid_request_error")
+        }
         if (parsed.messages.isEmpty()) {
             return sendOpenAiError(ex, 400, "messages 不能为空", "invalid_request_error")
         }
@@ -716,12 +1071,15 @@ class GatewayHttpServer(
             val result = try {
                 runBlocking {
                     controller.chat(
-                        model = resolvedModel,
+                        model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
                         messages = parsed.messages,
                         systemPrompt = "",
                         temperature = parsed.temperature,
                         tools = parsed.tools,
                         maxTokens = parsed.maxTokens,
+                        reasoningEffort = parsed.reasoningEffort,
+                        reasoningBudget = parsed.reasoningBudget,
+                        controls = parsed.controls,
                     )
                 }
             } catch (ce: CancellationException) {
@@ -811,14 +1169,22 @@ class GatewayHttpServer(
         }.toString()
 
         try {
-            val result = runBlocking {
+            val result = streamingChat({
+                sseOut?.let { out ->
+                    out.write(": keep-alive\n\n".toByteArray())
+                    out.flush()
+                }
+            }) {
                 controller.chat(
-                    model = resolvedModel,
+                    model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
                     messages = parsed.messages,
                     systemPrompt = "",
                     temperature = parsed.temperature,
                     tools = parsed.tools,
                     maxTokens = parsed.maxTokens,
+                    reasoningEffort = parsed.reasoningEffort,
+                    reasoningBudget = parsed.reasoningBudget,
+                    controls = parsed.controls,
                     onDelta = { d ->
                         if (d.content.isNotEmpty() || d.reasoning.isNotEmpty() || d.toolCalls.isNotEmpty()) {
                             emittedAny = true
@@ -847,7 +1213,7 @@ class GatewayHttpServer(
                                     }
                                 }
                             }
-                            emitData(chunkBody(resolvedModel, delta))
+                            emitData(chunkBody(d.actualModel.ifEmpty { resolvedModel }, delta))
                         }
                     },
                 )
@@ -922,6 +1288,10 @@ class GatewayHttpServer(
         val tools: List<ToolSpec>,
         val stream: Boolean,
         val maxTokens: Int?,
+        val reasoningEffort: String?,
+        val reasoningBudget: Int?,
+        val adaptiveThinking: Boolean,
+        val controls: GenerationControls,
     )
 
     private fun parseAnthropicImage(part: JsonObject): ChatAttachment? {
@@ -980,6 +1350,7 @@ class GatewayHttpServer(
                 }
                 is JsonArray -> if (role == "assistant") {
                     val text = StringBuilder()
+                    val thinking = StringBuilder()
                     val calls = ArrayList<ToolCallItem>()
                     for (pEl in contentEl) {
                         val p = pEl as? JsonObject ?: continue
@@ -991,6 +1362,7 @@ class GatewayHttpServer(
                                     text.append(t)
                                 }
                             }
+                            "thinking" -> thinking.append(p.str("thinking"))
                             "tool_use" -> {
                                 val name = p.str("name")
                                 if (name.isNotBlank()) {
@@ -1008,7 +1380,10 @@ class GatewayHttpServer(
                         }
                     }
                     if (text.isNotEmpty() || calls.isNotEmpty()) {
-                        messages.add(ChatMessage(role = Role.ASSISTANT, content = text.toString(), toolCalls = calls))
+                        messages.add(ChatMessage(
+                            role = Role.ASSISTANT, content = text.toString(), toolCalls = calls,
+                            reasoning = if (calls.isEmpty()) "" else thinking.toString(),
+                        ))
                     }
                 } else {
                     val toolMsgs = ArrayList<ChatMessage>()
@@ -1076,8 +1451,20 @@ class GatewayHttpServer(
         }
         val stream = (root["stream"] as? JsonPrimitive)?.booleanOrNull ?: false
         val temperature = (root["temperature"] as? JsonPrimitive)?.floatOrNull
-        val maxTokens = (root["max_tokens"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
-        return ParsedAnthropicRequest(model, messages, systemText.toString(), temperature, tools, stream, maxTokens)
+        val maxTokens = root.positiveInt("max_tokens")
+        val thinking = root["thinking"] as? JsonObject
+        val mode = thinking?.str("type")
+        val requested = (root["output_config"] as? JsonObject)?.str("effort")?.trim()?.takeIf { it.isNotEmpty() }
+        val effort = when (mode) {
+            "disabled" -> "off"
+            "enabled" -> requested ?: "medium"
+            "adaptive" -> requested ?: "auto"
+            null -> requested
+            else -> throw IllegalArgumentException("无法识别 thinking.type")
+        }
+        val budget = thinking?.positiveInt("budget_tokens")?.takeIf { mode == "enabled" }
+        return ParsedAnthropicRequest(model, linkToolResults(messages), systemText.toString(), temperature, tools, stream, maxTokens,
+            effort, budget, mode == "adaptive", parseControls(root, tools, claude = true))
     }
 
     private fun sendAnthropicError(ex: HttpExchange, code: Int, message: String, type: String) {
@@ -1105,7 +1492,7 @@ class GatewayHttpServer(
     private fun handleAnthropicMessages(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorizedAnthropic(ex)) return sendAnthropicError(ex, 401, "访问令牌无效或缺失", "authentication_error")
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
             ?: return sendAnthropicError(ex, 400, "请求体必须是合法 JSON 对象", "invalid_request_error")
         val parsed = runCatching { parseAnthropicRequest(root) }.getOrElse {
@@ -1115,6 +1502,9 @@ class GatewayHttpServer(
         val validation = ModelValidator.validate(parsed.model, available, controller.modelAliases())
         if (!validation.valid) return sendAnthropicError(ex, 400, validation.message, "invalid_request_error")
         val resolvedModel = validation.exactId ?: parsed.model
+        controller.incompatibleRequest(resolvedModel, parsed.controls)?.let {
+            return sendAnthropicError(ex, 400, it, "invalid_request_error")
+        }
         if (parsed.messages.isEmpty()) return sendAnthropicError(ex, 400, "messages 不能为空", "invalid_request_error")
 
         val msgId = "msg_" + nowMillis().toString(36) + Random.nextInt(1000, 9999)
@@ -1122,12 +1512,16 @@ class GatewayHttpServer(
             val result = try {
                 runBlocking {
                     controller.chat(
-                        model = resolvedModel,
+                        model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
                         messages = parsed.messages,
                         systemPrompt = parsed.systemPrompt,
                         temperature = parsed.temperature,
                         tools = parsed.tools,
                         maxTokens = parsed.maxTokens,
+                        reasoningEffort = parsed.reasoningEffort,
+                        reasoningBudget = parsed.reasoningBudget,
+                        controls = parsed.controls,
+                        adaptiveThinking = parsed.adaptiveThinking,
                     )
                 }
             } catch (ce: CancellationException) {
@@ -1163,6 +1557,7 @@ class GatewayHttpServer(
             }
             val stopReason = when {
                 result.toolCalls.isNotEmpty() -> "tool_use"
+                result.stopSequence != null -> "stop_sequence"
                 result.finishReason?.lowercase() in setOf("length", "max_tokens") -> "max_tokens"
                 else -> "end_turn"
             }
@@ -1173,7 +1568,7 @@ class GatewayHttpServer(
                 put("model", result.model.ifBlank { resolvedModel })
                 put("content", content)
                 put("stop_reason", stopReason)
-                put("stop_sequence", JsonNull)
+                put("stop_sequence", result.stopSequence?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("usage", anthropicUsage(result.usage))
             }
             sendJson(ex, 200, body.toString())
@@ -1295,14 +1690,23 @@ class GatewayHttpServer(
         }
 
         try {
-            val result = runBlocking {
+            val result = streamingChat({
+                sseOut?.let { out ->
+                    out.write(": keep-alive\n\n".toByteArray())
+                    out.flush()
+                }
+            }) {
                 controller.chat(
-                    model = resolvedModel,
+                    model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
                     messages = parsed.messages,
                     systemPrompt = parsed.systemPrompt,
                     temperature = parsed.temperature,
                     tools = parsed.tools,
                     maxTokens = parsed.maxTokens,
+                    reasoningEffort = parsed.reasoningEffort,
+                    reasoningBudget = parsed.reasoningBudget,
+                    controls = parsed.controls,
+                    adaptiveThinking = parsed.adaptiveThinking,
                     onDelta = { d ->
                         if (d.reasoning.isNotEmpty()) emitTextDelta("thinking", d.reasoning)
                         if (d.content.isNotEmpty()) emitTextDelta("text", d.content)
@@ -1358,6 +1762,7 @@ class GatewayHttpServer(
                 }
                 val stopReason = when {
                     result.toolCalls.isNotEmpty() -> "tool_use"
+                    result.stopSequence != null -> "stop_sequence"
                     result.finishReason?.lowercase() in setOf("length", "max_tokens") -> "max_tokens"
                     else -> "end_turn"
                 }
@@ -1367,7 +1772,7 @@ class GatewayHttpServer(
                         put("type", "message_delta")
                         putJsonObject("delta") {
                             put("stop_reason", stopReason)
-                            put("stop_sequence", JsonNull)
+                            put("stop_sequence", result.stopSequence?.let { JsonPrimitive(it) } ?: JsonNull)
                         }
                         put("usage", anthropicUsage(result.usage))
                     },
@@ -1463,7 +1868,7 @@ class GatewayHttpServer(
     private fun handleMediaImages(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendUnauthorized(ex)
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         val req = runCatching { json.decodeFromString<RemoteImageRequest>(raw) }.getOrNull()
             ?: return sendMediaError(ex, 400, "请求 JSON 无法解析")
         val result = runBlocking { controller.media.generateImage(req) }
@@ -1479,7 +1884,7 @@ class GatewayHttpServer(
     private fun handleOpenAiImages(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendUnauthorized(ex)
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
             ?: return sendMediaError(ex, 400, "请求 JSON 无法解析", openAiStyle = true)
         val model = obj.str("model").trim()
@@ -1528,7 +1933,7 @@ class GatewayHttpServer(
         val suffix = ex.requestURI.path.removePrefix("/api/media/video/tasks").trim('/')
         if (suffix.isEmpty()) {
             if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
-            val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+            val raw = readBody(ex)
             val req = runCatching { json.decodeFromString<RemoteVideoRequest>(raw) }.getOrNull()
                 ?: return sendMediaError(ex, 400, "请求 JSON 无法解析")
             val result = runBlocking { controller.media.createVideoTask(req) }
@@ -1561,7 +1966,7 @@ class GatewayHttpServer(
     private fun handleOpenAiVideo(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendUnauthorized(ex)
-        val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val raw = readBody(ex)
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
             ?: return sendMediaError(ex, 400, "请求 JSON 无法解析", openAiStyle = true)
         val model = obj.str("model").trim()
@@ -1582,7 +1987,8 @@ class GatewayHttpServer(
         }
         val done = runBlocking { controller.media.awaitVideo(created.id) } ?: created
         if (done.status != "completed") {
-            return sendMediaError(ex, 502, done.error ?: "视频生成失败", openAiStyle = true)
+            val err = done.error ?: "视频生成失败"
+            return sendMediaError(ex, mediaErrorStatus(err), err, openAiStyle = true)
         }
         val origin = originOf(ex)
         val url = if (done.fileUrl.isNotBlank()) origin + done.fileUrl else done.url
@@ -1686,10 +2092,18 @@ class GatewayHttpServer(
         }
     }
 
-    private fun mediaErrorStatus(message: String): Int =
-        if (message.contains("不能为空") || message.contains("缺少") || message.contains("不能用于") ||
-            message.contains("没有可用") || message.contains("请求 JSON")
-        ) 400 else 502
+    private fun mediaErrorStatus(message: String): Int = when {
+        // 参数/模型校验错误
+        message.contains("不能为空") || message.contains("缺少") || message.contains("不能用于") ||
+            message.contains("没有可用") || message.contains("请求 JSON") || message.contains("仅支持") ||
+            message.contains("不支持") || message.contains("无效") -> 400
+        // 上游队列满 / 限流：用 429，避免 Cloudflare 把源站 502 替换成自己的 502 HTML 错误页
+        message.contains("队列") || message.contains("限流") || message.contains("稍后重试") ||
+            message.contains("queue", true) || message.contains("rate limit", true) ||
+            message.contains("too many", true) -> 429
+        // 其余上游生成失败一律用 422 透传 JSON 错误体，不再返回会被 Cloudflare 吞掉的 502
+        else -> 422
+    }
 
     private fun sendMediaError(ex: HttpExchange, code: Int, message: String, openAiStyle: Boolean = false) {
         val body = if (openAiStyle) {
@@ -1720,7 +2134,7 @@ class GatewayHttpServer(
     }
 
     companion object {
-        const val VERSION = "1.1.2"
+        const val VERSION = "1.2.0"
     }
 }
 

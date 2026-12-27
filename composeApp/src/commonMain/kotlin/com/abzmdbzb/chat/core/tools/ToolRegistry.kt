@@ -1,6 +1,9 @@
 package com.abzmdbzb.chat.core.tools
 
 import com.abzmdbzb.chat.model.FileChange
+import com.abzmdbzb.chat.model.ToolReceipt
+import com.abzmdbzb.chat.model.ToolStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 
 /** 工具定义：模型可调用的函数，含名称、描述、参数 JSON Schema 与执行器。 */
@@ -24,6 +27,7 @@ data class ToolOutput(
     val text: String,
     val imagesBase64: List<String> = emptyList(),
     val fileChanges: List<FileChange> = emptyList(),
+    val receipt: ToolReceipt = ToolReceipt(ToolStatus.RETURNED),
 )
 
 /** 工具注册表服务（服务名 `tools`）。工具本身由插件注册，卸载插件自动注销。 */
@@ -51,6 +55,10 @@ class ToolRegistry {
 
     fun executeOutput(name: String, args: JsonObject): Result<ToolOutput> {
         val tool = tools[name] ?: return Result.failure(IllegalArgumentException("未知工具: $name"))
+        return executeOutput(tool, args)
+    }
+
+    internal fun executeOutput(tool: ToolDef, args: JsonObject): Result<ToolOutput> {
         return try {
             val rich = tool.richHandler
             if (rich != null) {
@@ -62,7 +70,9 @@ class ToolRegistry {
                 val images = runCatching { tool.images?.invoke(args).orEmpty() }.getOrDefault(emptyList())
                 Result.success(ToolOutput(text = text, imagesBase64 = images))
             }
-        } catch (t: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Exception) {
             Result.failure(t)
         }
     }

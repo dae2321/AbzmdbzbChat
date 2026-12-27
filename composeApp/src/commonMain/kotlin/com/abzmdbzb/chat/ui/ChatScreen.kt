@@ -2,7 +2,6 @@ package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -14,12 +13,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -32,7 +33,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -40,7 +40,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,12 +67,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,7 +105,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.abzmdbzb.chat.AppController
+import com.abzmdbzb.chat.SendResult
+import com.abzmdbzb.chat.model.TaskStage
+import com.abzmdbzb.chat.model.ToolStatus
+import com.abzmdbzb.chat.model.currentRun
 import com.abzmdbzb.chat.ActiveToolRun
+import com.abzmdbzb.chat.GATEWAY_NOT_SENT
 import com.abzmdbzb.chat.GatewayConnectionState
 import com.abzmdbzb.chat.PendingToolApproval
 import com.abzmdbzb.chat.core.model.AgentAccessMode
@@ -100,7 +118,7 @@ import com.abzmdbzb.chat.core.model.ModelMetaFormat
 import com.abzmdbzb.chat.core.model.WorkspaceConfig
 import com.abzmdbzb.chat.core.model.generationFor
 import com.abzmdbzb.chat.core.remote.RemoteMediaModel
-import com.abzmdbzb.chat.core.store.isDesktopPlatform
+import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatAttachment
 import com.abzmdbzb.chat.model.ChatMedia
@@ -108,31 +126,29 @@ import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.FileChange
 import com.abzmdbzb.chat.model.Role
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.Spring
-import androidx.compose.foundation.Canvas
+import com.abzmdbzb.chat.model.formatDurationMs
+import com.abzmdbzb.chat.model.formatTokensPerSecond
+import com.abzmdbzb.chat.model.generationSpeedTokensPerSecond
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.input.ImeAction
 import com.abzmdbzb.chat.ui.theme.appDisplayFont
 import com.abzmdbzb.chat.ui.theme.appMonoFont
 import com.abzmdbzb.chat.ui.theme.appSansFont
 import com.abzmdbzb.chat.ui.theme.AppColors
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 @Composable
 fun ChatScreen(controller: AppController) {
     val conv = controller.activeConversation()
-    val desktop = isDesktopPlatform
-    if (desktop) {
+    if (controller.workspaceMode) {
         DesktopChatLayout(controller, conv)
     } else {
         MobileChatLayout(controller, conv)
@@ -141,81 +157,240 @@ fun ChatScreen(controller: AppController) {
         SemanticSearchDialog(controller) { controller.searchOpen = false }
     }
     controller.pendingApproval?.let { approval ->
-        ToolApprovalDialog(approval) { decision -> controller.resolveApproval(decision) }
+        key(approval.id) {
+            ToolApprovalDialog(approval, onStop = {
+                if (controller.pendingApproval?.id == approval.id) controller.stopGeneration()
+            }) { decision -> controller.resolveApproval(decision, approval.id) }
+        }
     }
 }
+
+internal class ConversationDraft {
+    var value by mutableStateOf(TextFieldValue())
+    var attachments by mutableStateOf<List<PastedAttachment>>(emptyList())
+    var listState = LazyListState()
+        private set
+
+    fun attachList(): LazyListState {
+        listState = LazyListState(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        return listState
+    }
+
+    var follow by mutableStateOf(true)
+
+    fun insertText(text: String) {
+        if (text.isBlank()) return
+        val range = value.selection
+        val updated = value.text.replaceRange(range.min, range.max, text)
+        value = TextFieldValue(updated, TextRange(range.min + text.length))
+    }
+
+    fun appendReference(text: String) {
+        if (text.isBlank()) return
+        val before = value.text
+        val updated = before + (if (before.isEmpty() || before.endsWith("\n")) "" else "\n") + text + "\n"
+        value = TextFieldValue(updated, TextRange(updated.length))
+    }
+
+    fun submit(controller: AppController, mode: String, guide: Boolean = false): SendResult {
+        val media = mode == "image" || mode == "video"
+        val result = when {
+            media -> controller.generateMedia(value.text, mode)
+            guide -> controller.sendGuidance(value.text, attachments)
+            else -> controller.sendMessage(value.text, attachments)
+        }
+        if (result != SendResult.REJECTED) {
+            value = TextFieldValue()
+            if (!media) attachments = emptyList()
+            follow = true
+        }
+        return result
+    }
+}
+
+internal interface DesktopGitView {
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
+    @Composable fun Panel(directory: String, onClose: () -> Unit)
+}
+
+internal val LocalDesktopGit = staticCompositionLocalOf<DesktopGitView?> { null }
 
 @Composable
 private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
     val colors = MaterialTheme.colorScheme
-    var draft by remember(conv.id) { mutableStateOf("") }
-    var pendingAttachments by remember(conv.id) { mutableStateOf<List<PastedAttachment>>(emptyList()) }
-    var terminalOpen by remember { mutableStateOf(false) }
-    var paletteOpen by remember { mutableStateOf(false) }
+    val draft = controller.draftFor(conv.id)
+    val view = LocalWorkspaceView.current ?: rememberWorkspaceView()
+    val workspace = controller.workspaceFor(conv)
+    val directory = workspace.path.trim().ifBlank { controller.effectiveWorkspaceDir() }
+    val git = LocalDesktopGit.current
+    val explorer = LocalExplorer.current
     var showModelPicker by remember { mutableStateOf(false) }
     var renaming by remember(conv.id) { mutableStateOf(false) }
-    Row(
-        Modifier.fillMaxSize().background(colors.background).onPreviewKeyEvent { e ->
-            if (e.type == KeyEventType.KeyDown && e.isCtrlPressed) {
-                when (e.key) {
-                    Key.K -> {
-                        paletteOpen = !paletteOpen
-                        true
-                    }
-                    Key.F -> {
-                        controller.searchOpen = true
-                        true
-                    }
-                    Key.N -> {
-                        controller.newConversation()
-                        true
-                    }
-                    else -> false
-                }
-            } else false
+    val input = remember(conv.id) { FocusRequester() }
+    val root = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    var drawerMode by remember { mutableStateOf(false) }
+    var panelOverlay by remember { mutableStateOf(false) }
+    val toggleSidebar = { if (drawerMode) view.drawer = !view.drawer else view.sidebar = !view.sidebar }
+    val closePanel = { view.pane = null }
+    val quote: (String) -> Unit = remember(conv.id, directory, draft) {
+        { text ->
+            if (controller.activeConversation().id == conv.id && controller.workspaceFor(conv).path == workspace.path) {
+                if (controller.composerMode != "chat") controller.selectComposerMode("chat")
+                draft.appendReference(text)
+                if (panelOverlay) closePanel()
+                input.requestFocus()
+            }
         }
-    ) {
-        Box(Modifier.width(256.dp).fillMaxHeight().background(colors.surfaceContainerLowest)) {
-            SidebarContent(controller, onOpenPalette = { paletteOpen = true })
+    }
+    LaunchedEffect(conv.id, view.pane, view.palette, view.shortcuts, view.terminal, focused, view.drawer) {
+        if (!view.palette && !view.shortcuts && !view.drawer) {
+            androidx.compose.runtime.withFrameNanos { }
+            if (!focused) root.requestFocus()
         }
-        Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = 0.85f)))
-        Column(Modifier.weight(1f).fillMaxHeight().background(colors.background)) {
-            DesktopTopBar(
-                controller, conv, terminalOpen,
-                onToggleTerminal = { terminalOpen = !terminalOpen },
-                onRename = { renaming = true },
-                onOpenPalette = { paletteOpen = true },
-            )
-            NoticeBar(controller.notice) { controller.notice = null }
-            UpdateBanner(controller)
-            MessageList(controller, conv, Modifier.weight(1f), onSuggestion = { draft = it })
-            AnimatedVisibility(
-                visible = terminalOpen,
-                enter = expandVertically(tween(220)) + fadeIn(tween(180)),
-                exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
-            ) {
-                key(controller.effectiveWorkspaceDir()) {
-                    TerminalPanel(
-                        controller = controller,
-                        workingDir = controller.effectiveWorkspaceDir(),
-                        onClose = { terminalOpen = false },
-                    )
+    }
+    val shortcuts = Modifier.onPreviewKeyEvent { event ->
+        if (event.type != KeyEventType.KeyDown || controller.pendingApproval != null ||
+            view.palette || showModelPicker || controller.searchOpen || view.shortcuts || renaming) return@onPreviewKeyEvent false
+        if (event.key == Key.Escape) {
+            when {
+                view.drawer -> view.drawer = false
+                view.pane != null -> view.pane = null
+                view.terminal -> view.terminal = false
+                else -> return@onPreviewKeyEvent false
+            }
+            return@onPreviewKeyEvent true
+        }
+        if (!event.isCtrlPressed) return@onPreviewKeyEvent false
+        when (event.key) {
+            Key.Period -> if (controller.generatingConversationId == conv.id) controller.stopGeneration()
+                else return@onPreviewKeyEvent false
+            Key.R -> {
+                if (!event.isShiftPressed || controller.generatingConversationId != null) return@onPreviewKeyEvent false
+                val run = conv.currentRun()
+                when {
+                    run?.stage == TaskStage.REVIEW -> view.pane = DesktopSidePanel.OVERVIEW
+                    run?.stage?.resumable == true -> controller.continueTask()
+                    run == null && conv.messages.lastOrNull()?.error != null -> controller.retryLast()
+                    else -> return@onPreviewKeyEvent false
                 }
             }
-            if (controller.activeTools.isNotEmpty()) {
-                ActiveToolBar(controller.activeTools)
-            }
-            if (conv.plan.isNotEmpty()) {
-                Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
-                    PlanPanel(conv.plan, Modifier.widthIn(max = 820.dp).fillMaxWidth())
+            Key.K -> view.palette = true
+            Key.P -> if (event.isShiftPressed) view.palette = true else if (explorer != null)
+                view.files(ProjectFileMode.NAMES) else return@onPreviewKeyEvent false
+            Key.F -> if (event.isShiftPressed && explorer != null) view.files(ProjectFileMode.CONTENT)
+                else controller.searchOpen = true
+            Key.G -> if (event.isShiftPressed && git != null) view.toggle(DesktopSidePanel.GIT)
+                else return@onPreviewKeyEvent false
+            Key.B -> toggleSidebar()
+            Key.N -> controller.newConversation()
+            Key.L -> input.requestFocus()
+            Key.Comma -> controller.settingsOpen = true
+            Key.Slash -> view.shortcuts = true
+            Key.Grave -> view.toggleTerminal()
+            else -> return@onPreviewKeyEvent false
+        }
+        true
+    }
+    CompositionLocalProvider(LocalWorkspaceView provides view, LocalComposerFocus provides input, LocalQuote provides quote) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(colors.background).then(shortcuts)
+            .focusRequester(root).onFocusChanged { focused = it.hasFocus }.focusable()) {
+            val pane = view.pane
+            val overlay = maxWidth < 920.dp
+            val drawer = maxWidth < 870.dp || (pane != null && maxWidth < 1240.dp)
+            SideEffect { panelOverlay = overlay; drawerMode = drawer; if (!drawer) view.drawer = false }
+            val rail = if (drawer || !view.sidebar) 0.dp else if (maxWidth < 1200.dp) 219.dp else 247.dp
+            val inner = maxWidth - rail
+            val wanted = if (pane == DesktopSidePanel.GIT) inner * .54f else inner * .42f
+            val right = if (overlay) (inner - 40.dp).coerceIn(1.dp, 720.dp)
+                else (view.panelSize.takeIf { it > 0.dp } ?: wanted).coerceIn(374.dp, (inner - 456.dp).coerceAtLeast(374.dp))
+            val panel: @Composable (Modifier) -> Unit = { bounds ->
+                Box(bounds.background(colors.surface)) {
+                    key(workspace.id, directory, conv.id) {
+                        when (pane) {
+                            DesktopSidePanel.GIT -> git?.Panel(directory, closePanel)
+                            DesktopSidePanel.FILES -> explorer?.Panel(directory, view.filesMode, view.focusId, closePanel)
+                            DesktopSidePanel.OVERVIEW, DesktopSidePanel.CHANGES -> TaskOverviewPanel(
+                                controller, Modifier.fillMaxSize(), initialReview = pane == DesktopSidePanel.CHANGES,
+                                onClose = closePanel,
+                            )
+                            DesktopSidePanel.BROWSER -> BrowserPanel(onClose = closePanel)
+                            null -> Unit
+                        }
+                    }
                 }
             }
-            QueuedMessagesPanel(controller, conv.id)
-            DesktopComposer(
-                controller, controller.generatingConversationId == conv.id, draft, { draft = it },
-                pendingAttachments, { pendingAttachments = it },
-                onOpenModels = { showModelPicker = true },
-            )
+            Row(Modifier.fillMaxSize()) {
+                if (rail > 0.dp) {
+                    Box(Modifier.width(rail - 1.dp).fillMaxHeight().background(colors.surfaceContainerLowest)) {
+                        SidebarContent(controller, onOpenPalette = { view.palette = true })
+                    }
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
+                }
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    DesktopHeader(controller, conv, view, toggleSidebar, { renaming = true }, { chooseProject(controller) })
+                    Row(Modifier.fillMaxWidth().weight(1f)) {
+                        BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                            val terminalMax = (maxHeight - 220.dp).coerceAtLeast(132.dp)
+                            val terminalHeight = view.terminalSize.coerceIn(132.dp, terminalMax)
+                            Column(Modifier.fillMaxSize()) {
+                                Column(Modifier.weight(1f).fillMaxWidth()) {
+                                    NoticeBar(controller)
+                                    UpdateBanner(controller)
+                                    val running = controller.generatingConversationId == conv.id
+                                    if (controller.generatingConversationId != null && !running) BackgroundTaskBanner(controller)
+                                    val blank = conv.messages.isEmpty() && conv.currentRun() == null && controller.queuedMessagesFor(conv.id).isEmpty()
+                                    if (blank) {
+                                        DesktopEmptyState(controller, Modifier.weight(1f), draft, { showModelPicker = true })
+                                    } else {
+                                        MessageList(controller, conv, Modifier.weight(1f))
+                                        if (running && controller.activeTools.isNotEmpty()) ActiveToolBar(controller.activeTools)
+                                        if (conv.plan.isNotEmpty()) {
+                                            Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                                                contentAlignment = Alignment.Center) {
+                                                PlanPanel(conv.plan, Modifier.widthIn(max = 820.dp).fillMaxWidth())
+                                            }
+                                        }
+                                        QueuedMessagesPanel(controller, conv.id)
+                                        TaskProgressStrip(controller) { changes ->
+                                            view.pane = if (changes) DesktopSidePanel.CHANGES else DesktopSidePanel.OVERVIEW
+                                        }
+                                        key(conv.id) {
+                                            DesktopComposer(controller, running, draft, onOpenModels = { showModelPicker = true })
+                                        }
+                                    }
+                                }
+                                if (view.terminal) WorkspaceDivider(false) {
+                                    view.terminalSize = (terminalHeight - it).coerceIn(132.dp, terminalMax)
+                                }
+                                if (view.terminalStarted) key(directory) {
+                                    Box(if (view.terminal) Modifier.fillMaxWidth().height(terminalHeight) else Modifier.size(0.dp)) {
+                                        TerminalPanel(view.console, directory, visible = view.terminal,
+                                            onHide = { view.terminal = false; input.requestFocus() },
+                                            onClose = { view.console.close(); view.terminal = false; view.terminalStarted = false; input.requestFocus() })
+                                    }
+                                }
+                            }
+                        }
+                        if (pane != null && !overlay) {
+                            WorkspaceDivider(true) {
+                                view.panelSize = (right - it).coerceIn(374.dp, (inner - 456.dp).coerceAtLeast(374.dp))
+                            }
+                            panel(Modifier.width(right).fillMaxHeight())
+                        }
+                    }
+                }
+            }
+            if (pane != null && overlay) {
+                Box(Modifier.fillMaxSize().background(colors.scrim.copy(alpha = .27f)).clickable(onClick = closePanel))
+                panel(Modifier.align(Alignment.CenterEnd).width(right).fillMaxHeight())
+            }
+            if (drawer && view.drawer) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .22f)).clickable { view.drawer = false })
+                Box(Modifier.width(257.dp).fillMaxHeight().background(colors.surfaceContainerLowest)) {
+                    SidebarContent(controller, onClose = { view.drawer = false }, onOpenPalette = { view.drawer = false; view.palette = true })
+                }
+            }
         }
     }
     if (showModelPicker) {
@@ -223,55 +398,39 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
             showModelPicker = false
         }
     }
-    if (renaming) {
-        TextInputDialog(
-            title = "重命名对话",
-            initial = conv.title,
-            placeholder = "对话名称",
-            confirmLabel = "保存",
-            onDismiss = { renaming = false },
-            onConfirm = { name ->
-                controller.renameConversation(conv.id, name)
-                renaming = false
-            },
-        )
+    if (renaming) TextInputDialog("重命名对话", conv.title, placeholder = "对话标题", confirmLabel = "保存",
+        onDismiss = { renaming = false },
+        onConfirm = { name -> controller.renameConversation(conv.id, name); renaming = false })
+    if (view.palette) {
+        CommandPalette(controller, onDismiss = { view.palette = false }, onRename = { renaming = true },
+            onOpenModels = { showModelPicker = true }, onToggleTerminal = view::toggleTerminal,
+            onToggleGit = git?.let { { view.toggle(DesktopSidePanel.GIT) } },
+            onFiles = explorer?.let { view::files }, onSidebar = toggleSidebar,
+            onOverview = { view.toggle(DesktopSidePanel.OVERVIEW) }, onShortcuts = { view.shortcuts = true })
     }
-    if (paletteOpen) {
-        CommandPalette(
-            controller = controller,
-            onDismiss = { paletteOpen = false },
-            onRename = {
-                paletteOpen = false
-                renaming = true
-            },
-            onOpenModels = {
-                paletteOpen = false
-                showModelPicker = true
-            },
-            onToggleTerminal = { terminalOpen = !terminalOpen },
-        )
-    }
+    if (view.shortcuts) WorkspaceShortcuts { view.shortcuts = false }
 }
 
 @Composable
 private fun MobileChatLayout(controller: AppController, conv: Conversation) {
     val colors = MaterialTheme.colorScheme
     var drawerOpen by remember { mutableStateOf(false) }
+    var showModels by remember { mutableStateOf(false) }
+    if (showModels) {
+        ModelPickerDialog(controller, controller.composerMode.takeUnless { it == "chat" }.orEmpty()) { showModels = false }
+    }
     PlatformBackHandler(enabled = drawerOpen) { drawerOpen = false }
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Column(Modifier.fillMaxSize().background(colors.background).statusBarsPadding().imePadding()) {
-            MobileTopBar(controller, conv, onMenu = { drawerOpen = true })
-            NoticeBar(controller.notice) { controller.notice = null }
+            MobileTopBar(controller, conv, onMenu = { drawerOpen = true }, onModels = { showModels = true })
+            NoticeBar(controller)
             UpdateBanner(controller)
             MessageList(controller, conv, Modifier.weight(1f))
-            if (controller.activeTools.isNotEmpty()) {
-                ActiveToolBar(controller.activeTools)
-            }
-            if (conv.plan.isNotEmpty()) {
-                PlanPanel(conv.plan, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
+            if (controller.generatingConversationId != null && controller.generatingConversationId != conv.id) {
+                BackgroundTaskBanner(controller)
             }
             QueuedMessagesPanel(controller, conv.id)
-            MobileComposer(controller, controller.generatingConversationId == conv.id)
+            key(conv.id) { MobileComposer(controller, controller.generatingConversationId == conv.id) }
         }
         if (drawerOpen) {
             Row(Modifier.fillMaxSize()) {
@@ -288,7 +447,9 @@ private fun MobileChatLayout(controller: AppController, conv: Conversation) {
 }
 
 @Composable
-private fun NoticeBar(notice: String?, onDismiss: () -> Unit) {
+private fun NoticeBar(controller: AppController) {
+    val notice = controller.notice
+    val reconnect = notice == GATEWAY_NOT_SENT
     val colors = MaterialTheme.colorScheme
     AnimatedVisibility(
         visible = !notice.isNullOrBlank(),
@@ -303,8 +464,14 @@ private fun NoticeBar(notice: String?, onDismiss: () -> Unit) {
                 .padding(start = 14.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(notice.orEmpty(), fontSize = 12.sp, color = colors.onSurface, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-            StudioIconButton(AppIcons.Close, "关闭提示", onClick = onDismiss, size = 26.dp)
+            Text(if (reconnect && controller.gatewayRefreshing) "正在检查网关，消息未发送" else notice.orEmpty(),
+                fontSize = 12.sp, color = colors.onSurface, modifier = Modifier.weight(1f), maxLines = 2,
+                overflow = TextOverflow.Ellipsis)
+            if (reconnect) {
+                StudioButton("重新连接", onClick = controller::refreshGateway,
+                    enabled = !controller.gatewayRefreshing, compact = true)
+            }
+            StudioIconButton(AppIcons.Close, "关闭提示", onClick = { controller.notice = null }, size = 26.dp)
         }
     }
 }
@@ -314,7 +481,7 @@ private fun NoticeBar(notice: String?, onDismiss: () -> Unit) {
 private fun QueuedMessagesPanel(controller: AppController, conversationId: String) {
     val colors = MaterialTheme.colorScheme
     val items = controller.queuedMessagesFor(conversationId)
-    val desktop = isDesktopPlatform
+    val desktop = controller.workspaceMode
     AnimatedVisibility(
         visible = items.isNotEmpty(),
         enter = fadeIn(tween(160)) + expandVertically(tween(200)),
@@ -333,8 +500,13 @@ private fun QueuedMessagesPanel(controller: AppController, conversationId: Strin
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(AppIcons.Clock, null, tint = colors.primary, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("排队中 ${items.size} 条", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                    Text(if (controller.queuePaused) "已暂停 · ${items.size} 条" else "排队中 ${items.size} 条", fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium, color = colors.onSurface)
                     Spacer(Modifier.weight(1f))
+                    if (controller.queuePaused && controller.generatingConversationId == null) {
+                        Text("继续发送", fontSize = 11.sp, color = colors.primary,
+                            modifier = Modifier.clickable { controller.resumeQueue() }.padding(horizontal = 7.dp, vertical = 4.dp))
+                    }
                     Text(
                         "清空",
                         fontSize = 11.sp, color = colors.onSurfaceVariant,
@@ -400,7 +572,7 @@ private fun ActiveToolBar(tools: List<ActiveToolRun>) {
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TypingDots(alpha = 0.85f)
+            TypingDots(alpha = 0.85f, label = "")
             Spacer(Modifier.width(8.dp))
             Text(
                 if (tools.size == 1) "正在执行 ${tools[0].toolName}" else "正在并行执行 ${tools.size} 个工具",
@@ -416,6 +588,39 @@ private fun ActiveToolBar(tools: List<ActiveToolRun>) {
     }
 }
 
+/** 其他对话正在后台执行时，在当前对话输入区上方显示一条状态行，可一键切回。 */
+@Composable
+private fun BackgroundTaskBanner(controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    val runningId = controller.generatingConversationId ?: return
+    val runningConv = controller.store.conversations.firstOrNull { it.id == runningId } ?: return
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Row(
+            Modifier.widthIn(max = 780.dp).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(if (controller.workspaceMode) "后台任务运行中" else "正在回复", fontSize = 11.sp, color = colors.onSurfaceVariant)
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.width(1.dp).height(11.dp).background(colors.outlineVariant))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                runningConv.title.ifBlank { "未命名对话" },
+                fontSize = 11.sp, color = colors.onSurface,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "查看", fontSize = 11.sp, color = colors.primary,
+                modifier = Modifier.clickable { controller.selectConversation(runningId) }
+                    .padding(horizontal = 4.dp, vertical = 3.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun SidebarContent(
     controller: AppController,
@@ -425,7 +630,7 @@ private fun SidebarContent(
     val colors = MaterialTheme.colorScheme
     val workspaces = controller.workspaces()
     val activeWs = controller.activeWorkspaceId()
-    val desktopUi = isDesktopPlatform
+    val desktopUi = controller.workspaceMode
     var renameWorkspace by remember { mutableStateOf<WorkspaceConfig?>(null) }
     var deleteWorkspace by remember { mutableStateOf<WorkspaceConfig?>(null) }
     var moveConv by remember { mutableStateOf<Conversation?>(null) }
@@ -439,189 +644,174 @@ private fun SidebarContent(
         Modifier.fillMaxHeight()
             .then(if (touchMode) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            BrandLogo(Modifier, 28.dp)
-            Spacer(Modifier.width(10.dp))
-            Text("Abzmdbzb", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp, modifier = Modifier.weight(1f))
-            StudioIconButton(
-                icon = AppIcons.Search,
-                contentDescription = "搜索历史对话",
-                onClick = {
-                    controller.searchOpen = true
-                    onClose?.invoke()
-                },
-                size = 30.dp,
-            )
-            if (onOpenPalette != null) {
-                StudioIconButton(AppIcons.Command, "命令面板 Ctrl K", onClick = onOpenPalette, size = 30.dp)
+        if (desktopUi) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                NavItem(AppIcons.NewChat, "新对话", "Ctrl N") { controller.newConversation(); onClose?.invoke() }
+                NavItem(AppIcons.Search, "搜索对话", "Ctrl F") { controller.searchOpen = true; onClose?.invoke() }
+                if (onOpenPalette != null) NavItem(AppIcons.Command, "命令面板", "Ctrl K", onOpenPalette)
+            }
+            StudioDivider(Modifier.padding(horizontal = 16.dp))
+        } else {
+            // 移动端抽屉保留品牌抬头与主按钮。
+            Row(
+                Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BrandLogo(Modifier, 28.dp)
+                Spacer(Modifier.width(10.dp))
+                Text("YunRuan", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp, modifier = Modifier.weight(1f))
+                StudioIconButton(
+                    icon = AppIcons.Search,
+                    contentDescription = "搜索历史对话",
+                    onClick = {
+                        controller.searchOpen = true
+                        onClose?.invoke()
+                    },
+                    size = 30.dp,
+                )
+                if (onOpenPalette != null) {
+                    StudioIconButton(AppIcons.Command, "命令面板 Ctrl K", onClick = onOpenPalette, size = 30.dp)
+                }
+            }
+            val newChatInteraction = remember { MutableInteractionSource() }
+            val newChatPressed by newChatInteraction.collectIsPressedAsState()
+            val newChatHovered by newChatInteraction.collectIsHoveredAsState()
+            val newChatScale by animateFloatAsState(if (newChatPressed) 0.975f else 1f, spring(stiffness = 650f, dampingRatio = 0.82f), label = "newChatScale")
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+                    .graphicsLayer { scaleX = newChatScale; scaleY = newChatScale }
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (newChatHovered) AppColors.AccentHover else AppColors.Accent)
+                    .hoverable(newChatInteraction)
+                    .clickable(interactionSource = newChatInteraction, indication = null) {
+                        controller.newConversation()
+                        onClose?.invoke()
+                    }.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(AppIcons.Add, null, Modifier.size(16.dp), tint = Color.White)
+                Spacer(Modifier.width(8.dp))
+                Text("新对话", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color.White, modifier = Modifier.weight(1f))
+                if (!touchMode) Kbd("Ctrl N", translucent = true)
             }
         }
 
-        // 主按钮：品牌蓝 + 快捷键键帽
-        val newChatInteraction = remember { MutableInteractionSource() }
-        val newChatPressed by newChatInteraction.collectIsPressedAsState()
-        val newChatHovered by newChatInteraction.collectIsHoveredAsState()
-        val newChatScale by animateFloatAsState(if (newChatPressed) 0.975f else 1f, spring(stiffness = 650f, dampingRatio = 0.82f), label = "newChatScale")
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
-                .graphicsLayer { scaleX = newChatScale; scaleY = newChatScale }
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (newChatHovered) AppColors.AccentHover else AppColors.Accent)
-                .hoverable(newChatInteraction)
-                .clickable(interactionSource = newChatInteraction, indication = null) {
-                    controller.newConversation()
-                    onClose?.invoke()
-                }.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(AppIcons.Add, null, Modifier.size(16.dp), tint = Color.White)
-            Spacer(Modifier.width(8.dp))
-            Text("新对话", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color.White, modifier = Modifier.weight(1f))
-            if (!touchMode) Kbd("Ctrl N", translucent = true)
-        }
-
-        Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 18.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().padding(start = if (desktopUi) 18.dp else 20.dp, end = 12.dp, top = if (desktopUi) 12.dp else 18.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                if (desktopUi) "工作区" else "对话",
+                if (desktopUi) "项目" else "对话",
                 fontSize = 11.sp, fontWeight = FontWeight.Medium,
-                color = colors.onSurfaceVariant.copy(alpha = 0.85f), modifier = Modifier.weight(1f),
+                color = colors.onSurfaceVariant.copy(alpha = 0.8f), modifier = Modifier.weight(1f),
             )
             if (desktopUi) {
                 StudioIconButton(
                     icon = AppIcons.Add,
                     contentDescription = "新建工作区",
                     size = 26.dp,
-                    onClick = {
-                        when (val r = pickDirectoryDialog("选择工作区文件夹")) {
-                            is PickDirectoryResult.Picked -> {
-                                val ws = controller.createWorkspace(r.path)
-                                if (ws != null) controller.notice = "已创建并切换到工作区「${ws.name}」"
-                            }
-                            is PickDirectoryResult.Failed -> controller.notice = "无法打开目录选择器：${r.message}"
-                            PickDirectoryResult.Unsupported -> controller.notice = "当前设备不支持系统目录选择，请在桌面端创建后使用"
-                            PickDirectoryResult.Cancelled -> Unit
-                        }
-                    },
+                    onClick = { chooseProject(controller) },
                 )
             }
         }
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
+        val sidebar = rememberLazyListState()
+        var folded by remember { mutableStateOf(emptySet<String>()) }
+        val archived = controller.archivedConversations()
+        val recent = if (desktopUi) controller.store.conversations.filterNot { it.archived } else controller.allConversations()
+        val groups = if (desktopUi) recent.groupBy { controller.workspaceFor(it).id } else emptyMap()
+        val activeArchive = archived.indexOfFirst { it.id == activeConvId }
+        LaunchedEffect(activeConvId, activeWs, activeArchive >= 0) {
+            if (activeArchive >= 0) archivedExpanded = true
+            if (activeWs in folded) folded = folded - activeWs
+            var index = 0
+            if (desktopUi) {
+                for (ws in workspaces) {
+                    index++
+                    if (ws.id in folded) continue
+                    val conversations = groups[ws.id].orEmpty()
+                    if (activeArchive < 0 && ws.id == activeWs) {
+                        index += conversations.indexOfFirst { it.id == activeConvId }.coerceAtLeast(0)
+                        break
+                    }
+                    index += conversations.size.coerceAtLeast(1)
+                }
+            } else {
+                index = if (activeArchive >= 0) recent.size.coerceAtLeast(1) else recent.indexOfFirst { it.id == activeConvId }
+            }
+            if (activeArchive >= 0) index += 1 + activeArchive
+            if (sidebar.layoutInfo.visibleItemsInfo.none { it.key == "conversation:$activeConvId" }) {
+                sidebar.requestScrollToItem((index - 3).coerceAtLeast(0))
+            }
+        }
+        fun LazyListScope.conversations(list: List<Conversation>) {
+            if (list.isEmpty()) {
+                item {
+                    Text("暂无对话", fontSize = 11.sp, color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(start = if (desktopUi) 32.dp else 12.dp, top = 4.dp, bottom = 8.dp))
+                }
+            }
+            items(list, key = { "conversation:${it.id}" }, contentType = { "conversation" }) { c ->
+                ConversationRow(
+                    controller = controller, conv = c, active = c.id == activeConvId,
+                    onOpen = { controller.selectConversation(c.id); onClose?.invoke() },
+                    onRename = { renameConv = c }, onMove = { moveConv = c },
+                    allowMove = desktopUi, hoverActions = !touchMode,
+                )
+            }
+        }
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 10.dp),
+            state = sidebar, verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             if (desktopUi) {
                 workspaces.forEach { ws ->
-                    WorkspaceHeader(
-                        controller = controller,
-                        workspace = ws,
-                        active = ws.id == activeWs,
-                        onSelect = { controller.selectWorkspace(ws.id) },
-                        onRename = { renameWorkspace = ws },
-                        onDelete = { deleteWorkspace = ws },
-                        hoverActions = !touchMode,
-                    )
-                    val convs = controller.conversationsInWorkspace(ws.id)
-                    if (convs.isEmpty()) {
-                        Text(
-                            "暂无对话", fontSize = 11.sp, color = colors.onSurfaceVariant.copy(alpha = 0.55f),
-                            modifier = Modifier.padding(start = 32.dp, top = 4.dp, bottom = 8.dp),
-                        )
-                    } else {
-                        convs.forEach { c ->
-                            ConversationRow(
-                                controller = controller,
-                                conv = c,
-                                active = c.id == activeConvId,
-                                onOpen = {
-                                    controller.selectConversation(c.id)
-                                    onClose?.invoke()
-                                },
-                                onRename = { renameConv = c },
-                                onMove = { moveConv = c },
-                                hoverActions = !touchMode,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                }
-            } else {
-                val convs = controller.allConversations()
-                if (convs.isEmpty()) {
-                    Text(
-                        "暂无对话", fontSize = 11.sp, color = colors.onSurfaceVariant.copy(alpha = 0.55f),
-                        modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 8.dp),
-                    )
-                } else {
-                    convs.forEach { c ->
-                        ConversationRow(
-                            controller = controller,
-                            conv = c,
-                            active = c.id == activeConvId,
-                            onOpen = {
-                                controller.selectConversation(c.id)
-                                onClose?.invoke()
-                            },
-                            onRename = { renameConv = c },
-                            onMove = {},
-                            allowMove = false,
+                    val collapsed = ws.id in folded
+                    item(key = "project:${ws.id}", contentType = "project") {
+                        WorkspaceHeader(
+                            controller = controller, workspace = ws, active = ws.id == activeWs,
+                            collapsed = collapsed,
+                            onFold = { folded = if (collapsed) folded - ws.id else folded + ws.id },
+                            onNew = { folded = folded - ws.id; controller.newConversation(ws.id); onClose?.invoke() },
+                            onSelect = { folded = folded - ws.id; controller.selectWorkspace(ws.id); onClose?.invoke() },
+                            onRename = { renameWorkspace = ws }, onDelete = { deleteWorkspace = ws },
                             hoverActions = !touchMode,
                         )
                     }
+                    if (!collapsed) conversations(groups[ws.id].orEmpty())
                 }
-            }
+            } else conversations(recent)
 
-            val archived = controller.archivedConversations()
             if (archived.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                val archiveArrow by animateFloatAsState(
-                    if (archivedExpanded) 0f else -90f,
-                    spring(dampingRatio = 0.82f, stiffness = 520f), label = "archive_arrow",
-                )
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                            archivedExpanded = !archivedExpanded
-                        }.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(AppIcons.Expand, null, Modifier.size(14.dp).rotate(archiveArrow), tint = colors.onSurfaceVariant)
-                    Spacer(Modifier.width(8.dp))
-                    Text("已归档", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
-                    Text("${archived.size}", fontSize = 11.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f), fontFamily = appMonoFont())
-                }
-                if (archivedExpanded) {
-                    archived.forEach { c ->
-                        ConversationRow(
-                            controller = controller,
-                            conv = c,
-                            active = c.id == activeConvId,
-                            onOpen = {
-                                controller.selectConversation(c.id)
-                                onClose?.invoke()
-                            },
-                            onRename = { renameConv = c },
-                            onMove = { moveConv = c },
-                            allowMove = desktopUi,
-                            hoverActions = !touchMode,
-                        )
+                item(key = "archive") {
+                    val archiveArrow by animateFloatAsState(
+                        if (archivedExpanded) 0f else -90f,
+                        spring(dampingRatio = 0.82f, stiffness = 520f), label = "archive_arrow",
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(8.dp))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                archivedExpanded = !archivedExpanded
+                            }.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(AppIcons.Expand, null, Modifier.size(14.dp).rotate(archiveArrow), tint = colors.onSurfaceVariant)
+                        Spacer(Modifier.width(8.dp))
+                        Text("已归档", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        Text("${archived.size}", fontSize = 11.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f), fontFamily = appMonoFont())
                     }
                 }
+                if (archivedExpanded) conversations(archived)
             }
         }
 
         StudioDivider()
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                Modifier.weight(1f).clip(RoundedCornerShape(6.dp))
                     .clickable {
                         controller.settingsOpen = true
                         onClose?.invoke()
@@ -645,22 +835,11 @@ private fun SidebarContent(
                 )
                 ThemeModeMenu(expanded = themeMenu, onDismiss = { themeMenu = false }, controller = controller)
             }
-            val statusColor = when (controller.gatewayState) {
-                GatewayConnectionState.ONLINE -> AppColors.Emerald
-                GatewayConnectionState.CHECKING -> AppColors.Amber
-                GatewayConnectionState.OFFLINE -> AppColors.Rose
+            GatewayStatusButton(controller) {
+                controller.settingsOpen = true
+                controller.settingsTab = "connection"
+                onClose?.invoke()
             }
-            StudioIconButton(
-                icon = AppIcons.Bolt,
-                contentDescription = "网关状态：点击查看连接设置",
-                onClick = {
-                    controller.settingsOpen = true
-                    controller.settingsTab = "connection"
-                    onClose?.invoke()
-                },
-                size = 30.dp,
-                tint = statusColor,
-            )
         }
     }
 
@@ -716,31 +895,31 @@ private fun SidebarContent(
 }
 
 @Composable
-private fun GatewayDot(controller: AppController) {
+private fun GatewayStatusButton(controller: AppController, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val color = when (controller.gatewayState) {
-        GatewayConnectionState.ONLINE -> Color(0xFF2FA36B)
-        GatewayConnectionState.CHECKING -> colors.onSurfaceVariant
-        GatewayConnectionState.OFFLINE -> colors.error
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val indicator = when (controller.gatewayState) {
+        GatewayConnectionState.ONLINE -> Color(0xFF7E9C82)
+        GatewayConnectionState.CHECKING -> colors.onSurfaceVariant.copy(alpha = 0.55f)
+        GatewayConnectionState.OFFLINE -> Color(0xFFC68073)
+    }
+    val label = when (controller.gatewayState) {
+        GatewayConnectionState.ONLINE -> "在线"
+        GatewayConnectionState.CHECKING -> "连接中"
+        else -> "离线"
     }
     Row(
-        Modifier.clip(RoundedCornerShape(50)).background(colors.surfaceContainerHigh)
-            .clickable {
-                controller.settingsOpen = true
-                controller.settingsTab = "connection"
-            }.padding(horizontal = 9.dp, vertical = 5.dp),
+        Modifier.clip(RoundedCornerShape(6.dp))
+            .background(if (hovered) colors.surfaceContainerHigh else Color.Transparent)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+        Box(Modifier.size(6.dp).clip(CircleShape).background(indicator))
         Spacer(Modifier.width(5.dp))
-        Text(
-            when (controller.gatewayState) {
-                GatewayConnectionState.ONLINE -> "在线"
-                GatewayConnectionState.CHECKING -> "连接中"
-                else -> "离线"
-            },
-            fontSize = 10.sp, color = colors.onSurfaceVariant,
-        )
+        Text(label, fontSize = 11.sp, color = colors.onSurfaceVariant)
     }
 }
 
@@ -749,6 +928,9 @@ private fun WorkspaceHeader(
     controller: AppController,
     workspace: WorkspaceConfig,
     active: Boolean,
+    collapsed: Boolean,
+    onFold: () -> Unit,
+    onNew: () -> Unit,
     onSelect: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -759,28 +941,29 @@ private fun WorkspaceHeader(
     val interaction = remember(workspace.id) { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
-        when {
-            active -> studioElevatedHover()
-            hovered -> colors.surfaceContainerLow
-            else -> Color.Transparent
-        },
-        tween(150), label = "ws_bg",
+        if (hovered) colors.surfaceContainerLow else Color.Transparent,
+        tween(140), label = "ws_bg",
     )
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
             .background(bg)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null) { onSelect() }
-            .padding(start = 9.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 9.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Icon(AppIcons.ChevronRight, if (collapsed) "展开项目" else "折叠项目",
+            Modifier.size(19.dp).clickable(onClick = onFold).padding(3.dp).rotate(if (collapsed) 0f else 90f),
+            tint = colors.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
         Icon(AppIcons.Folder, null, Modifier.size(15.dp), tint = if (active) colors.primary else colors.onSurfaceVariant)
         Spacer(Modifier.width(8.dp))
         Text(
-            workspace.name, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            workspace.name, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
             color = if (active) colors.onSurface else colors.onSurfaceVariant,
             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
         )
+        if (active || hovered || !hoverActions) StudioIconButton(AppIcons.Add, "在项目中新建对话", onNew, size = 24.dp)
         Box {
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 if (hovered || menu || !hoverActions) {
@@ -817,23 +1000,24 @@ private fun ConversationRow(
 ) {
     val colors = MaterialTheme.colorScheme
     var menu by remember(conv.id) { mutableStateOf(false) }
+    val running = controller.generatingConversationId == conv.id
     val interaction = remember(conv.id) { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
         when {
-            active -> colors.primaryContainer.copy(alpha = 0.52f)
-            hovered -> studioElevatedHover().copy(alpha = 0.7f)
+            active -> colors.surfaceContainer
+            hovered -> colors.surfaceContainerLow
             else -> Color.Transparent
         },
-        tween(150), label = "conv_bg",
+        tween(140), label = "conv_bg",
     )
-    Box(Modifier.fillMaxWidth().padding(start = 12.dp)) {
+    Box(Modifier.fillMaxWidth().padding(start = 22.dp)) {
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
                 .background(bg)
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null) { onOpen() }
-                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 9.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -843,6 +1027,31 @@ private fun ConversationRow(
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            val stage = if (controller.workspaceMode) conv.currentRun()?.stage else null
+            val queued = controller.queuedMessagesFor(conv.id).isNotEmpty()
+            val state = when {
+                running && controller.stopping -> "正在停止"
+                running && stage == TaskStage.APPROVAL -> "待确认"
+                running && controller.generationStatus == "连接中断，正在续传" -> "续传中"
+                running -> "运行中"
+                queued && controller.queuePaused -> "已暂停"
+                queued -> "排队中"
+                !active && stage?.resumable == true -> stage.label
+                !active && conv.messages.lastOrNull()?.error != null ->
+                    if (conv.messages.last().error == "已停止生成") "已停止" else "已中断"
+                else -> null
+            }
+            if (state != null) {
+                Text(
+                    state, fontSize = 10.5.sp, maxLines = 1,
+                    color = when {
+                        running -> colors.primary
+                        stage == TaskStage.REVIEW || stage == TaskStage.FAILED -> colors.error
+                        else -> colors.onSurfaceVariant
+                    },
+                    modifier = Modifier.padding(end = 4.dp),
+                )
+            }
             Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
                 if (hovered || menu || !hoverActions) {
                     Icon(
@@ -850,8 +1059,6 @@ private fun ConversationRow(
                             .clickable { menu = true },
                         tint = colors.onSurfaceVariant,
                     )
-                } else if (active) {
-                    Box(Modifier.size(5.dp).clip(CircleShape).background(colors.primary))
                 }
             }
         }
@@ -885,118 +1092,30 @@ private fun ConversationRow(
 }
 
 @Composable
-private fun DesktopTopBar(
-    controller: AppController,
-    conv: Conversation,
-    terminalOpen: Boolean,
-    onToggleTerminal: () -> Unit,
-    onRename: () -> Unit,
-    onOpenPalette: () -> Unit,
-) {
+private fun MobileTopBar(controller: AppController, conv: Conversation, onMenu: () -> Unit, onModels: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    var themeMenu by remember { mutableStateOf(false) }
-    val wsName = controller.activeWorkspace().name
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 26.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Icon(AppIcons.Folder, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant.copy(alpha = 0.8f))
-                Spacer(Modifier.width(6.dp))
-                Text(wsName, fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("  /  ", fontSize = 12.sp, color = colors.outline)
-                Text(
-                    conv.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clip(RoundedCornerShape(5.dp)).clickable { onRename() },
-                )
-                if (conv.archived) {
-                    Spacer(Modifier.width(10.dp))
-                    StudioBadge("已归档", color = AppColors.Amber)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "取消归档", fontSize = 11.sp, color = colors.primary,
-                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable {
-                            controller.archiveConversation(conv.id, archived = false)
-                            controller.notice = "已取消归档「${conv.title}」"
-                        }.padding(horizontal = 4.dp, vertical = 2.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.width(14.dp))
-            Row(
-                Modifier.clip(RoundedCornerShape(10.dp))
-                    .background(colors.surfaceContainerLow)
-                    .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
-                    .padding(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val termBg by animateColorAsState(
-                    if (terminalOpen) studioElevatedHover() else Color.Transparent,
-                    tween(150), label = "termTabBg",
-                )
-                Row(
-                    Modifier.clip(RoundedCornerShape(8.dp)).background(termBg)
-                        .clickable(onClick = onToggleTerminal)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(AppIcons.Terminal, null, Modifier.size(15.dp), tint = if (terminalOpen) colors.primary else colors.onSurfaceVariant)
-                    Spacer(Modifier.width(6.dp))
-                    Text("终端", fontSize = 12.sp, fontWeight = if (terminalOpen) FontWeight.Medium else FontWeight.Normal, color = if (terminalOpen) colors.onSurface else colors.onSurfaceVariant)
-                }
-                Box(Modifier.width(1.dp).height(16.dp).background(colors.outlineVariant).padding(horizontal = 4.dp))
-                Spacer(Modifier.width(6.dp))
-                StudioIconButton(AppIcons.Command, "命令面板 Ctrl K", onClick = onOpenPalette, size = 30.dp)
-                Box {
-                    StudioIconButton(
-                        icon = when {
-                            controller.config.settings.themeMode.equals("light", true) -> AppIcons.Sun
-                            controller.config.settings.themeMode.equals("dark", true) -> AppIcons.Moon
-                            else -> AppIcons.Auto
-                        },
-                        contentDescription = "主题外观",
-                        onClick = { themeMenu = true },
-                        size = 30.dp,
-                    )
-                    ThemeModeMenu(expanded = themeMenu, onDismiss = { themeMenu = false }, controller = controller)
-                }
-                if (controller.generatingConversationId == null && conv.messages.any { it.role == Role.USER }) {
-                    StudioIconButton(AppIcons.Refresh, "重新生成回复", onClick = {
-                        if (conv.messages.lastOrNull { it.role == Role.USER } != null) controller.retryLast()
-                    }, size = 30.dp)
-                }
-                StudioIconButton(AppIcons.NewChat, "新建对话 Ctrl N", onClick = { controller.newConversation() }, size = 30.dp)
-            }
-        }
-        StudioDivider()
+    val mode = controller.composerMode
+    val label = when {
+        mode != "chat" -> controller.effectiveMediaModel(mode)?.id ?: "选择生成模型"
+        controller.selectedModel.isBlank() && controller.gatewayRefreshing -> "正在获取模型"
+        controller.config.defaultModel.isBlank() && controller.selectedModel.isNotBlank() -> "内置 · " + controller.selectedModel
+        else -> controller.modelLabel(controller.selectedModel)
     }
-}
-
-/** 顶栏无箭头文字按钮。 */
-@Composable
-private fun ToolbarAction(label: String, active: Boolean, onClick: () -> Unit) {
-    StudioButton(label, onClick = onClick, compact = true, primary = active)
-}
-
-@Composable
-private fun MobileTopBar(controller: AppController, conv: Conversation, onMenu: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.fillMaxWidth().height(50.dp).padding(start = 4.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onMenu) {
-            Icon(AppIcons.Menu, "打开会话列表", tint = colors.onSurface)
+    Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onMenu) { Icon(AppIcons.Menu, "打开会话列表", tint = colors.onSurface) }
+        Column(Modifier.weight(1f).clickable(onClick = onModels).padding(horizontal = 5.dp, vertical = 4.dp)) {
+            Text(
+                if (conv.messages.isEmpty()) "YunRuan" else conv.title,
+                fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(label, fontSize = 12.sp, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(AppIcons.Expand, "选择模型", Modifier.padding(start = 4.dp).size(14.dp), tint = colors.onSurfaceVariant)
+            }
         }
-        Text(
-            conv.title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-        )
-        IconButton(onClick = { controller.newConversation() }) {
-            Icon(AppIcons.NewChat, "新建对话", tint = colors.onSurfaceVariant)
-        }
+        if (mode == "chat") GenerationParamControl(controller, compact = true)
+        IconButton(onClick = { controller.newConversation() }) { Icon(AppIcons.NewChat, "新建对话", tint = colors.onSurface) }
     }
 }
 
@@ -1036,7 +1155,7 @@ private fun ModelControl(controller: AppController, onClick: () -> Unit, maxWidt
     val colors = MaterialTheme.colorScheme
     val mode = controller.composerMode
     val label = if (mode == "chat") {
-        controller.modelLabel(controller.selectedModel)
+        controller.modelLabel(controller.activeChatModel)
     } else {
         controller.effectiveMediaModel(mode)?.id ?: "选择模型"
     }
@@ -1081,7 +1200,7 @@ private fun ComposerModeControl(controller: AppController, compact: Boolean) {
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             listOf(
-                Triple("chat", "对话", "文本对话与 Agent 任务"),
+                Triple("chat", "对话", if (controller.workspaceMode) "文本对话与项目任务" else "聊文字、图片和文档"),
                 Triple("image", "图片生成", "用提示词生成图片"),
                 Triple("video", "视频生成", "用提示词生成短视频"),
             ).forEach { (value, label, desc) ->
@@ -1309,9 +1428,9 @@ private fun ChoiceGrid(options: List<String>, selected: String, columns: Int = 4
 
 /** 思考程度快捷选择：点开直接切换当前模型支持的真实档位，无需进入设置页。 */
 @Composable
-private fun GenerationParamControl(controller: AppController) {
+private fun GenerationParamControl(controller: AppController, compact: Boolean = false) {
     val colors = MaterialTheme.colorScheme
-    val modelKey = controller.selectedModel.trim()
+    val modelKey = controller.activeChatModel
     val info = controller.modelInfo(modelKey)
     val isAuto = modelKey == "auto"
     val spec = if (isAuto) null else info?.reasoning
@@ -1334,7 +1453,7 @@ private fun GenerationParamControl(controller: AppController) {
     val bg by animateColorAsState(if (hovered) colors.surfaceContainerHigh else Color.Transparent, tween(140), label = "param_bg")
     var menu by remember(modelKey) { mutableStateOf(false) }
     val openSettings = {
-        controller.settingsTab = if (isAuto) "autoroute" else "general"
+        controller.settingsTab = if (isAuto && controller.workspaceMode) "autoroute" else "general"
         controller.settingsOpen = true
     }
     Box {
@@ -1346,9 +1465,13 @@ private fun GenerationParamControl(controller: AppController) {
                 .padding(horizontal = 8.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(AppIcons.Tune, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
-            Spacer(Modifier.width(4.dp))
-            Text("思考 $label", fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1)
+            if (compact) {
+                Icon(AppIcons.Tune, "思考 $label", Modifier.size(if (controller.workspaceMode) 17.dp else 22.dp), tint = colors.onSurfaceVariant)
+            } else {
+                Icon(AppIcons.Tune, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+                Spacer(Modifier.width(4.dp))
+                Text("思考 $label", fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1)
+            }
         }
         if (options.isNotEmpty()) {
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -1390,7 +1513,7 @@ private fun GenerationParamControl(controller: AppController) {
 }
 
 @Composable
-private fun AgentControl(controller: AppController) {
+private fun AgentControl(controller: AppController, small: Boolean, tight: Boolean) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
     val conv = controller.activeConversation()
@@ -1400,10 +1523,12 @@ private fun AgentControl(controller: AppController) {
     Box {
         ToolbarControl(expanded = menu, onClick = { menu = true }) {
             if (settings.agentEnabled) {
-                Text(current.name, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 112.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(settings.agentAccessMode.label, fontSize = 11.sp, color = colors.onSurfaceVariant)
+                if (!tight) {
+                    Text(current.name, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = if (small) 72.dp else 108.dp))
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(settings.agentAccessMode.label, fontSize = if (tight) 12.sp else 11.sp, color = colors.onSurfaceVariant)
             } else {
                 Text("普通对话", fontSize = 12.sp, color = colors.onSurfaceVariant)
             }
@@ -1488,48 +1613,78 @@ private fun MessageList(
     controller: AppController,
     conv: Conversation,
     modifier: Modifier = Modifier,
-    onSuggestion: (String) -> Unit = {},
 ) {
-    val listState = rememberLazyListState()
+    val draft = controller.draftFor(conv.id)
+    val listState = remember(draft) { draft.attachList() }
+    val rows = remember(conv.messages) {
+        val groups = mutableListOf<MutableList<ChatMessage>>()
+        for (message in conv.messages) {
+            if (message.role == Role.ASSISTANT && message.toolCalls.isNotEmpty() &&
+                message.reasoning.isBlank() && message.content.isBlank() && message.error == null) continue
+            val last = groups.lastOrNull()?.lastOrNull()
+            val group = message.role == Role.TOOL && message.toolReceipt?.readOnly == true && message.toolOk &&
+                message.stepId.isNotBlank() && last?.role == Role.TOOL && last.stepId == message.stepId &&
+                last.toolReceipt?.readOnly == true && last.toolOk
+            if (group) groups.last().add(message) else groups.add(mutableListOf(message))
+        }
+        groups
+    }
     val last = conv.messages.lastOrNull()
-    LaunchedEffect(conv.id, conv.messages.size, last?.content?.length, last?.reasoning?.length) {
-        if (conv.messages.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            if (lastVisible >= conv.messages.size - 3) {
-                listState.scrollToItem(conv.messages.size - 1)
+    val observer = remember(draft) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f) draft.follow = false
+                return Offset.Zero
             }
+        }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.canScrollForward to listState.isScrollInProgress }.collect { (canScroll, moving) ->
+            if (!canScroll && !moving && listState.layoutInfo.totalItemsCount > 0) draft.follow = true
+        }
+    }
+    val viewport by remember(listState) { derivedStateOf { listState.layoutInfo.viewportSize } }
+    LaunchedEffect(draft, draft.follow, viewport, conv.messages.size, last?.content?.length, last?.reasoning?.length, last?.error) {
+        if (draft.follow && conv.messages.isNotEmpty() && !listState.isScrollInProgress) {
+            listState.requestScrollToItem(rows.size)
         }
     }
     if (conv.messages.isEmpty()) {
-        EmptyState(modifier, onSuggestion, controller.activeWorkspace().name, controller.composerMode)
-    } else {
-        LazyColumn(
-            state = listState,
-            modifier = modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-        ) {
-            items(conv.messages, key = { it.id }) { msg ->
-                AnimatedMessageItem(controller, conv, msg)
-            }
-            item { Spacer(Modifier.height(8.dp)) }
+        if (controller.workspaceMode) {
+            Spacer(modifier)
+        } else {
+            MobileEmptyState(modifier, controller.composerMode, draft::insertText)
         }
-    }
-}
-
-@Composable
-private fun AnimatedMessageItem(controller: AppController, conv: Conversation, msg: ChatMessage) {
-    var shown by remember(msg.id) { mutableStateOf(false) }
-    LaunchedEffect(msg.id) { shown = true }
-    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(240), label = "msg_alpha")
-    val offsetY by animateDpAsState(if (shown) 0.dp else 8.dp, tween(260), label = "msg_y")
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-        Box(
-            Modifier.widthIn(max = 820.dp).fillMaxWidth()
-                .graphicsLayer { this.alpha = alpha }
-                .offset(y = offsetY)
-        ) {
-            MessageItem(controller, conv, msg)
+    } else {
+        Box(modifier.fillMaxWidth()) {
+            LazyColumn(
+                state = listState, modifier = Modifier.fillMaxSize().nestedScroll(observer),
+                contentPadding = if (controller.workspaceMode) PaddingValues(horizontal = 32.dp, vertical = 28.dp)
+                    else PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(if (controller.workspaceMode) 28.dp else 20.dp),
+            ) {
+                items(rows, key = { it.first().id }) { group ->
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        Column(Modifier.widthIn(max = 780.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            var expanded by remember(group.first().id) { mutableStateOf(false) }
+                            if (group.size > 1) TextButton(onClick = { expanded = !expanded }) {
+                                Text("${group.size} 项只读操作  ·  " + if (expanded) "收起" else "查看结果", fontSize = 12.sp)
+                            }
+                            if (group.size == 1 || expanded) group.forEach { msg ->
+                                key(msg.id) { MessageItem(controller, conv, msg) }
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(10.dp)) }
+            }
+            if (!draft.follow && listState.canScrollForward) {
+                TextButton(
+                    onClick = { draft.follow = true },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(12.dp)),
+                ) { Text("回到最新", fontSize = 12.sp) }
+            }
         }
     }
 }
@@ -1542,28 +1697,19 @@ private val emptySuggestions = listOf(
         "先看一下当前工作区的文件结构，说明这个项目是做什么的、怎么运行。",
     ),
     SuggestionItem(
-        "02", "直接改代码", "定位相关文件并完成修改，列出改动了哪些地方",
-        "读一下和这个需求相关的代码，直接修改，并告诉我改了哪些文件。",
+        "02", "实现一项改动", "定位相关代码，完成修改并运行检查",
+        "请按下面的需求修改项目，运行相关测试，说明变更文件和验证结果。\n",
     ),
     SuggestionItem(
-        "03", "打开浏览器查资料", "访问网页提取信息，或操作本机应用完成步骤",
-        "用浏览器打开相关页面，帮我查清楚并整理结论。",
+        "03", "审阅项目代码", "按文件指出可能导致错误的逻辑和缺少的验证",
+        "先只读检查以下代码，按影响程度列出问题、文件位置和验证方法。\n",
     ),
 )
 
 private val mobileSuggestions = listOf(
-    SuggestionItem(
-        "01", "搜索最新资讯", "联网搜索并整理成清晰要点",
-        "搜索一下今天的科技新闻，整理成三条要点",
-    ),
-    SuggestionItem(
-        "02", "帮我写点什么", "文案、邮件、总结都可以",
-        "帮我写一段简洁的新品发布文案",
-    ),
-    SuggestionItem(
-        "03", "解释一个概念", "用通俗的话讲清楚",
-        "用通俗的话解释一下什么是大语言模型",
-    ),
+    SuggestionItem("01", "把一段话改得更自然", "", "帮我把下面这段话改得更自然，保留原意。\n"),
+    SuggestionItem("02", "从照片里提取文字", "", "请按原来的顺序整理图片里的文字，看不清的地方请标出来。"),
+    SuggestionItem("03", "整理文档里的待办事项", "", "帮我整理这份文档中的待办事项，列出负责人和截止日期。"),
 )
 
 private val imageSuggestions = listOf(
@@ -1578,89 +1724,75 @@ private val videoSuggestions = listOf(
     SuggestionItem("03", "萌宠日常", "柔软光线与自然动作", "一只金毛犬在草地上朝镜头奔跑，阳光透过树叶洒下，镜头低角度跟拍"),
 )
 
+private fun chooseProject(controller: AppController) {
+    when (val result = pickDirectoryDialog("选择项目文件夹")) {
+        is PickDirectoryResult.Picked -> controller.createWorkspace(result.path)
+        is PickDirectoryResult.Failed -> controller.notice = "无法打开目录选择器 · " + result.message
+        PickDirectoryResult.Unsupported -> controller.notice = "无法在这里选择文件夹"
+        PickDirectoryResult.Cancelled -> Unit
+    }
+}
+
 @Composable
-private fun EmptyState(
-    modifier: Modifier = Modifier,
-    onSuggestion: (String) -> Unit = {},
-    workspaceName: String = "",
-    mode: String = "chat",
+private fun DesktopEmptyState(
+    controller: AppController, modifier: Modifier, draft: ConversationDraft, onOpenModels: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val mobile = !isDesktopPlatform
+    val settings = controller.config.settings
+    val mode = controller.composerMode
+    val project = mode == "chat" && settings.agentEnabled
     val suggestions = when (mode) {
         "image" -> imageSuggestions
         "video" -> videoSuggestions
-        else -> if (mobile) mobileSuggestions else emptySuggestions
+        else -> when {
+            !project -> mobileSuggestions
+            settings.agentAccessMode == AgentAccessMode.READ_ONLY -> emptySuggestions.filterNot { it.index == "02" }
+            else -> emptySuggestions
+        }
     }
-    val wsName = workspaceName.ifBlank { "默认工作区" }
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { shown = true }
-    val blockAlpha by animateFloatAsState(if (shown) 1f else 0f, tween(460), label = "empty_alpha")
-    val blockOffset by animateDpAsState(if (shown) 0.dp else 16.dp, tween(520), label = "empty_y")
-    Box(modifier.fillMaxSize().fillMaxWidth(), contentAlignment = Alignment.Center) {
+    val heading = when (mode) {
+        "image" -> "想生成什么图片？"
+        "video" -> "想生成什么视频？"
+        else -> if (project) "开始新任务" else "开始新对话"
+    }
+    val input = LocalComposerFocus.current
+    BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val height = maxHeight
+        val small = height < 440.dp || maxWidth < 590.dp
+        val withReference = draft.value.text.length > 120 || draft.attachments.isNotEmpty()
         Column(
-            Modifier.widthIn(max = 660.dp).fillMaxWidth()
-                .graphicsLayer { alpha = blockAlpha }
-                .offset(y = blockOffset)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 36.dp, vertical = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            Modifier.widthIn(max = 820.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(vertical = if (small) 10.dp else 24.dp),
         ) {
-            HeroEmblem()
-            Spacer(Modifier.height(24.dp))
-            Text(
-                when (mode) {
-                    "image" -> if (mobile) "想生成什么画面？" else "想生成什么图片？"
-                    "video" -> if (mobile) "想生成什么视频？" else "想生成什么视频？"
-                    else -> if (mobile) "今天想聊点什么？" else "今天要处理什么？"
-                },
-                fontSize = if (mobile) 28.sp else 32.sp,
-                fontWeight = FontWeight.Medium,
-                fontFamily = appDisplayFont(),
-                color = colors.onSurface,
-                letterSpacing = (-0.4).sp,
-                lineHeight = if (mobile) 36.sp else 42.sp,
-            )
-            Spacer(Modifier.height(10.dp))
-            Text(
-                when (mode) {
-                    "image" -> "描述画面、风格和光影，直接生成图片。"
-                    "video" -> "描述场景和镜头运动，生成一段短视频。"
-                    else -> if (mobile) "提问、写作、翻译、查资料，直接说就好。" else "直接读写当前工作区文件、运行命令，或调用浏览器与电脑工具。"
-                },
-                fontSize = 13.sp, color = colors.onSurfaceVariant, lineHeight = 21.sp, textAlign = TextAlign.Center,
-            )
-            if (!mobile && mode == "chat") {
-                Spacer(Modifier.height(10.dp))
-                Box(
-                    Modifier.clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainerLow)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        "工作区 $wsName",
-                        fontSize = 11.sp, color = colors.onSurfaceVariant, fontFamily = appMonoFont(),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+            if (!withReference && height >= 310.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 25.dp).padding(bottom = if (small) 10.dp else 16.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    BrandLogo(size = if (small) 28.dp else 36.dp)
+                    Text(heading, fontSize = if (small) 21.sp else 26.sp, fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface, letterSpacing = (-.5).sp, modifier = Modifier.padding(start = 13.dp))
+                    Spacer(Modifier.weight(1f))
+                    if (mode == "chat") Row(
+                        Modifier.widthIn(max = if (small) 145.dp else 268.dp).clip(RoundedCornerShape(7.dp))
+                            .clickable { chooseProject(controller) }.padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(AppIcons.Folder, "打开项目", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                        Text(controller.activeWorkspace().name, Modifier.weight(1f, fill = false).padding(horizontal = 7.dp),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.5.sp, color = colors.onSurfaceVariant)
+                        Icon(AppIcons.Expand, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                    }
                 }
             }
-            Spacer(Modifier.height(if (mobile) 20.dp else 30.dp))
-            Column(
-                Modifier.widthIn(max = 580.dp).fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(colors.surfaceContainerLow.copy(alpha = 0.55f))
-                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                suggestions.forEachIndexed { i, item ->
-                    val rowAlpha by animateFloatAsState(
-                        if (shown) 1f else 0f,
-                        tween(380, delayMillis = 120 + i * 70), label = "suggestion_alpha_$i",
-                    )
-                    Box(Modifier.graphicsLayer { alpha = rowAlpha }) {
-                        SuggestionRow(item) { onSuggestion(item.prompt) }
-                    }
-                    if (i != suggestions.lastIndex) {
-                        StudioDivider(indent = 46.dp)
+            key(draft) { DesktopComposer(controller, false, draft, onOpenModels) }
+            if (!withReference && height >= 320.dp) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 23.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    suggestions.forEachIndexed { i, item ->
+                        val icon = when (i) { 0 -> AppIcons.Search; 1 -> AppIcons.Edit; else -> AppIcons.Overview }
+                        WorkspaceAction(icon, item.title) {
+                            draft.insertText(item.prompt)
+                            input?.requestFocus()
+                        }
                     }
                 }
             }
@@ -1669,102 +1801,41 @@ private fun EmptyState(
 }
 
 @Composable
-private fun HeroEmblem() {
+private fun MobileEmptyState(modifier: Modifier, mode: String, onSuggestion: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    var logoIn by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { logoIn = true }
-    val logoScale by animateFloatAsState(
-        if (logoIn) 1f else 0.72f,
-        spring(dampingRatio = 0.64f, stiffness = 360f),
-        label = "heroLogoScale",
-    )
-    val infinite = rememberInfiniteTransition(label = "heroRing")
-    val angle by infinite.animateFloat(
-        initialValue = 0f, targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(11000), RepeatMode.Restart),
-        label = "heroAngle",
-    )
-    val pulse by infinite.animateFloat(
-        initialValue = 0.85f, targetValue = 1.15f,
-        animationSpec = infiniteRepeatable(tween(3600), RepeatMode.Reverse),
-        label = "heroPulse",
-    )
-    Box(Modifier.size(104.dp), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
-            val c = center
-            val r = size.minDimension * 0.47f
-            // 柔和呼吸光晕（极低透明度）
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(AppColors.Accent.copy(alpha = 0.13f * pulse), Color.Transparent),
-                    center = c, radius = size.minDimension * 0.52f,
-                ),
-                radius = size.minDimension * 0.52f, center = c,
-            )
-            // 精密轨道细环
-            drawCircle(color = colors.outline.copy(alpha = 0.7f), radius = r, center = c, style = Stroke(width = 1.dp.toPx()))
-            drawCircle(color = colors.outlineVariant, radius = r * 0.82f, center = c, style = Stroke(width = 1.dp.toPx()))
-            // 旋转扫描弧（品牌蓝渐变）
-            drawArc(
-                brush = Brush.sweepGradient(
-                    colors = listOf(Color.Transparent, AppColors.Accent.copy(alpha = 0.85f)),
-                    center = c,
-                ),
-                startAngle = angle, sweepAngle = 64f, useCenter = false,
-                style = Stroke(width = 2.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round),
-            )
-            // 四个方位刻度
-            for (i in 0 until 4) {
-                val a = Math.toRadians((i * 90).toDouble())
-                val inner = (r - 5.dp.toPx()).toFloat()
-                val outer = (r + 3.dp.toPx()).toFloat()
-                drawLine(
-                    color = colors.onSurfaceVariant.copy(alpha = 0.5f),
-                    start = androidx.compose.ui.geometry.Offset((c.x + Math.cos(a) * inner).toFloat(), (c.y + Math.sin(a) * inner).toFloat()),
-                    end = androidx.compose.ui.geometry.Offset((c.x + Math.cos(a) * outer).toFloat(), (c.y + Math.sin(a) * outer).toFloat()),
-                    strokeWidth = 1.3.dp.toPx(),
-                )
-            }
-        }
-        Box(Modifier.graphicsLayer { scaleX = logoScale; scaleY = logoScale }) {
+    val items = when (mode) {
+        "image" -> imageSuggestions
+        "video" -> videoSuggestions
+        else -> mobileSuggestions
+    }
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 480.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 28.dp, vertical = 24.dp),
+        ) {
             BrandLogo(size = 50.dp)
+            Spacer(Modifier.height(18.dp))
+            Text(
+                when (mode) {
+                    "image" -> "想画一张什么图？"
+                    "video" -> "想拍一段什么画面？"
+                    else -> "今天想聊点什么？"
+                },
+                fontSize = 26.sp, lineHeight = 35.sp, fontWeight = FontWeight.SemiBold, fontFamily = appDisplayFont(),
+                color = colors.onSurface,
+            )
+            Spacer(Modifier.height(24.dp))
+            items.forEach { item ->
+                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant))
+                Row(
+                    Modifier.fillMaxWidth().clickable { onSuggestion(item.prompt) }.padding(vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(item.title, fontSize = 15.sp, lineHeight = 22.sp, color = colors.onSurface, modifier = Modifier.weight(1f))
+                    Icon(AppIcons.Forward, "填入输入框", Modifier.size(17.dp), tint = colors.primary)
+                }
+            }
         }
-    }
-}
-
-@Composable
-private fun SuggestionRow(item: SuggestionItem, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
-        if (hovered) studioElevatedHover() else Color.Transparent,
-        tween(150), label = "suggestion_bg",
-    )
-    val arrowAlpha by animateFloatAsState(if (hovered) 1f else 0f, tween(150), label = "suggestion_arrow_alpha")
-    val arrowShift by animateDpAsState(if (hovered) 0.dp else (-6).dp, tween(180), label = "suggestion_arrow_x")
-    Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(bg)
-            .hoverable(interaction)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 13.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            item.index, fontSize = 11.sp, fontFamily = appMonoFont(),
-            color = if (hovered) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.6f),
-            modifier = Modifier.width(34.dp),
-        )
-        Column(Modifier.weight(1f)) {
-            Text(item.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
-            Spacer(Modifier.height(3.dp))
-            Text(item.desc, fontSize = 12.sp, color = colors.onSurfaceVariant, lineHeight = 18.sp)
-        }
-        Icon(
-            AppIcons.ChevronRight, null, Modifier.size(16.dp)
-                .graphicsLayer { alpha = arrowAlpha }.offset(x = arrowShift),
-            tint = colors.primary,
-        )
     }
 }
 
@@ -1780,26 +1851,24 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
             ) {
                 if (msg.guidance) {
                     Row(
-                        Modifier.clip(RoundedCornerShape(6.dp)).background(colors.primary.copy(alpha = 0.12f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        Modifier.padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(AppIcons.Bolt, null, tint = colors.primary, modifier = Modifier.size(11.dp))
-                        Text("运行中引导", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
+                        Box(Modifier.width(2.dp).height(11.dp).clip(RoundedCornerShape(1.dp)).background(colors.primary))
+                        Text(if (msg.stepId.isBlank()) "引导 · 待应用" else "引导 · 已提交", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
                     }
                 }
                 if (msg.mediaMode.isNotBlank()) {
                     Row(
-                        Modifier.clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainerHigh)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        Modifier.padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Icon(mediaModeIcon(msg.mediaMode), null, tint = colors.onSurfaceVariant, modifier = Modifier.size(11.dp))
+                        Icon(mediaModeIcon(msg.mediaMode), null, tint = colors.onSurfaceVariant, modifier = Modifier.size(12.dp))
                         Text(
                             if (msg.mediaMode == "video") "生成视频" else "生成图片",
-                            fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant,
+                            fontSize = 10.5.sp, color = colors.onSurfaceVariant,
                         )
                     }
                 }
@@ -1809,7 +1878,7 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
                     if (images.isNotEmpty()) {
                         Row(
                             Modifier.widthIn(max = 560.dp).horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             images.forEach { UserAttachmentImage(it) }
                         }
@@ -1818,13 +1887,14 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
                 }
                 if (msg.content.isNotBlank()) {
                     Box(
-                        Modifier.widthIn(max = 560.dp).clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
+                        Modifier.widthIn(max = 560.dp).clip(RoundedCornerShape(10.dp))
                             .background(colors.surfaceContainerHigh)
-                            .padding(horizontal = 15.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                     ) {
-                        Text(msg.content, fontSize = 14.5.sp, lineHeight = 22.sp, color = colors.onSurface)
+                        Text(msg.content, fontSize = 14.5.sp, lineHeight = 23.sp, color = colors.onSurface)
                     }
                 }
+                if (controller.workspaceMode && msg.error == null) BranchAction { controller.forkConversation(msg.id) }
             }
         }
         Role.ASSISTANT -> AssistantMessage(controller, conv, msg)
@@ -1836,7 +1906,7 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
 @Composable
 private fun UserAttachmentImage(image: ChatAttachment) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(10.dp)
     val bitmap = remember(image.imageBase64) { decodeImageBase64(image.imageBase64) }
     if (bitmap != null) {
         Image(
@@ -1854,9 +1924,9 @@ private fun UserAttachmentImage(image: ChatAttachment) {
 @Composable
 private fun UserAttachmentFile(file: ChatAttachment) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(8.dp)
     Row(
-        Modifier.widthIn(max = 320.dp).clip(shape).background(colors.surfaceContainerHigh)
+        Modifier.widthIn(max = 320.dp).clip(shape).background(colors.surfaceContainerLow)
             .border(1.dp, colors.outlineVariant.copy(alpha = 0.7f), shape)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1876,132 +1946,164 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
     val colors = MaterialTheme.colorScheme
     val generating = controller.generatingConversationId == conv.id && controller.generatingMessageId == msg.id
     val isLast = conv.messages.lastOrNull()?.id == msg.id
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(
-                Modifier.padding(top = 1.dp).size(32.dp).clip(RoundedCornerShape(9.dp))
-                    .background(colors.surfaceContainerLow)
-                    .border(1.dp, if (generating) colors.primary.copy(alpha = 0.55f) else colors.outlineVariant, RoundedCornerShape(9.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                BrandLogo(size = 21.dp)
+    var liveNowMs by remember(msg.id) { mutableStateOf(nowMillis()) }
+    LaunchedEffect(generating, msg.id) {
+        if (generating) {
+            while (true) {
+                liveNowMs = nowMillis()
+                delay(250)
             }
-            if (generating) {
-                Spacer(Modifier.height(8.dp))
-                Box(Modifier.width(1.dp).height(28.dp).background(colors.primary.copy(alpha = 0.35f)))
+        } else {
+            liveNowMs = nowMillis()
+        }
+    }
+    val liveDurationMs = when {
+        !generating -> msg.generationDurationMs
+        msg.generationStartedAtMs > 0L -> (liveNowMs - msg.generationStartedAtMs).coerceAtLeast(0L)
+        else -> msg.generationDurationMs
+    }
+    val liveSpeed = if (generating) {
+        msg.usage?.completionTokens?.takeIf { it > 0 }?.let { tokens ->
+            liveDurationMs.takeIf { it >= 300L }?.let { tokens * 1000.0 / it }
+        }
+    } else generationSpeedTokensPerSecond(msg)
+    // 回复不再带重复的头像与品牌名，直接以正文列呈现；模型、速度、耗时与用量信息收进底部元信息行。
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (msg.reasoning.isNotBlank()) {
+            ReasoningPanel(msg.reasoning, thinking = generating && msg.content.isBlank())
+        }
+        if (msg.mediaMode.isNotBlank()) {
+            if (msg.media.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    msg.media.forEachIndexed { index, media ->
+                        GeneratedMediaCard(controller, conv.id, msg.id, index, media)
+                    }
+                }
+            }
+            if (msg.mediaStatus == "queued" || msg.mediaStatus == "in_progress") {
+                MediaProgressCard(msg)
+            }
+            if (msg.mediaStatus == "canceled" && msg.media.isEmpty()) {
+                Text("已取消生成", fontSize = 12.sp, color = colors.onSurfaceVariant)
             }
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Abzmdbzb", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-                if (msg.model.isNotBlank()) {
-                    Text(msg.model, fontSize = 10.5.sp, fontFamily = appMonoFont(), color = colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 260.dp))
-                }
-                if (generating && msg.content.isBlank() && msg.mediaMode.isBlank()) {
-                    Spacer(Modifier.width(2.dp))
-                    TypingDots(alpha = 0.8f)
-                }
+        if (msg.content.isNotBlank()) {
+            MarkdownContent(msg.content)
+        } else if (generating && msg.error == null && msg.mediaMode.isBlank()) {
+            val phase = when {
+                controller.stopping -> "正在停止"
+                msg.reasoning.isNotBlank() && controller.generationStatus != "连接中断，正在续传" -> "正在思考"
+                else -> controller.generationStatus.ifBlank { "准备上下文" }
             }
-            if (msg.reasoning.isNotBlank()) {
-                ReasoningPanel(msg.reasoning, thinking = generating && msg.content.isBlank())
-            }
-            if (msg.mediaMode.isNotBlank()) {
-                if (msg.media.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        msg.media.forEachIndexed { index, media ->
-                            GeneratedMediaCard(controller, conv.id, msg.id, index, media)
+            TypingDots(label = phase)
+        }
+
+        if (msg.error != null) ReplyFailure(controller, conv, msg, isLast)
+        if (msg.content.isNotBlank() || msg.usage != null || msg.media.isNotEmpty() || generating) {
+            val meta = buildList {
+                if (msg.model.isNotBlank()) add(msg.model)
+                if (msg.mediaMode.isBlank()) {
+                    if (controller.workspaceMode && liveSpeed != null) add("${formatTokensPerSecond(liveSpeed)} tok/s")
+                    if (generating) {
+                        if (msg.content.isNotEmpty()) {
+                            if (controller.stopping) add("正在停止")
+                            else if (controller.generationStatus == "连接中断，正在续传") add(controller.generationStatus)
                         }
+                        if (liveDurationMs > 0L) add(formatDurationMs(liveDurationMs))
+                    } else if (msg.generationDurationMs > 0L) {
+                        add(formatDurationMs(msg.generationDurationMs))
+                        if (controller.workspaceMode) msg.firstDeltaMs?.takeIf { it > 0L }?.let { add("首段 " + formatDurationMs(it)) }
                     }
                 }
-                if (msg.mediaStatus == "queued" || msg.mediaStatus == "in_progress") {
-                    MediaProgressCard(msg)
+                if (controller.workspaceMode) msg.usage?.let { if (it.totalTokens > 0) add("${it.totalTokens} tokens") }
+            }.joinToString("  ·  ")
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (meta.isNotBlank()) {
+                    Text(
+                        meta,
+                        fontSize = 10.5.sp,
+                        fontFamily = appMonoFont(),
+                        color = colors.onSurfaceVariant.copy(alpha = 0.68f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                 }
-                if (msg.mediaStatus == "canceled" && msg.media.isEmpty()) {
-                    Text("已取消生成", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                if (controller.workspaceMode && !generating && msg.error == null && msg.toolCalls.isEmpty()) {
+                    BranchAction { controller.forkConversation(msg.id) }
                 }
-            }
-            if (msg.content.isNotBlank()) {
-                MarkdownContent(msg.content)
-            } else if (generating && msg.error == null && msg.mediaMode.isBlank()) {
-                TypingDots()
-            }
-            if (msg.toolCalls.isNotEmpty()) {
-                val answeredIds = conv.messages.filter { it.role == Role.TOOL }.map { it.toolCallId }.toSet()
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    msg.toolCalls.forEach { tc ->
-                        val done = tc.id in answeredIds
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier.width(2.dp).height(12.dp).clip(RoundedCornerShape(1.dp))
-                                    .background(if (done) colors.outline else colors.primary.copy(alpha = 0.7f))
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                tc.name, fontSize = 11.sp,
-                                color = if (done) colors.onSurfaceVariant else colors.onSurface,
-                                fontWeight = if (done) FontWeight.Normal else FontWeight.Medium,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                tc.arguments.take(90), fontSize = 10.5.sp,
-                                color = colors.onSurfaceVariant.copy(alpha = 0.6f),
-                                fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (tc.name != "update_plan") {
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    when {
-                                        done -> "已完成"
-                                        generating && isLast -> "执行中"
-                                        else -> "未执行"
-                                    },
-                                    fontSize = 10.sp,
-                                    color = if (done) colors.onSurfaceVariant.copy(alpha = 0.75f) else colors.primary,
-                                )
-                            }
-                        }
+                if (msg.content.isNotBlank()) CopyChip(msg.content)
+                if (isLast && !generating && controller.generatingConversationId == null && msg.error == null &&
+                    conv.currentRun()?.stage?.resumable != true) {
+                    Row(
+                        Modifier.clip(RoundedCornerShape(5.dp)).clickable { controller.retryLast() }
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(AppIcons.Refresh, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant.copy(alpha = 0.8f))
+                        Spacer(Modifier.width(4.dp))
+                        Text("重新生成", fontSize = 11.sp, color = colors.onSurfaceVariant)
                     }
                 }
             }
-            if (msg.error != null) {
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                        .background(colors.errorContainer.copy(alpha = 0.55f))
-                        .border(1.dp, colors.error.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 13.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(msg.error, fontSize = 12.5.sp, color = colors.onErrorContainer, modifier = Modifier.weight(1f), lineHeight = 18.sp)
-                    if (isLast && controller.generatingConversationId == null) {
-                        TextButton(onClick = { controller.retryLast() }) {
-                            Text("重试", fontSize = 12.sp, color = colors.primary)
-                        }
-                    }
+        }
+    }
+}
+
+internal fun replyProblem(error: String, partial: Boolean): String {
+    val text = error.lowercase()
+    val timeout = "首段" in text || "超时" in text || "timeout" in text || "timed out" in text
+    val quota = "insufficient user quota" in text || "余额不足" in text || "quota_exceeded" in text
+    val offline = "reset" in text || "连接中断" in text || "续传" in text || "断开" in text || "断流" in text
+    return when {
+        error == "已停止生成" -> if (partial) "已停止，已保留收到的内容" else "已停止"
+        partial && (timeout || offline) -> "回复中断，已保留收到的内容"
+        quota && timeout -> "候选模型响应超时，部分上游额度不足"
+        quota -> "上游额度不足，请检查渠道或切换模型"
+        offline -> "连接中断，未收到完整回复"
+        timeout -> if ("首段" in text) "等待模型首段超时" else "等待模型响应超时"
+        else -> error.lineSequence().firstOrNull()?.take(100)?.ifBlank { "请求未完成" } ?: "请求未完成"
+    }
+}
+
+@Composable
+private fun ReplyFailure(controller: AppController, conv: Conversation, msg: ChatMessage, isLast: Boolean) {
+    val error = msg.error ?: return
+    val colors = MaterialTheme.colorScheme
+    val stopped = error == "已停止生成"
+    val partial = msg.content.isNotEmpty() || msg.reasoning.isNotEmpty()
+    val title = remember(error, partial) { replyProblem(error, partial) }
+    var showDetails by remember(msg.id) { mutableStateOf(false) }
+    val run = conv.currentRun()
+    val muted = stopped || !isLast
+    val tint = if (muted) colors.onSurfaceVariant else colors.error
+    Column(Modifier.fillMaxWidth().background(if (muted) Color.Transparent else colors.errorContainer.copy(alpha = .24f),
+        RoundedCornerShape(8.dp)).padding(horizontal = if (muted) 0.dp else 12.dp, vertical = 5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, color = tint, fontSize = 12.5.sp, lineHeight = 19.sp, modifier = Modifier.weight(1f))
+            if (!stopped && (title != error || msg.attempts > 0 || msg.requestId.isNotBlank())) {
+                Text(if (showDetails) "收起" else "详情", color = colors.onSurfaceVariant, fontSize = 12.sp,
+                    modifier = Modifier.clickable { showDetails = !showDetails }.padding(vertical = 8.dp))
+            }
+            if (isLast && controller.generatingConversationId == null && run == null) {
+                TextButton(onClick = { controller.retryLast() }) {
+                    Text(if (partial) "重新生成" else "重试", color = colors.primary, fontSize = 12.sp)
                 }
             }
-            if (msg.content.isNotBlank() || msg.usage != null || msg.media.isNotEmpty()) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    msg.usage?.let { u ->
-                        if (u.totalTokens > 0) {
-                            Text("${u.totalTokens} tokens", fontSize = 10.5.sp, fontFamily = appMonoFont(), color = colors.onSurfaceVariant.copy(alpha = 0.75f))
-                        }
-                    }
-                    if (msg.content.isNotBlank()) CopyChip(msg.content)
-                    if (isLast && !generating && controller.generatingConversationId == null) {
-                        Row(
-                            Modifier.clip(RoundedCornerShape(50)).clickable { controller.retryLast() }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(AppIcons.Refresh, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
-                            Spacer(Modifier.width(4.dp))
-                            Text("重新生成", fontSize = 11.sp, color = colors.onSurfaceVariant)
-                        }
-                    }
-                }
+        }
+        if (showDetails) {
+            val details = buildList {
+                if (msg.attempts > 0) add("尝试 ${msg.attempts} 次")
+                if (msg.firstDeltaMs != null) add("首段 " + formatDurationMs(msg.firstDeltaMs))
+                if (msg.requestId.isNotBlank()) add("请求 " + msg.requestId)
+            }.joinToString("  ·  ")
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Text(listOf(details, error).filter { it.isNotBlank() }.joinToString("\n"), color = colors.onSurfaceVariant,
+                    fontFamily = appMonoFont(), fontSize = 11.5.sp, lineHeight = 18.sp, modifier = Modifier.padding(bottom = 6.dp))
             }
         }
     }
@@ -2148,7 +2250,7 @@ private fun MediaPreviewDialog(
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(
-            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.9f)).padding(24.dp),
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.92f)).padding(18.dp),
             contentAlignment = Alignment.Center,
         ) {
             Column(
@@ -2160,7 +2262,7 @@ private fun MediaPreviewDialog(
                     bitmap = bitmap,
                     contentDescription = "图片预览",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 660.dp).clip(RoundedCornerShape(12.dp)),
+                    modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 740.dp).clip(RoundedCornerShape(8.dp)),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     StudioButton("保存到本地", onClick = onSave, primary = true)
@@ -2221,7 +2323,7 @@ private fun ToolMessageCard(controller: AppController, conv: Conversation, msg: 
     }
     val expandRotation by animateFloatAsState(if (expanded) 180f else 0f, tween(180), label = "tool_chev")
     Column(
-        Modifier.fillMaxWidth().padding(start = 45.dp).clip(RoundedCornerShape(11.dp))
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
             .background(colors.surfaceContainerLow).border(1.dp, colors.outlineVariant, RoundedCornerShape(11.dp))
             .padding(horizontal = 12.dp, vertical = 9.dp),
     ) {
@@ -2236,13 +2338,48 @@ private fun ToolMessageCard(controller: AppController, conv: Conversation, msg: 
                 fontSize = 12.sp, fontWeight = FontWeight.Medium, fontFamily = appMonoFont(), color = colors.onSurface,
             )
             Spacer(Modifier.width(8.dp))
-            StudioBadge(if (msg.toolOk) "成功" else "失败", color = if (msg.toolOk) AppColors.Emerald else AppColors.Rose)
+            val receipt = msg.toolReceipt
+            val status = receipt?.status?.label ?: if (msg.toolOk) "历史记录，未核实" else "历史失败"
+            StudioBadge(
+                status + (receipt?.exitCode?.let { " · $it" } ?: ""),
+                color = when (receipt?.status) {
+                    ToolStatus.SUCCESS -> AppColors.Emerald
+                    ToolStatus.FAILED, ToolStatus.TIMED_OUT -> AppColors.Rose
+                    ToolStatus.UNKNOWN -> AppColors.Amber
+                    else -> colors.onSurfaceVariant
+                },
+            )
             if (durationText.isNotBlank()) {
                 Spacer(Modifier.width(7.dp))
                 Text(durationText, fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.8f), fontFamily = appMonoFont())
             }
             Spacer(Modifier.weight(1f))
             Icon(AppIcons.Expand, null, Modifier.size(14.dp).rotate(expandRotation), tint = colors.onSurfaceVariant)
+        }
+        if (msg.toolArgs.isNotBlank() && msg.toolArgs != "{}") {
+            val command = if (msg.toolName in setOf("run_command", "terminal_run")) runCatching {
+                val obj = kotlinx.serialization.json.Json.parseToJsonElement(msg.toolArgs) as kotlinx.serialization.json.JsonObject
+                (obj["command"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            }.getOrNull() else null
+            if (expanded || command != null) {
+                Text(if (expanded) msg.toolArgs else command.orEmpty(), fontFamily = appMonoFont(),
+                    fontSize = 11.5.sp, lineHeight = 18.sp, color = colors.onSurface,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+        if (expanded && msg.toolReceipt != null) {
+            val details = buildList {
+                if (msg.toolReceipt.truncated) add("已截断，保留开头和结尾")
+                when (msg.toolReceipt.approval) {
+                    "ALLOW_ONCE" -> add("本次允许")
+                    "ALLOW_CONVERSATION" -> add("对话授权")
+                    "ALLOW_ALWAYS" -> add("始终允许")
+                    "AUTO" -> add("自动执行")
+                }
+            }
+            if (details.isNotEmpty()) Text(details.joinToString(" · "), color = colors.onSurfaceVariant,
+                fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
         }
         if (msg.content.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
@@ -2267,7 +2404,7 @@ private fun ToolMessageCard(controller: AppController, conv: Conversation, msg: 
                 Text("改动 ${msg.fileChanges.size} 个文件", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    if (showDiffs) "收起 diff" else "查看 diff",
+                    if (showDiffs) "收起差异" else "查看差异",
                     fontSize = 10.5.sp, color = colors.primary,
                     modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { showDiffs = !showDiffs }.padding(horizontal = 4.dp, vertical = 2.dp),
                 )
@@ -2308,115 +2445,99 @@ private fun ToolMessageCard(controller: AppController, conv: Conversation, msg: 
 private fun DesktopComposer(
     controller: AppController,
     generating: Boolean,
-    text: String,
-    onTextChange: (String) -> Unit,
-    attachments: List<PastedAttachment>,
-    onAttachmentsChange: (List<PastedAttachment>) -> Unit,
+    draft: ConversationDraft,
     onOpenModels: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
     val picker = rememberAttachmentPicker { picked ->
-        onAttachmentsChange((attachments + picked).take(MAX_PENDING_ATTACHMENTS))
+        draft.attachments = (draft.attachments + picked).take(MAX_PENDING_ATTACHMENTS)
     }
     val mode = controller.composerMode
     val canGuide = generating && controller.guidanceAvailable && mode == "chat"
-    fun submit() {
-        val t = text.trim()
-        if (mode == "image" || mode == "video") {
-            if (t.isNotEmpty()) {
-                controller.generateMedia(t, mode)
-                onTextChange("")
-                onAttachmentsChange(emptyList())
-            }
-            return
-        }
-        if (t.isNotEmpty() || attachments.isNotEmpty()) {
-            controller.sendMessage(t, attachments)
-            onTextChange("")
-            onAttachmentsChange(emptyList())
-        }
-    }
-    fun submitGuidance() {
-        val t = text.trim()
-        if (t.isNotEmpty() || attachments.isNotEmpty()) {
-            controller.sendGuidance(t, attachments)
-            onTextChange("")
-            onAttachmentsChange(emptyList())
-        }
-    }
     Column(
-        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 14.dp, top = 6.dp),
+        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 18.dp, top = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         ComposerField(
             controller = controller,
-            text = text,
-            onTextChange = onTextChange,
-            attachments = attachments,
-            onAttachmentsChange = onAttachmentsChange,
+            value = draft.value,
+            onTextChange = { draft.value = it },
+            attachments = draft.attachments,
+            onAttachmentsChange = { draft.attachments = it },
             generating = generating,
-            onSubmit = { submit() },
+            onSubmit = { draft.submit(controller, mode) },
             desktop = true,
             onOpenModels = onOpenModels,
             onPickAttachment = { picker.launch() },
-            onSubmitGuidance = if (canGuide) ({ submitGuidance() }) else null,
-            modifier = Modifier.widthIn(max = 820.dp).fillMaxWidth(),
+            onSubmitGuidance = if (canGuide) ({ draft.submit(controller, mode, guide = true) }) else null,
+            modifier = Modifier.widthIn(max = 780.dp).fillMaxWidth(),
         )
-        Spacer(Modifier.height(7.dp))
-        Text("内容由模型生成，请注意核实", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.55f))
     }
 }
 
 @Composable
 private fun MobileComposer(controller: AppController, generating: Boolean) {
-    var text by remember { mutableStateOf("") }
-    var attachments by remember { mutableStateOf<List<PastedAttachment>>(emptyList()) }
-    var showModelPicker by remember { mutableStateOf(false) }
-    val picker = rememberAttachmentPicker { picked ->
-        attachments = (attachments + picked).take(MAX_PENDING_ATTACHMENTS)
-    }
-    fun submit() {
-        val t = text.trim()
-        val mode = controller.composerMode
-        if (mode == "image" || mode == "video") {
-            if (t.isNotEmpty()) {
-                controller.generateMedia(t, mode)
-                text = ""
-                attachments = emptyList()
-            }
-            return
+    val draft = controller.draftFor(controller.activeConversation().id)
+    val picker = rememberAttachmentPicker(onSpoken = draft::insertText) { picked ->
+        if (draft.attachments.size + picked.size > MAX_PENDING_ATTACHMENTS) {
+            controller.notice = "每条消息最多添加 $MAX_PENDING_ATTACHMENTS 个附件"
         }
-        if (t.isNotEmpty() || attachments.isNotEmpty()) {
-            controller.sendMessage(t, attachments)
-            text = ""
-            attachments = emptyList()
-        }
+        draft.attachments = (draft.attachments + picked).take(MAX_PENDING_ATTACHMENTS)
     }
     ComposerField(
         controller = controller,
-        text = text,
-        onTextChange = { text = it },
+        value = draft.value,
+        onTextChange = { draft.value = it },
         generating = generating,
-        onSubmit = { submit() },
+        onSubmit = { draft.submit(controller, controller.composerMode) },
         desktop = false,
-        onOpenModels = { showModelPicker = true },
-        attachments = attachments,
-        onAttachmentsChange = { attachments = it },
-        onPickAttachment = { picker.launch() },
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).navigationBarsPadding(),
+        attachments = draft.attachments,
+        onAttachmentsChange = { draft.attachments = it },
+        mobileActions = { MobileInputActions(controller, picker) },
+        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 10.dp),
     )
-    if (showModelPicker) {
-        ModelPickerDialog(controller, mediaKind = controller.composerMode.takeIf { it != "chat" }.orEmpty()) {
-            showModelPicker = false
+}
+
+@Composable
+private fun MobileInputActions(controller: AppController, picker: AttachmentPickerHandle) {
+    val colors = MaterialTheme.colorScheme
+    var attachmentsOpen by remember { mutableStateOf(false) }
+    val settings = controller.config.settings
+    ComposerModeControl(controller, compact = true)
+    if (controller.composerMode == "chat") {
+        Box {
+            IconButton(onClick = { attachmentsOpen = true }, modifier = Modifier.size(42.dp)) {
+                Icon(AppIcons.Add, "相册、拍照或文档", Modifier.size(22.dp))
+            }
+            DropdownMenu(expanded = attachmentsOpen, onDismissRequest = { attachmentsOpen = false }) {
+                DropdownMenuItem(text = { Text("从相册选择") }, leadingIcon = { Icon(AppIcons.Image, null) },
+                    onClick = { attachmentsOpen = false; picker.gallery() })
+                DropdownMenuItem(text = { Text("拍照提问") }, leadingIcon = { Icon(AppIcons.Camera, null) },
+                    onClick = { attachmentsOpen = false; picker.camera() })
+                DropdownMenuItem(text = { Text("添加文档") }, leadingIcon = { Icon(AppIcons.File, null) },
+                    onClick = { attachmentsOpen = false; picker.launch() })
+            }
         }
+        IconButton(onClick = picker.camera, modifier = Modifier.size(42.dp)) {
+            Icon(AppIcons.Camera, "拍照提问", Modifier.size(21.dp))
+        }
+        IconButton(onClick = { controller.updateSettings(settings.copy(webSearchEnabled = !settings.webSearchEnabled)) },
+            modifier = Modifier.size(42.dp).background(if (settings.webSearchEnabled) colors.primaryContainer else Color.Transparent, CircleShape)) {
+            Icon(AppIcons.Globe, if (settings.webSearchEnabled) "关闭联网搜索" else "开启联网搜索", Modifier.size(21.dp),
+                tint = if (settings.webSearchEnabled) colors.primary else colors.onSurface)
+        }
+    } else {
+        MediaParamControl(controller, desktop = false)
+    }
+    IconButton(onClick = picker.dictate, modifier = Modifier.size(42.dp)) {
+        Icon(AppIcons.Microphone, "语音转文字", Modifier.size(21.dp))
     }
 }
 
 @Composable
 private fun ComposerField(
     controller: AppController,
-    text: String,
-    onTextChange: (String) -> Unit,
+    value: TextFieldValue,
+    onTextChange: (TextFieldValue) -> Unit,
     generating: Boolean,
     onSubmit: () -> Unit,
     desktop: Boolean,
@@ -2425,27 +2546,42 @@ private fun ComposerField(
     onAttachmentsChange: (List<PastedAttachment>) -> Unit = {},
     onOpenModels: () -> Unit = {},
     onPickAttachment: (() -> Unit)? = null,
+    mobileActions: (@Composable () -> Unit)? = null,
     onSubmitGuidance: (() -> Unit)? = null,
 ) {
+    val text = value.text
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     val mode = controller.composerMode
     val isChatMode = mode == "chat"
-    val shape = RoundedCornerShape(18.dp)
+    val shape = if (desktop) RoundedCornerShape(16.dp) else RoundedCornerShape(18.dp)
+    val composerFocus = LocalComposerFocus.current
     val hasContent = text.isNotBlank() || (isChatMode && attachments.isNotEmpty())
     val borderColor by animateColorAsState(
-        if (focused) colors.primary.copy(alpha = 0.5f) else colors.outlineVariant,
-        tween(180), label = "composer_border",
+        when {
+            focused && desktop -> colors.primary.copy(alpha = 0.55f)
+            focused -> colors.primary.copy(alpha = 0.5f)
+            else -> colors.outlineVariant
+        },
+        tween(160), label = "composer_border",
     )
     val containerColor by animateColorAsState(
-        if (focused) colors.surface else colors.surfaceContainerLow,
+        when {
+            desktop -> colors.surface
+            focused -> colors.surface
+            else -> colors.surfaceContainerLow
+        },
         tween(180), label = "composer_bg",
     )
-    val elevation by animateDpAsState(if (focused) 8.dp else 0.dp, tween(200), label = "composer_elev")
     Column(
-        modifier.shadow(elevation, shape, ambientColor = Color.Black.copy(alpha = 0.18f), spotColor = Color.Black.copy(alpha = 0.22f))
+        modifier
             .clip(shape).background(containerColor).border(1.dp, borderColor, shape)
-            .padding(start = 18.dp, end = 12.dp, top = 13.dp, bottom = 10.dp),
+            .padding(
+                start = if (desktop) 16.dp else 18.dp,
+                end = if (desktop) 10.dp else 12.dp,
+                top = if (desktop) 12.dp else 13.dp,
+                bottom = if (desktop) 8.dp else 10.dp,
+            ),
     ) {
         if (attachments.isNotEmpty() && isChatMode) {
             Row(
@@ -2461,9 +2597,10 @@ private fun ComposerField(
             }
         }
         BasicTextField(
-            value = text,
+            value = value,
             onValueChange = onTextChange,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 30.dp, max = if (desktop) 180.dp else 120.dp)
+            modifier = Modifier.fillMaxWidth().heightIn(min = if (desktop) 58.dp else 30.dp, max = if (desktop) 170.dp else 120.dp)
+                .then(if (desktop && composerFocus != null) Modifier.focusRequester(composerFocus) else Modifier)
                 .onFocusChanged { focused = it.isFocused }
                 .let { m ->
                     if (desktop) m.onPreviewKeyEvent { e ->
@@ -2483,7 +2620,7 @@ private fun ComposerField(
                         } else false
                     } else m
                 },
-            textStyle = TextStyle(fontSize = 14.5.sp, lineHeight = 23.sp, color = colors.onSurface, fontFamily = appSansFont()),
+            textStyle = TextStyle(fontSize = if (desktop) 14.5.sp else 16.sp, lineHeight = 23.sp, color = colors.onSurface, fontFamily = appSansFont()),
             cursorBrush = SolidColor(colors.primary),
             decorationBox = { inner ->
                 Box {
@@ -2492,13 +2629,15 @@ private fun ComposerField(
                             when {
                                 mode == "image" -> "描述想生成的图片，例如：雪地里奔跑的橘猫，电影感光影…"
                                 mode == "video" -> "描述想生成的视频画面与动作，例如：海浪拍打礁石，镜头缓慢推进…"
-                                !desktop -> if (generating) "生成中：输入消息将排队发送…" else "给 Abzmdbzb 发送消息…"
+                                !desktop && controller.generatingConversationId != null -> "回复中，下一条消息会排队发送"
+                                !desktop && attachments.isNotEmpty() -> "想了解附件里的什么内容？"
+                                !desktop -> "发消息，或拍张照片问问…"
                                 generating && onSubmitGuidance != null -> "生成中：Enter 排队，Ctrl+Enter 立即引导…"
                                 generating -> "生成中：Enter 排队，当前回复结束后自动发送…"
-                                attachments.isEmpty() -> "输入消息，Ctrl+V 直接粘贴文件或图片…"
+                                attachments.isEmpty() -> "描述任务，或按 Ctrl+P 引用项目文件…"
                                 else -> "补充说明，或直接发送附件…"
                             },
-                            fontSize = 14.sp, color = colors.onSurfaceVariant.copy(alpha = 0.62f),
+                            fontSize = if (desktop) 14.5.sp else 16.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f),
                         )
                     }
                     inner()
@@ -2506,103 +2645,88 @@ private fun ComposerField(
             },
         )
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (isChatMode && onPickAttachment != null) {
-                StudioIconButton(AppIcons.Paperclip, "添加文件或图片", onClick = onPickAttachment, size = if (desktop) 28.dp else 30.dp)
-                Spacer(Modifier.width(if (desktop) 4.dp else 2.dp))
-            }
-            ComposerModeControl(controller, compact = !desktop)
-            Spacer(Modifier.width(if (desktop) 2.dp else 2.dp))
-            ModelControl(
-                controller,
-                onOpenModels,
-                maxWidth = when {
-                    desktop && isChatMode -> 240.dp
-                    desktop -> 210.dp
-                    else -> 96.dp
-                },
-            )
-            Spacer(Modifier.width(if (desktop) 4.dp else 2.dp))
-            if (desktop) {
-                Box(Modifier.width(1.dp).height(13.dp).background(colors.outlineVariant))
-                Spacer(Modifier.width(4.dp))
-            }
-            if (isChatMode) {
-                if (desktop) {
-                    AgentControl(controller)
-                    Spacer(Modifier.width(4.dp))
-                }
-                GenerationParamControl(controller)
-            } else {
-                MediaParamControl(controller, desktop = desktop)
-            }
-            if (desktop) {
-                Spacer(Modifier.weight(1f))
-                Text(if (isChatMode) "Shift+Enter 换行" else "Enter 生成", fontSize = 10.sp, color = colors.onSurfaceVariant.copy(alpha = 0.5f))
-                Spacer(Modifier.width(12.dp))
-            } else {
-                Spacer(Modifier.weight(1f))
-                Spacer(Modifier.width(6.dp))
-            }
-            if (generating) {
-                if (hasContent && onSubmitGuidance != null && isChatMode) {
-                    onSubmitGuidance?.let { guide ->
-                        Row(
-                            Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
-                                .background(colors.primary.copy(alpha = 0.12f))
-                                .clickable(onClick = guide)
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("引导", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val small = desktop && maxWidth < (if (generating && hasContent) 660.dp else 530.dp)
+            val tight = desktop && maxWidth < (if (generating && hasContent) 500.dp else 385.dp)
+            val modelWidth = (maxWidth - (if (generating && hasContent) 480.dp else 395.dp))
+                .coerceIn(if (tight) 71.dp else 101.dp, 232.dp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    if (mobileActions != null) {
+                        mobileActions()
+                    } else {
+                        if (isChatMode && onPickAttachment != null) {
+                            StudioIconButton(AppIcons.Paperclip, "添加文件或图片", onClick = onPickAttachment, size = 28.dp)
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        ComposerModeControl(controller, compact = small)
+                        Spacer(Modifier.width(2.dp))
+                        ModelControl(controller, onOpenModels, maxWidth = modelWidth)
+                        Spacer(Modifier.width(4.dp))
+                        Box(Modifier.width(1.dp).height(13.dp).background(colors.outlineVariant))
+                        Spacer(Modifier.width(4.dp))
+                        if (isChatMode) {
+                            AgentControl(controller, small, tight)
+                            Spacer(Modifier.width(4.dp))
+                            GenerationParamControl(controller, compact = small)
+                        } else {
+                            MediaParamControl(controller, desktop = true)
                         }
                     }
-                    Spacer(Modifier.width(6.dp))
                 }
-                if (hasContent) {
-                    SendArrowButton(enabled = true, onClick = onSubmit, contentDescription = "排队发送")
-                    Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
+                if (generating) {
+                    if (hasContent && onSubmitGuidance != null && isChatMode) {
+                        onSubmitGuidance?.let { guide ->
+                            Row(
+                                Modifier.height(32.dp).clip(RoundedCornerShape(7.dp))
+                                    .background(colors.surfaceContainerHigh)
+                                    .clickable(onClick = guide)
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("引导", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    if (hasContent) {
+                        SendArrowButton(enabled = true, onClick = onSubmit, contentDescription = "排队发送", mobile = !desktop)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Box(
+                        Modifier.size(if (desktop) 32.dp else 42.dp).clip(if (desktop) RoundedCornerShape(8.dp) else CircleShape)
+                            .background(colors.surfaceContainerHigh)
+                            .clickable(enabled = !controller.stopping, onClick = { controller.stopGeneration() }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(AppIcons.Stop, "停止生成", modifier = Modifier.size(14.dp), tint = colors.onSurface)
+                    }
+                } else {
+                    SendArrowButton(enabled = hasContent, onClick = onSubmit, mobile = !desktop,
+                        contentDescription = if (controller.generatingConversationId == null) "发送" else "排队发送")
                 }
-                Box(
-                    Modifier.size(34.dp).clip(RoundedCornerShape(10.dp))
-                        .background(colors.surfaceContainerHighest)
-                        .clickable(onClick = { controller.stopGeneration() }),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(AppIcons.Stop, "停止生成", modifier = Modifier.size(15.dp), tint = colors.onSurface)
-                }
-            } else {
-                SendArrowButton(enabled = hasContent, onClick = onSubmit, contentDescription = "发送")
             }
         }
     }
 }
 
 @Composable
-private fun SendArrowButton(enabled: Boolean, onClick: () -> Unit, contentDescription: String) {
+private fun SendArrowButton(enabled: Boolean, onClick: () -> Unit, contentDescription: String, mobile: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        when {
-            pressed && enabled -> 0.88f
-            hovered && enabled -> 1.06f
-            else -> 1f
-        },
-        spring(dampingRatio = 0.65f, stiffness = 620f), label = "send_scale",
-    )
+    // 桌面端主操作使用墨色/纸白反色，避免亮蓝按钮成为整页最吵的元素。
     val bg by animateColorAsState(
         when {
-            enabled -> if (hovered) AppColors.AccentHover else colors.primary
+            enabled -> if (hovered) colors.onSurface.copy(alpha = 0.84f) else colors.onSurface
             else -> colors.surfaceContainerHigh
         },
-        tween(160), label = "send_bg",
+        tween(140), label = "send_bg",
     )
     Box(
-        Modifier.size(34.dp)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(RoundedCornerShape(10.dp))
+        Modifier.size(if (mobile) 42.dp else 32.dp)
+            .clip(if (mobile) CircleShape else RoundedCornerShape(8.dp))
             .background(bg)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
@@ -2611,8 +2735,8 @@ private fun SendArrowButton(enabled: Boolean, onClick: () -> Unit, contentDescri
         Icon(
             AppIcons.ArrowUp,
             contentDescription = contentDescription,
-            modifier = Modifier.size(17.dp),
-            tint = if (enabled) Color.White else colors.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.size(16.dp),
+            tint = if (enabled) colors.surface else colors.onSurfaceVariant.copy(alpha = 0.55f),
         )
     }
 }
@@ -2675,23 +2799,29 @@ private fun ModelPickerDialog(controller: AppController, mediaKind: String = "",
     }
     val grouped = filtered.groupBy { it.group }
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    LaunchedEffect(Unit) { if (controller.workspaceMode) runCatching { focusRequester.requestFocus() } }
 
     StudioDialog(
         title = "选择模型",
-        subtitle = "内置网关与第三方 API 直连服务",
+        subtitle = when {
+            !controller.workspaceMode -> "图片提问需要支持看图的模型"
+            !controller.config.settings.agentEnabled -> "普通对话使用所选模型"
+            controller.agentForConversation(controller.activeConversation()).model.isNotBlank() ->
+                "当前智能体已绑定模型，这里只修改默认模型"
+            else -> "项目任务需要支持工具调用的模型"
+        },
         onDismiss = onDismiss,
         width = 500.dp,
         icon = AppIcons.Model,
         footer = {
             StudioButton(
-                if (controller.gatewayRefreshing) "刷新中…" else "刷新网关模型",
+                if (controller.gatewayRefreshing) "刷新中…" else "刷新",
                 onClick = { controller.refreshGateway() },
                 compact = true,
                 leadingIcon = AppIcons.Refresh,
             )
             Spacer(Modifier.weight(1f))
-            StudioButton("管理模型服务", onClick = {
+            StudioButton("模型设置", onClick = {
                 onDismiss()
                 controller.settingsOpen = true
                 controller.settingsTab = "models"
@@ -2709,6 +2839,9 @@ private fun ModelPickerDialog(controller: AppController, mediaKind: String = "",
                 if (keyword.isNotEmpty()) StudioIconButton(AppIcons.Close, "清空", onClick = { keyword = "" }, size = 28.dp)
             },
         )
+        if (keyword.isBlank() && controller.serviceDefaultModel.isNotBlank()) {
+            ServiceDefaultRow(controller, onDismiss)
+        }
         if (filtered.isEmpty()) {
             StudioNotice(
                 text = when {
@@ -2732,7 +2865,7 @@ private fun ModelPickerDialog(controller: AppController, mediaKind: String = "",
                         modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 4.dp),
                     )
                     list.forEach { m ->
-                        val selected = controller.selectedModel == m.key
+                        val selected = controller.config.defaultModel.isNotBlank() && controller.selectedModel == m.key
                         val itemInteraction = remember(m.key) { MutableInteractionSource() }
                         val itemHovered by itemInteraction.collectIsHoveredAsState()
                         val itemBg by animateColorAsState(
@@ -2762,11 +2895,18 @@ private fun ModelPickerDialog(controller: AppController, mediaKind: String = "",
                                     )
                                     if (m.isDirect) StudioBadge("直连", color = AppColors.Emerald)
                                 }
-                                val brief = if (m.key == "auto") "按实际命中模型适配参数"
-                                    else ModelMetaFormat.modelBrief(m.contextLength, m.maxOutputTokens, m.reasoning)
+                                val details = buildList {
+                                    if (controller.workspaceMode) m.tools?.let { add(if (it) "支持工具" else "无工具调用") }
+                                    m.vision?.let { add(if (it) "支持看图" else "不支持看图") }
+                                    if (m.key == "auto") add("由服务端调度") else {
+                                        val brief = ModelMetaFormat.modelBrief(m.contextLength, m.maxOutputTokens, m.reasoning)
+                                        if (brief.isNotBlank()) add(brief)
+                                        add(m.provider)
+                                    }
+                                }
                                 Text(
-                                    (listOf(m.provider) + listOfNotNull(brief.takeIf { it.isNotBlank() })).joinToString(" · "),
-                                    fontSize = 10.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    details.joinToString(" · "), fontSize = 11.5.sp,
+                                    color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             if (selected) Icon(AppIcons.Check, null, Modifier.size(16.dp), tint = colors.primary)
@@ -2866,7 +3006,7 @@ private fun MediaModelPickerDialog(controller: AppController, kind: String, onDi
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
-                                if (m.id == defaultId) StudioBadge("默认", color = AppColors.Accent)
+                                if (m.id == defaultId) StudioBadge("默认", color = colors.primary)
                             }
                             if (brief.isNotBlank()) {
                                 Text(
@@ -2908,7 +3048,7 @@ private fun MoveConversationDialog(controller: AppController, conv: Conversation
                 Icon(AppIcons.Folder, null, Modifier.size(16.dp), tint = if (current) colors.primary else colors.onSurfaceVariant)
                 Spacer(Modifier.width(10.dp))
                 Text(ws.name, fontSize = 13.sp, color = colors.onSurface, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (current) StudioBadge("当前", color = AppColors.Accent)
+                if (current) StudioBadge("当前", color = colors.primary)
             }
         }
     }
@@ -2975,23 +3115,56 @@ private fun ConfirmDialog(
 }
 
 @Composable
-private fun ToolApprovalDialog(approval: PendingToolApproval, onDecision: (ApprovalDecision) -> Unit) {
-    val colors = MaterialTheme.colorScheme
+private fun ToolApprovalDialog(approval: PendingToolApproval, onStop: () -> Unit, onDecision: (ApprovalDecision) -> Unit) {
+    val focus = remember { FocusRequester() }
     StudioDialog(
-        title = "允许执行工具调用？",
-        subtitle = "智能体请求在本机执行以下操作，请审查参数与改动范围",
+        modifier = Modifier.onPreviewKeyEvent { event ->
+            if (event.type == KeyEventType.KeyDown && event.isCtrlPressed && event.key == Key.Period) {
+                onStop()
+                true
+            } else false
+        }.focusRequester(focus).focusable(),
+        title = when {
+            approval.diffPreview != null -> "允许这次文件改动吗？"
+            approval.toolName in setOf("run_command", "terminal_run") -> "允许运行这条命令吗？"
+            else -> "允许在本机执行这项操作吗？"
+        },
+        subtitle = approval.goal.take(150),
         onDismiss = { onDecision(ApprovalDecision.REJECT) },
-        width = 580.dp,
+        width = 652.dp,
         icon = AppIcons.Shield,
         headerTint = AppColors.Amber,
         footer = {
-            StudioButton("拒绝", onClick = { onDecision(ApprovalDecision.REJECT) }, danger = true, compact = true)
+            StudioButton("拒绝本次", onClick = { onDecision(ApprovalDecision.REJECT) }, compact = true)
+            StudioButton("停止任务", onClick = onStop, danger = true, compact = true)
             Spacer(Modifier.weight(1f))
-            StudioButton("本次允许", onClick = { onDecision(ApprovalDecision.ALLOW_ONCE) }, compact = true)
-            StudioButton("本对话允许", onClick = { onDecision(ApprovalDecision.ALLOW_CONVERSATION) }, compact = true)
-            StudioButton("始终允许", onClick = { onDecision(ApprovalDecision.ALLOW_ALWAYS) }, primary = true, compact = true)
+            var showScope by remember { mutableStateOf(false) }
+            Box {
+                StudioButton("更多授权", onClick = { showScope = true }, compact = true)
+                DropdownMenu(expanded = showScope, onDismissRequest = { showScope = false }) {
+                    DropdownMenuItem(text = { Text("本对话内允许此工具", fontSize = 13.sp) },
+                        onClick = { showScope = false; onDecision(ApprovalDecision.ALLOW_CONVERSATION) })
+                    DropdownMenuItem(text = { Text("所有对话始终允许此工具", fontSize = 13.sp) },
+                        onClick = { showScope = false; onDecision(ApprovalDecision.ALLOW_ALWAYS) })
+                }
+            }
+            StudioButton("仅允许这一次", onClick = { onDecision(ApprovalDecision.ALLOW_ONCE) }, primary = true, compact = true)
         },
     ) {
+        LaunchedEffect(approval.id) {
+            androidx.compose.runtime.withFrameNanos { }
+            focus.requestFocus()
+        }
+        ToolApprovalContent(approval)
+    }
+}
+
+@Composable
+internal fun ToolApprovalContent(approval: PendingToolApproval) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(approval.workspace, color = colors.onSurface, fontFamily = appMonoFont(), fontSize = 12.sp, lineHeight = 18.sp)
+        Text(approval.model, color = colors.onSurfaceVariant, fontSize = 12.sp)
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.surfaceContainerLow)
                 .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
@@ -3010,8 +3183,8 @@ private fun ToolApprovalDialog(approval: PendingToolApproval, onDecision: (Appro
         if (preview != null) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(preview.path, fontSize = 12.sp, color = colors.onSurface, fontFamily = appMonoFont(),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(preview.path, fontSize = 12.sp, lineHeight = 18.sp, color = colors.onSurface, fontFamily = appMonoFont(),
+                        modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(8.dp))
                     ChangeStats(preview)
                 }
@@ -3023,14 +3196,23 @@ private fun ToolApprovalDialog(approval: PendingToolApproval, onDecision: (Appro
                     .background(colors.surfaceContainerLow).verticalScroll(rememberScrollState())
                     .padding(12.dp),
             ) {
-                Text(
+                val parameters = remember(approval.id) {
+                    runCatching { Json.parseToJsonElement(approval.args).jsonObject }.getOrNull()
+                }
+                val command = if (approval.toolName in setOf("run_command", "terminal_run")) {
+                    runCatching { parameters?.get("command")?.jsonPrimitive?.content }.getOrNull()
+                } else null
+                if (!command.isNullOrBlank()) {
+                    Text(command, fontSize = 13.sp, lineHeight = 20.sp, fontFamily = appMonoFont(), color = colors.onSurface)
+                }
+                if (command.isNullOrBlank() || (parameters?.size ?: 0) > 1) Text(
                     approval.args, fontSize = 11.5.sp, fontFamily = appMonoFont(), lineHeight = 17.sp,
                     color = colors.onSurfaceVariant,
                 )
             }
         }
         Text(
-            "选择「本对话允许」或「始终允许」后，后续该工具不再弹窗，可在智能体菜单中清除授权。",
+            "更多授权会让此工具在指定范围内免确认执行。可在智能体菜单中撤销授权。",
             fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant,
         )
     }
@@ -3047,5 +3229,36 @@ fun relativeTime(ms: Long): String {
         hour < 24 -> "${hour} 小时前"
         day < 30 -> "${day} 天前"
         else -> "${day / 30} 个月前"
+    }
+}
+
+/** 主题模式弹出菜单（深色 / 浅色 / 跟随系统）。 */
+@Composable
+fun ThemeModeMenu(expanded: Boolean, onDismiss: () -> Unit, controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(12.dp),
+        containerColor = studioDialogSurface(),
+        border = androidx.compose.foundation.BorderStroke(1.dp, colors.outline),
+    ) {
+        Text("外观主题", fontSize = 11.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
+        listOf(
+            Triple("light", "浅色", AppIcons.Sun),
+            Triple("dark", "深色", AppIcons.Moon),
+            Triple("system", "跟随系统", AppIcons.Auto),
+        ).forEach { (mode, label, icon) ->
+            val selected = controller.config.settings.themeMode.equals(mode, ignoreCase = true)
+            DropdownMenuItem(
+                text = { Text(label, fontSize = 12.5.sp, color = if (selected) colors.primary else colors.onSurface) },
+                leadingIcon = { Icon(icon, null, Modifier.size(15.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant) },
+                trailingIcon = { if (selected) Icon(AppIcons.Check, null, Modifier.size(14.dp), tint = colors.primary) },
+                onClick = {
+                    controller.updateSettings(controller.config.settings.copy(themeMode = mode))
+                    onDismiss()
+                },
+            )
+        }
     }
 }

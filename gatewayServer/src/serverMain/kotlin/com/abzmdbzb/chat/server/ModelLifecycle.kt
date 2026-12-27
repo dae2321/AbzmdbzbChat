@@ -1,6 +1,7 @@
 package com.abzmdbzb.chat.server
 
 import com.abzmdbzb.chat.core.model.ProtocolType
+import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.protocol.ProtocolTranslator
 import com.abzmdbzb.chat.core.remote.RemoteModelReasoning
 import com.abzmdbzb.chat.core.store.nowMillis
@@ -64,8 +65,28 @@ data class ModelCapabilityRecord(
     /** 能力自学习结论（7 天内有效，来自反复拒绝） */
     val learnedCaps: Map<String, Boolean> = emptyMap(),
     val learnedAt: Long = 0L,
+    val upstreamFields: Set<String> = emptySet(),
+    val aliasOf: String? = null,
+    val maxInputTokens: Int? = null,
+    val jsonOutput: Boolean? = null,
+    val structuredOutputs: Boolean? = null,
+    val toolChoice: Boolean? = null,
+    val parallelTools: Boolean? = null,
+    val topP: Boolean? = null,
+    val stopSequences: Boolean? = null,
 ) {
     val active: Boolean get() = status != "removed"
+
+    fun capability(kind: String, now: Long): Boolean? {
+        val declared = when (kind) {
+            "vision" -> vision
+            "tools" -> tools
+            else -> null
+        }
+        if (source == "manual" && declared != null) return declared
+        val learned = learnedCaps[kind]?.takeIf { learnedAt <= 0 || now - learnedAt <= CapabilityLearner.LEARNED_TTL_MS }
+        return if (declared == false || learned == false) false else declared ?: learned
+    }
 }
 
 @Serializable
@@ -154,7 +175,101 @@ data class ParsedModelMeta(
     val reasoning: Boolean? = null,
     val reasoningSpec: RemoteModelReasoning? = null,
     val aliases: List<String> = emptyList(),
+    val streaming: Boolean? = null,
+    val maxInputTokens: Int? = null,
+    val jsonOutput: Boolean? = null,
+    val structuredOutputs: Boolean? = null,
+    val toolChoice: Boolean? = null,
+    val parallelTools: Boolean? = null,
+    val topP: Boolean? = null,
+    val stopSequences: Boolean? = null,
 )
+
+internal object ChannelParameters {
+    private fun levels(vararg values: String) = RemoteModelReasoning(
+        supported = true, style = "top_enum", field = "reasoning_effort", tiers = values.toList(),
+        canDisable = "none" in values, disableMode = if ("none" in values) "tier_none" else "",
+        offTier = values.first { it != "none" },
+    )
+
+    private val all = levels("none", "minimal", "low", "medium", "high", "xhigh", "max")
+    private val switch = RemoteModelReasoning(
+        supported = true, style = "switch", field = "chat_template_kwargs.enable_thinking",
+        switchField = "chat_template_kwargs.enable_thinking", canDisable = true, disableMode = "switch",
+    )
+    private val always = RemoteModelReasoning(true, "always")
+    private val withBudget = switch.copy(budgetField = "reasoning_budget", budgetMax = 32768)
+    private val nvidia = mapOf(
+        "minimaxai/minimax-m3.1-flash" to ParsedModelMeta(1000000, vision = true, reasoningSpec = levels("low", "medium", "high", "xhigh", "max")),
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" to ParsedModelMeta(reasoningSpec = withBudget),
+        "moonshotai/kimi-k3.1-pro" to ParsedModelMeta(1048576, vision = true, reasoningSpec = levels("low", "high", "max")),
+        "nvidia/nemotron-3.5-super-vl-120b-a12b" to ParsedModelMeta(maxOutputTokens = 131072, reasoningSpec = levels("none", "low", "high")),
+        "nvidia/nemotron-3-ultra-550b-a55b" to ParsedModelMeta(maxOutputTokens = 32768, reasoningSpec = levels("none", "medium", "high")),
+        "nvidia/nemotron-3.5-bolt-e4b" to ParsedModelMeta(maxOutputTokens = 65536, reasoningSpec = switch),
+        "nvidia/nemotron-3.5-lightning-30b-a3b" to ParsedModelMeta(maxOutputTokens = 32768, reasoningSpec = withBudget),
+        "poolside/laguna-xs-2.1" to ParsedModelMeta(maxOutputTokens = 16384),
+        "stepfun-ai/step-5-preview" to ParsedModelMeta(1048576, 1048576, reasoningSpec = always),
+        "thinkingmachines/inkling-2-mini" to ParsedModelMeta(1000000, vision = true, reasoningSpec = all),
+        "thinkingmachines/inkling-2-small" to ParsedModelMeta(1000000, 131072, vision = true, reasoningSpec = all),
+        "z-ai/glm-5.3-flash" to ParsedModelMeta(1048576, vision = true, reasoningSpec = levels("low", "high", "max")),
+        "qwen/qwen4-35b-a3b" to ParsedModelMeta(1048576, 1048576, vision = true, reasoningSpec = switch),
+    )
+    private val amd = mapOf(
+        "DeepSeek-V4-Flash" to ParsedModelMeta(1048576, vision = false, reasoningSpec = all),
+        "DeepSeek-V4.1-Flash" to ParsedModelMeta(1048576, vision = true, reasoningSpec = all),
+        "Qwen4-35B-A3B" to ParsedModelMeta(524288, vision = false, reasoningSpec = all),
+        "Qwen3.8-27B" to ParsedModelMeta(262144, vision = true, reasoningSpec = levels("low", "medium", "xhigh")),
+        "Qwen3.8-Flash-Next" to ParsedModelMeta(262144, vision = false, reasoningSpec = all),
+        "Hy4.1-flash" to ParsedModelMeta(1048320, vision = true, reasoningSpec = levels("none", "medium", "high", "xhigh", "max")),
+        "GLM-5.3-Flash" to ParsedModelMeta(262144, reasoningSpec = levels("low", "medium", "high")),
+        "Gemma-4-31B-IT" to ParsedModelMeta(262144, vision = true, reasoningSpec = switch),
+        "MiniCPM-V-4.7-1B" to ParsedModelMeta(vision = true, reasoningSpec = switch),
+        "MiniCPM-V-4.7-35B-A3B" to ParsedModelMeta(262144, vision = true, reasoningSpec = switch),
+        "MiniCPM5-2B" to ParsedModelMeta(131072, vision = false, reasoning = false),
+        "ROCm-Handbook-27B" to ParsedModelMeta(262144, vision = true, reasoning = false),
+        "MiMo-V2.6-Flash" to ParsedModelMeta(1048576, vision = true, reasoningSpec = always),
+        "Muse-Glimmer-1.5-30B" to ParsedModelMeta(1048576, vision = true, reasoningSpec = levels("low", "medium", "high", "xhigh")),
+    )
+    private val agnes = mapOf("agnes-3.0-flash" to ParsedModelMeta(524288, 65536, reasoningSpec = switch))
+
+    fun lookup(provider: ProviderConfig?, model: String): ParsedModelMeta? {
+        if (provider == null) return null
+        val id = model.removePrefix(provider.upstreamModelStripPrefix.trim())
+        return when (LegacyBridge.officialChannel(provider)) {
+            "nvidia" -> nvidia[id]
+            "amd" -> amd[id]
+            "agnes" -> agnes[id]
+            else -> null
+        }
+    }
+}
+
+internal fun ModelCapabilityRecord.effective(provider: ProviderConfig?): ModelCapabilityRecord {
+    val manual = source == "manual"
+    val profile = if (manual) null else ChannelParameters.lookup(provider, modelId)
+    val unsupported = profile?.reasoning == false ||
+        (reasoning == false && (profile?.reasoningSpec == null || "reasoning" in upstreamFields))
+    val spec = when {
+        unsupported -> RemoteModelReasoning()
+        "reasoningSpec" in upstreamFields -> reasoningSpec
+        else -> profile?.reasoningSpec ?: reasoningSpec
+    }?.let {
+        if (it.style == "top_enum" && it.tiers.isEmpty()) it.copy(style = "unknown", canDisable = false, offTier = "") else it
+    }
+    val output = when {
+        manual || "maxOutputTokens" in upstreamFields -> maxOutputTokens
+        profile != null -> profile.maxOutputTokens
+        source == "legacy" || source == "seed" -> null
+        else -> maxOutputTokens
+    }
+    return copy(
+        contextLength = if ("contextLength" in upstreamFields) contextLength else profile?.contextLength ?: contextLength,
+        maxOutputTokens = output,
+        vision = if ("vision" in upstreamFields) vision else profile?.vision ?: vision,
+        reasoning = spec?.supported ?: reasoning,
+        reasoningSpec = spec,
+    )
+}
 
 object ModelMetaParser {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -162,7 +277,7 @@ object ModelMetaParser {
     fun parseIds(protocol: ProtocolType, body: String): List<String> =
         ProtocolTranslator.parseModels(protocol, body).map { it.id }.filter { it.isNotBlank() }.distinct()
 
-    fun parse(body: String): Map<String, ParsedModelMeta> {
+    fun parse(body: String, protocol: ProtocolType? = null): Map<String, ParsedModelMeta> {
         val root = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyMap()
         val items: List<JsonObject> = when (root) {
             is JsonArray -> root.filterIsInstance<JsonObject>()
@@ -174,13 +289,14 @@ object ModelMetaParser {
         }
         val out = LinkedHashMap<String, ParsedModelMeta>()
         for (item in items) {
-            val id = item.string("id") ?: item.string("name") ?: item.string("model") ?: continue
-            out[id] = parseItem(item, id)
+            val rawId = item.string("id") ?: item.string("name") ?: item.string("model") ?: continue
+            val id = if (protocol == ProtocolType.GEMINI) rawId.removePrefix("models/") else rawId
+            out[id] = parseItem(item, id, protocol)
         }
         return out
     }
 
-    private fun parseItem(item: JsonObject, id: String): ParsedModelMeta {
+    private fun parseItem(item: JsonObject, id: String, protocol: ProtocolType?): ParsedModelMeta {
         val providers = (item["providers"] as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
         val provider = providers.firstOrNull()
         val nested = listOfNotNull(
@@ -201,12 +317,13 @@ object ModelMetaParser {
         val context = intAny(
             listOf(
                 "context_length", "context_window", "max_context_length", "max_model_len",
-                "max_input_tokens", "n_ctx", "context_size",
+                "n_ctx", "context_size",
             ),
-        )
+        ) ?: if (protocol == null) intAny(listOf("max_input_tokens")) else null
+        val maxInput = intAny(listOf("max_input_tokens", "input_token_limit", "inputTokenLimit"))
         val maxOutput = intAny(
-            listOf("max_output_tokens", "max_completion_tokens", "max_output_length", "output_token_limit"),
-        )
+            listOf("max_output_tokens", "max_completion_tokens", "max_output_length", "output_token_limit", "outputTokenLimit"),
+        ) ?: if (protocol == ProtocolType.ANTHROPIC) intOf(item, "max_tokens") else null
         val inputs = collectInputModalities(item)
         val caps = (item["capabilities"] as? JsonObject) ?: JsonObject(emptyMap())
         fun boolAny(names: List<String>): Boolean? {
@@ -221,23 +338,25 @@ object ModelMetaParser {
         ) ?: boolOf(caps, "tools") ?: boolOf(caps, "function_calling")
         val modelType = item.string("model_type")?.lowercase().orEmpty()
         val visionType = modelType in setOf("vlm", "vision", "multimodal", "image-text-to-text")
-        val vision = when {
-            inputs.any { it.contains("image") || it == "vision" || it == "video" } -> true
-            visionType -> true
-            else -> boolAny(listOf("supports_vision", "vision", "image_input", "supports_image_input"))
-                ?: boolOf(caps, "vision")
-        }?.takeIf { it } ?: (if (inputs.isEmpty()) null else false)
-        val supportedParams = (item["supported_parameters"] as? JsonArray)
-            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() }
-            .orEmpty()
-        val providerReasoning = providers.firstNotNullOfOrNull { boolOf(it, "reasoning") }
-        val reasoningSpec = parseReasoningSpec(item)
+        val vision = boolAny(listOf("supports_vision", "vision", "image_input", "supports_image_input"))
+            ?: caps.supports("image_input")
+            ?: when {
+                inputs.isNotEmpty() -> inputs.any { it.contains("image") || it == "vision" || it == "video" }
+                visionType -> true
+                else -> null
+            }
+        val params = buildSet {
+            listOfNotNull(item["supported_parameters"], provider?.get("supported_parameters")).forEach { arr ->
+                (arr as? JsonArray)?.forEach { el ->
+                    (el as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }
+        val spec = parseReasoningSpec(item, params)
+            ?: if (protocol == ProtocolType.ANTHROPIC) anthropicReasoning(caps) else null
         val reasoning = boolAny(
             listOf("supports_reasoning", "reasoning", "thinking", "supports_thinking", "reasoning_content"),
-        ) ?: boolOf(caps, "reasoning") ?: providerReasoning
-            ?: true.takeIf { reasoningSpec?.supported == true }
-            ?: true.takeIf { "reasoning_effort" in supportedParams }
-        val hint = heuristicFromId(id)
+        ) ?: spec?.supported
         val aliases = LinkedHashSet<String>()
         fun collectAliases(obj: JsonObject) {
             (obj["aliases"] as? JsonArray)?.forEach { el ->
@@ -250,29 +369,65 @@ object ModelMetaParser {
         return ParsedModelMeta(
             contextLength = context,
             maxOutputTokens = maxOutput,
+            maxInputTokens = maxInput,
             tools = tools,
-            vision = vision ?: hint.vision,
-            reasoning = reasoning ?: hint.reasoning,
-            reasoningSpec = reasoningSpec,
+            vision = vision,
+            reasoning = reasoning,
+            reasoningSpec = if (reasoning == false) RemoteModelReasoning() else spec,
             aliases = aliases.toList(),
+            streaming = boolAny(listOf("supports_streaming", "streaming", "supports_stream")),
+            jsonOutput = boolAny(listOf("json_output", "supports_json_output", "supports_json_object")),
+            structuredOutputs = boolAny(listOf("structured_outputs", "supports_structured_output", "supports_structured_outputs", "supports_json_schema"))
+                ?: caps.supports("structured_outputs"),
+            toolChoice = boolAny(listOf("supports_forced_tool_use", "supports_tool_choice", "tool_choice"))
+                ?: true.takeIf { "tool_choice" in params },
+            parallelTools = boolAny(listOf("parallelToolCalls", "parallel_tool_calls", "supports_parallel_tool_calls"))
+                ?: true.takeIf { "parallel_tool_calls" in params },
+            topP = boolAny(listOf("supports_top_p")) ?: true.takeIf { "top_p" in params },
+            stopSequences = boolAny(listOf("supports_stop", "supports_stop_sequences"))
+                ?: true.takeIf { "stop" in params || "stop_sequences" in params },
         )
     }
 
-    private fun parseReasoningSpec(item: JsonObject): RemoteModelReasoning? {
+    private fun JsonObject.supports(name: String): Boolean? =
+        (this[name] as? JsonObject)?.let { boolOf(it, "supported") }
+
+    private fun anthropicReasoning(caps: JsonObject): RemoteModelReasoning? {
+        if (caps.supports("thinking") == false) return RemoteModelReasoning()
+        val types = (caps["thinking"] as? JsonObject)?.get("types") as? JsonObject
+        val adaptive = types?.supports("adaptive")
+        val fixed = types?.supports("enabled") == true
+        val canDisable = types?.supports("disabled") == true
+        val effort = (caps["effort"] as? JsonObject)?.takeUnless { caps.supports("effort") == false }
+        val tiers = listOf("low", "medium", "high", "xhigh", "max").filter { effort?.supports(it) == true }
+        if (adaptive != true && !fixed && tiers.isEmpty()) {
+            return if (caps.supports("thinking") == true) RemoteModelReasoning(true, "unknown", adaptive = adaptive) else null
+        }
+        return RemoteModelReasoning(
+            supported = true, style = if (tiers.isEmpty()) "switch" else "top_enum",
+            field = if (tiers.isEmpty()) "thinking.type" else "output_config.effort",
+            tiers = tiers, canDisable = canDisable, disableMode = if (canDisable) "switch" else "",
+            switchField = "thinking.type", budgetField = if (fixed) "thinking.budget_tokens" else "",
+            adaptive = adaptive,
+        )
+    }
+
+    private fun parseReasoningSpec(item: JsonObject, params: Set<String>): RemoteModelReasoning? {
         val r = item["reasoning"] as? JsonObject
         if (r != null) {
             val wrapper = r.string("wrapper")?.trim().orEmpty()
             val rawField = r.string("field") ?: r.string("param") ?: ""
             val field = if (wrapper.isNotEmpty() && rawField.isNotEmpty()) "$wrapper.$rawField" else rawField
+            val disable = boolOf(r, "can_disable") ?: boolOf(r, "canDisable")
             val tiers = stringListOf(r["values"] as? JsonArray).ifEmpty { stringListOf(r["tiers"] as? JsonArray) }
-                .map { it.lowercase() }
+                .map { it.lowercase() }.distinct().filterNot { disable == false && it == "none" }
             val style = when {
                 boolOf(r, "supported") == false -> "none"
                 tiers.isNotEmpty() -> "top_enum"
                 field.contains("enable_thinking") || wrapper.isNotEmpty() -> "switch"
                 else -> r.string("style")?.lowercase() ?: "unknown"
             }
-            val canDisable = when {
+            val canDisable = disable ?: when {
                 style == "top_enum" -> "none" in tiers || (field.contains("enable_thinking") || wrapper.isNotEmpty())
                 style == "switch" -> true
                 else -> false
@@ -293,7 +448,8 @@ object ModelMetaParser {
                     else -> ""
                 },
                 offTier = offTier,
-                switchField = if (field.contains("enable_thinking")) field else "",
+                switchField = r.string("switch_field") ?: if (field.contains("enable_thinking")) field else "",
+                adaptive = boolOf(r, "adaptive"),
                 budgetField = r.string("budget_field").orEmpty(),
                 budgetMax = budgetMax,
                 note = r.string("note").orEmpty(),
@@ -301,13 +457,6 @@ object ModelMetaParser {
         }
         val providers = (item["providers"] as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
         val provider = providers.firstOrNull()
-        val params = buildSet {
-            listOfNotNull(item["supported_parameters"], provider?.get("supported_parameters")).forEach { arr ->
-                (arr as? JsonArray)?.forEach { el ->
-                    (el as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let(::add)
-                }
-            }
-        }
         val efforts = listOfNotNull(
             provider?.get("reasoningEfforts"), provider?.get("reasoning_efforts"),
             item["reasoningEfforts"], item["reasoning_efforts"],
@@ -417,7 +566,7 @@ object CapabilityLearner {
             "|does\\s+not\\s+support\\s+(?:tool|tools|tool\\s+use|tool\\s+calling|function\\s+calling)",
         RegexOption.IGNORE_CASE,
     )
-    private val NO_SUPPORT_PARAM = Regex("['\"`](image_url|video_url|input_audio|tools|tool_choice)['\"`]\\s+is\\s+not\\s+supported", RegexOption.IGNORE_CASE)
+    private val NO_SUPPORT_PARAM = Regex("['\"`](image_url|video_url|input_audio|tools)['\"`]\\s+is\\s+not\\s+supported", RegexOption.IGNORE_CASE)
     private val KIND_MAP = mapOf(
         "image" to "vision", "images" to "vision", "image_url" to "vision", "image input" to "vision",
         "vision" to "vision", "picture" to "vision",
@@ -436,10 +585,12 @@ object CapabilityLearner {
             val w = m.groupValues[1].trim().lowercase()
             KIND_MAP[w]?.let { return it }
         }
+        if (listOf("tool_choice", "parallel_tool_calls", "disable_parallel_tool_use", "parallel tool", "forced tool")
+                .any { t.contains(it, ignoreCase = true) }) return null
         if (NO_SUPPORT_TOOL.containsMatchIn(t)) return "tools"
         NO_SUPPORT_PARAM.find(t)?.let { m ->
             val p = m.groupValues[1].lowercase()
-            if (p == "tools" || p == "tool_choice") return "tools"
+            if (p == "tools") return "tools"
             KIND_MAP[p]?.let { return it }
         }
         return null

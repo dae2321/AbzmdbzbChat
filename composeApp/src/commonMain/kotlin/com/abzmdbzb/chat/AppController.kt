@@ -3,11 +3,13 @@ package com.abzmdbzb.chat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.abzmdbzb.chat.core.catalog.ModelCatalog
 import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.chat.MobileChatPolicy
 import com.abzmdbzb.chat.core.agent.AgentRuntime
+import com.abzmdbzb.chat.core.agent.StreamingReply
+import com.abzmdbzb.chat.core.remote.StreamPhase
+import com.abzmdbzb.chat.core.remote.StreamProgress
 import com.abzmdbzb.chat.core.model.AgentModelPolicy
 import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.agent.InstructionsLoader
@@ -39,7 +41,6 @@ import com.abzmdbzb.chat.core.model.McpServerConfig
 import com.abzmdbzb.chat.core.model.McpServerStatus
 import com.abzmdbzb.chat.core.model.McpSyncResult
 import com.abzmdbzb.chat.core.model.ModelGenerationSettings
-import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.model.generationFor
 import com.abzmdbzb.chat.core.model.migrateLegacyGatewayUrl
 import com.abzmdbzb.chat.core.model.withGenerationFor
@@ -48,12 +49,8 @@ import com.abzmdbzb.chat.core.remote.RemoteAutoRouteSaveRequest
 import com.abzmdbzb.chat.core.remote.RemoteImageRequest
 import com.abzmdbzb.chat.core.remote.RemoteMediaModel
 import com.abzmdbzb.chat.core.remote.RemoteMediaModelsResponse
-import com.abzmdbzb.chat.core.remote.RemoteModelReasoning
 import com.abzmdbzb.chat.core.remote.RemoteVideoRequest
 import com.abzmdbzb.chat.core.skill.SkillCatalog
-import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
-import com.abzmdbzb.chat.core.model.UpstreamImportMode
-import com.abzmdbzb.chat.core.model.UpstreamImportSummary
 import com.abzmdbzb.chat.core.model.newId
 import com.abzmdbzb.chat.core.remote.DirectApiBackend
 import com.abzmdbzb.chat.core.remote.RemoteHealth
@@ -81,6 +78,7 @@ import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
 import com.abzmdbzb.chat.core.store.currentDateTimeText
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
+import com.abzmdbzb.chat.core.store.fileExists
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
@@ -96,6 +94,15 @@ import com.abzmdbzb.chat.model.FileChange
 import com.abzmdbzb.chat.model.PlanStep
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
+import com.abzmdbzb.chat.model.ToolReceipt
+import com.abzmdbzb.chat.model.ToolStatus
+import com.abzmdbzb.chat.model.TaskRun
+import com.abzmdbzb.chat.model.TaskStage
+import com.abzmdbzb.chat.model.TaskEvent
+import com.abzmdbzb.chat.model.currentRun
+import com.abzmdbzb.chat.model.finishStage
+import com.abzmdbzb.chat.model.interruptRun
+import com.abzmdbzb.chat.core.store.readTextFile
 import com.abzmdbzb.chat.model.UsageInfo
 import com.abzmdbzb.chat.ui.ATTACHMENT_INLINE_LIMIT_CHARS
 import com.abzmdbzb.chat.ui.AdminTabEntry
@@ -112,12 +119,17 @@ import com.abzmdbzb.chat.ui.writeMediaCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.io.encoding.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -134,6 +146,9 @@ data class PendingToolApproval(
     val description: String,
     val args: String,
     val diffPreview: FileChange? = null,
+    val workspace: String = "",
+    val model: String = "",
+    val goal: String = "",
     val deferred: CompletableDeferred<ApprovalDecision>,
 )
 
@@ -145,10 +160,13 @@ data class ActiveToolRun(
     val startedAt: Long,
 )
 
-private data class RemoteGatewaySnapshot(
-    val health: RemoteHealth,
-    val models: List<RemoteModelInfo>,
-    val media: RemoteMediaModelsResponse?,
+data class QueueTarget(
+    val model: String,
+    val endpoint: String,
+    val workspace: WorkspaceConfig? = null,
+    val agentId: String = "",
+    val access: AgentAccessMode? = null,
+    val exemptTools: Set<String> = emptySet(),
 )
 
 /** 生成过程中用户发送的消息，会按顺序排队，当前轮结束后自动发出。 */
@@ -157,6 +175,7 @@ data class QueuedOutgoingMessage(
     val conversationId: String,
     val text: String,
     val attachments: List<PastedAttachment> = emptyList(),
+    val target: QueueTarget,
     /** 非空表示这是一条图片 / 视频生成请求（image / video） */
     val mediaMode: String = "",
     val mediaAspectRatio: String = "",
@@ -176,36 +195,46 @@ data class SemanticSearchHit(
     val keywordMatch: Boolean = false,
 )
 
+internal fun Conversation.branchAt(messageId: String): Conversation? {
+    val index = messages.indexOfFirst { it.id == messageId }
+    val target = messages.getOrNull(index) ?: return null
+    if (target.role !in setOf(Role.USER, Role.ASSISTANT) || target.toolCalls.isNotEmpty() ||
+        target.error != null || target.generationStartedAtMs > 0L || target.mediaStatus in setOf("queued", "in_progress")) return null
+    val history = messages.take(index + 1).map { message ->
+        message.copy(
+            id = newId("msg"), runId = "", stepId = "", requestId = "", attemptId = "",
+            toolReceipt = null, fileChanges = emptyList(), generationStartedAtMs = 0L,
+        )
+    }
+    return Conversation(title = title.take(60) + " · 分支", model = model,
+        workspaceId = workspaceId, agentId = agentId, messages = history)
+}
+
+enum class SendResult { ACCEPTED, QUEUED, REJECTED }
+
 enum class GatewayConnectionState { CHECKING, ONLINE, OFFLINE }
+
+internal const val GATEWAY_NOT_SENT = "网关暂时不可用，请求未发送"
 
 /** 跨对话记忆注入的最低余弦相似度；低于该值视为不相关，避免把无关历史塞进上下文。 */
 private const val MEMORY_RECALL_MIN_SCORE = 0.42f
     private const val QUERY_INSTRUCTION_PREFIX =
         "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
 
-/** 输入框底部模型选择器中可选的一项：内置网关模型或第三方直连模型。 */
-data class ModelOption(
-    val key: String,
-    val name: String,
-    val provider: String,
-    val group: String,
-    val isDirect: Boolean,
-    val contextLength: Int? = null,
-    val maxOutputTokens: Int? = null,
-    val reasoning: RemoteModelReasoning? = null,
-)
-
 /**
  * 全局状态控制器：配置、会话、生成任务。所有状态写操作都在 Compose 主线程协程里执行。
- * 底层能力来自 Cordis 微内核插件；对话统一通过远程网关 API 完成（不再内置网关引擎）。
+ * 底层能力来自 Cordis 微内核插件；对话通过远程网关或第三方 API 直连。
  */
-class AppController(private val scope: CoroutineScope) {
-    val pluginManager = PluginManager(builtinCorePlugins(includeGateway = false) + builtinUiPlugins())
+class AppController internal constructor(private val scope: CoroutineScope, val workspaceMode: Boolean) {
+    constructor(scope: CoroutineScope) : this(scope, isDesktopPlatform)
+
+    val pluginManager = PluginManager(builtinCorePlugins(includeTools = workspaceMode) + builtinUiPlugins())
 
     private val fallbackConfigStore by lazy { ConfigStore() }
     private val fallbackConversationStore by lazy { ConversationStore() }
-    private val fallbackCatalog = ModelCatalog()
-    private val remoteGateway = RemoteGatewayClient(createHttpTransport())
+    private val gatewayHttp = createHttpTransport()
+    private val remoteGateway = RemoteGatewayClient(gatewayHttp)
+    private val builtInModels = RemoteGatewayClient(gatewayHttp, serviceDefaults = true)
     private val directApiBackend = DirectApiBackend(createHttpTransport())
     private val webSearchClient = BingWebSearchClient(createHttpTransport())
     private val pluginHttp = createHttpTransport()
@@ -256,7 +285,6 @@ class AppController(private val scope: CoroutineScope) {
 
     private val configStore get() = pluginManager.storage?.configStore ?: fallbackConfigStore
     private val conversationStore get() = pluginManager.storage?.conversationStore ?: fallbackConversationStore
-    val catalog: ModelCatalog get() = pluginManager.storage?.catalog ?: fallbackCatalog
 
     var gatewayState by mutableStateOf(GatewayConnectionState.CHECKING)
         private set
@@ -264,8 +292,9 @@ class AppController(private val scope: CoroutineScope) {
         private set
     var gatewayError by mutableStateOf<String?>(null)
         private set
-    var remoteModels by mutableStateOf<List<RemoteModelInfo>>(emptyList())
-        private set
+    private var catalog by mutableStateOf(ClientModelCatalog())
+    val remoteModels get() = catalog.models
+    val serviceDefaultModel get() = catalog.defaultModel
     var mediaModels by mutableStateOf<List<RemoteMediaModel>>(emptyList())
         private set
     var defaultImageModel by mutableStateOf("")
@@ -297,11 +326,26 @@ class AppController(private val scope: CoroutineScope) {
         private set
     var settingsOpen by mutableStateOf(false)
     var settingsTab by mutableStateOf("connection")
+    internal var generationStatus by mutableStateOf("")
+        private set
+    internal var stopping by mutableStateOf(false)
+        private set
+    private val streamProgress = StreamProgress { phase ->
+        generationStatus = when (phase) {
+            StreamPhase.CONNECTING -> "正在连接网关"
+            StreamPhase.WAITING -> "等待模型首段"
+            StreamPhase.RESUMING -> "连接中断，正在续传"
+            StreamPhase.RECEIVING -> "正在接收回复"
+        }
+    }
     var generatingConversationId by mutableStateOf<String?>(null)
         private set
     var generatingMessageId by mutableStateOf<String?>(null)
         private set
-    var notice by mutableStateOf<String?>(null)
+    /** 当前生成任务开始时间戳（用于任务概览里的用时展示；无任务时为 0）。 */
+    var generationStartedAtMs by mutableStateOf(0L)
+        private set
+    var notice by mutableStateOf(conversationStore.loadError)
     var ticker by mutableStateOf(0)
         private set
     var pendingApproval by mutableStateOf<PendingToolApproval?>(null)
@@ -314,6 +358,10 @@ class AppController(private val scope: CoroutineScope) {
     /** 当前正在运行的桌面端 Agent 是否支持运行中「引导」 */
     var guidanceAvailable by mutableStateOf(false)
         private set
+    var queuePaused by mutableStateOf(false)
+        private set
+    private val drafts = mutableMapOf<String, com.abzmdbzb.chat.ui.ConversationDraft>()
+    internal fun draftFor(conversationId: String) = drafts.getOrPut(conversationId) { com.abzmdbzb.chat.ui.ConversationDraft() }
     private var activeAgentSession: ChatAgentSession? = null
     private var chatJob: Job? = null
     private var activeVideoTaskId: String? = null
@@ -323,10 +371,12 @@ class AppController(private val scope: CoroutineScope) {
 
     fun removeQueuedMessage(id: String) {
         queuedMessages = queuedMessages.filterNot { it.id == id }
+        if (queuedMessages.isEmpty()) queuePaused = false
     }
 
     fun clearQueuedMessages(conversationId: String) {
         queuedMessages = queuedMessages.filterNot { it.conversationId == conversationId }
+        if (queuedMessages.isEmpty()) queuePaused = false
     }
 
     // 本地语义记忆与搜索（使用网关嵌入模型，本地保存向量索引）
@@ -357,7 +407,7 @@ class AppController(private val scope: CoroutineScope) {
         private set
 
     // MCP 运行时与状态（桌面端生效）
-    private val mcpRuntime: McpRuntime = createMcpRuntime()
+    private val mcpRuntime: McpRuntime by lazy { createMcpRuntime() }
     private var mcpRegisteredTools: List<String> = emptyList()
     private var mcpRefreshJob: Job? = null
     private var mcpGeneration = 0
@@ -368,7 +418,8 @@ class AppController(private val scope: CoroutineScope) {
 
     private fun loadConfig(): GatewayConfig {
         val loaded = configStore.load()
-        val settings = ensureAgents(ensureWorkspaces(loaded.settings.migrateLegacyGatewayUrl(), defaultWorkspaceDir()))
+        val migrated = loaded.settings.migrateLegacyGatewayUrl()
+        val settings = if (workspaceMode) ensureAgents(ensureWorkspaces(migrated, defaultWorkspaceDir())) else migrated
         if (settings == loaded.settings) return loaded
         val updated = loaded.copy(settings = settings)
         configStore.save(updated)
@@ -377,8 +428,30 @@ class AppController(private val scope: CoroutineScope) {
 
     private fun initStore(): ConversationStoreData {
         val loaded = conversationStore.load()
-        if (loaded.conversations.isNotEmpty()) return loaded
-        val c = Conversation(model = config.defaultModel, workspaceId = activeWorkspaceId())
+        if (loaded.conversations.isNotEmpty()) {
+            val recovered = loaded.copy(conversations = loaded.conversations.map { conv ->
+                val task = conv.currentRun()
+                val last = conv.messages.lastOrNull()
+                when {
+                    task?.stage?.active == true -> conv.interruptRun(TaskStage.INTERRUPTED, "上次运行意外中断")
+                    task != null || last == null || last.role != Role.ASSISTANT || last.error != null -> conv
+                    last.mediaMode.isNotBlank() && last.media.isEmpty() && last.mediaStatus in setOf("queued", "in_progress") ->
+                        conv.copy(messages = conv.messages.dropLast(1) + last.copy(
+                            mediaStatus = "failed", error = "生成进度已中断，服务端可能仍在处理。重试前请先核对结果。",
+                        ))
+                    last.runId.isNotBlank() && last.content.isBlank() && last.reasoning.isBlank() &&
+                        last.toolCalls.isEmpty() && last.mediaMode.isBlank() && last.generationDurationMs == 0L &&
+                        conv.messages.getOrNull(conv.messages.lastIndex - 1)?.let {
+                            it.role == Role.USER && it.runId == last.runId
+                        } == true -> conv.copy(messages = conv.messages.dropLast(1) +
+                            last.copy(error = "上次回复已中断，原消息和附件已保留。"))
+                    else -> conv
+                }
+            })
+            if (recovered != loaded) conversationStore.save(recovered)
+            return recovered
+        }
+        val c = emptyConversation(activeWorkspaceId(), config.defaultModel)
         val data = ConversationStoreData(conversations = listOf(c), activeId = c.id)
         conversationStore.save(data)
         return data
@@ -390,12 +463,32 @@ class AppController(private val scope: CoroutineScope) {
 
     fun updateConfig(newConfig: GatewayConfig) {
         val oldSettings = config.settings
+        val selectionChanged = config.defaultModel != newConfig.defaultModel
         val mcpChanged = config.mcpServers != newConfig.mcpServers
         config = newConfig
+        if (oldSettings.agentAccessMode != newConfig.settings.agentAccessMode ||
+            oldSettings.agentEnabled != newConfig.settings.agentEnabled ||
+            oldSettings.alwaysAllowTools.any { it !in newConfig.settings.alwaysAllowTools } ||
+            oldSettings.workspaces.any { old -> newConfig.settings.workspaces.none { it.id == old.id && it.path == old.path } }
+        ) rejectPendingApproval()
         configStore.save(newConfig)
         syncWorkspace(newConfig)
-        if (selectedModel.isBlank() && newConfig.defaultModel.isNotBlank()) {
-            selectedModel = newConfig.defaultModel
+        if (selectionChanged) selectedModel = catalog.selection(newConfig)
+        if (oldSettings.gatewayUrl != newConfig.settings.gatewayUrl || oldSettings.gatewayToken != newConfig.settings.gatewayToken) {
+            catalog = ClientModelCatalog()
+            gatewayHealth = null
+            selectedModel = catalog.selection(newConfig)
+            applyMediaCatalog(RemoteMediaModelsResponse())
+            refreshGateway()
+        }
+        if (oldSettings.semanticMemoryEnabled != newConfig.settings.semanticMemoryEnabled) {
+            if (newConfig.settings.semanticMemoryEnabled) maybeIndexRecentConversations()
+            else {
+                memoryIndexJob?.cancel()
+                memoryIndexJob = null
+                pendingMemoryIndexConvIds.clear()
+                initialMemoryScanStarted = false
+            }
         }
         ticker++
         if (mcpChanged) refreshMcpServers()
@@ -405,14 +498,19 @@ class AppController(private val scope: CoroutineScope) {
     }
 
     private fun syncWorkspace(cfg: GatewayConfig) {
+        if (!workspaceMode) return
         AgentWorkspace.root = cfg.settings.workspaceDir.trim().ifBlank { defaultWorkspaceDir() }
         AgentWorkspace.extraSkillsDir = cfg.settings.skillsDir.trim()
     }
 
     fun effectiveWorkspaceDir(): String = AgentWorkspace.root.ifBlank { defaultWorkspaceDir() }
 
-    fun resolveApproval(decision: ApprovalDecision) {
-        val pending = pendingApproval ?: return
+    private fun rejectPendingApproval() {
+        pendingApproval?.let { resolveApproval(ApprovalDecision.REJECT, it.id) }
+    }
+
+    fun resolveApproval(decision: ApprovalDecision, approvalId: String) {
+        val pending = pendingApproval?.takeIf { it.id == approvalId } ?: return
         pendingApproval = null
         pending.deferred.complete(decision)
     }
@@ -434,21 +532,54 @@ class AppController(private val scope: CoroutineScope) {
     }
 
     /** 撤销某条工具消息产生的全部文件改动；文件在改动后又被修改时拒绝覆盖并提示。 */
-    fun rollbackMessageChanges(convId: String, msgId: String) {
+    fun rollbackMessageChanges(convId: String, msgId: String, filePath: String? = null) {
         val conv = store.conversations.firstOrNull { it.id == convId } ?: return
         val msg = conv.messages.firstOrNull { it.id == msgId } ?: return
-        if (msg.fileChanges.none { !it.undone }) return
+        if (msg.fileChanges.none { !it.undone && (filePath == null || it.filePath == filePath) }) return
+        if (filePath != null && (conv.currentRun()?.id != msg.runId || conv.messages.lastOrNull { message ->
+                message.fileChanges.any { it.filePath == filePath && !it.undone }
+            }?.id != msgId)) {
+            notice = "任务或文件改动已更新，请重新审阅。"
+            return
+        }
+        if (generatingConversationId != null || conversationStore.loadError != null) {
+            notice = "请在任务停止、会话可保存时再撤销。"
+            return
+        }
+        conversationStore.save(store).onFailure {
+            notice = "会话记录已变化或无法保存，未撤销。请先核对当前状态。"
+            return
+        }
         val workspace = workspaceFor(conv).path.ifBlank { effectiveWorkspaceDir() }
         val failures = mutableListOf<String>()
         val undonePaths = mutableListOf<String>()
         val updatedChanges = msg.fileChanges.map { change ->
-            if (change.undone) change
+            if (change.undone || filePath != null && change.filePath != filePath) change
             else restoreFileChange(change, workspace).fold(
                 onSuccess = { undonePaths.add(change.path); change.copy(undone = true) },
                 onFailure = { e -> failures.add(e.message ?: "撤销 ${change.path} 失败"); change },
             )
         }
-        updateMessage(convId, msgId, persist = true) { it.copy(fileChanges = updatedChanges) }
+        if (undonePaths.isNotEmpty()) {
+            val now = nowMillis()
+            val updated = conv.copy(
+                messages = conv.messages.map { if (it.id == msgId) it.copy(fileChanges = updatedChanges) else it },
+                runs = conv.runs.map { run ->
+                    if (run.id != msg.runId) run else {
+                        val stage = if (run.stage in setOf(TaskStage.CHECK_PASSED, TaskStage.CHECK_FAILED, TaskStage.ANSWERED)) {
+                            TaskStage.UNVERIFIED
+                        } else run.stage
+                        run.copy(stage = stage, lastRollbackAt = now, events = run.events + TaskEvent(now, stage, messageId = msgId))
+                    }
+                },
+                updatedAt = now,
+            )
+            store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+            conversationStore.save(store).onFailure {
+                notice = "文件已撤销，但会话未能保存。请核对原文件后再继续。"
+                return
+            }
+        }
         notice = when {
             failures.isNotEmpty() -> "撤销失败：${failures.joinToString("；")}"
             undonePaths.isNotEmpty() -> "已撤销改动：${undonePaths.joinToString("、")}"
@@ -563,6 +694,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     private fun syncActiveWorkspaceWithConversation(conv: Conversation) {
+        if (!workspaceMode) return
         val ws = workspaceFor(conv)
         if (config.settings.activeWorkspaceId != ws.id || config.settings.workspaceDir != ws.path) {
             updateSettings(config.settings.copy(activeWorkspaceId = ws.id, workspaceDir = ws.path))
@@ -572,7 +704,6 @@ fun archivedConversations(): List<Conversation> =
     /** 选择工作区：切换 Agent 工作目录，并切到该工作区最近的会话（没有则新建一个）。 */
     fun selectWorkspace(id: String) {
         val ws = workspaces().firstOrNull { it.id == id } ?: return
-        if (generatingMessageId != null) stopGeneration()
         if (config.settings.activeWorkspaceId != ws.id || config.settings.workspaceDir != ws.path) {
             updateSettings(config.settings.copy(activeWorkspaceId = ws.id, workspaceDir = ws.path))
         }
@@ -677,43 +808,23 @@ fun archivedConversations(): List<Conversation> =
         return true
     }
 
+    fun availableModelOptions(): List<ModelOption> = catalog.options(config)
+
+    private fun chatAgent(conv: Conversation): AgentConfig? =
+        if (workspaceMode && config.settings.agentEnabled) agentForConversation(conv) else null
+
+    private fun chatModel(agent: AgentConfig?, fallback: String = selectedModel): String =
+        agent?.model?.trim().orEmpty().ifBlank { fallback.trim() }
+
+    val activeChatModel: String get() = chatModel(chatAgent(activeConversation()))
+
     fun chooseModel(model: String) {
-        selectedModel = model
+        selectedModel = model.ifBlank { serviceDefaultModel }
         if (config.defaultModel != model) {
             config = config.copy(defaultModel = model)
             configStore.save(config)
         }
         ticker++
-    }
-
-    /** 全部可选模型：内置 Abzmdbzb 网关（远程下发）+ 客户端直连的第三方 API 模型。 */
-    fun availableModelOptions(): List<ModelOption> {
-        val list = ArrayList<ModelOption>()
-        remoteModels.forEach { m ->
-            list += ModelOption(
-                key = m.id,
-                name = m.id,
-                provider = m.provider.ifBlank { "远程网关" },
-                group = "Abzmdbzb 网关（内置）",
-                isDirect = false,
-                contextLength = m.contextLength,
-                maxOutputTokens = m.maxOutputTokens,
-                reasoning = m.reasoning,
-            )
-        }
-        config.directProviders.filter { it.enabled }.forEach { p ->
-            val providerName = p.name.trim().ifBlank { "第三方服务" }
-            p.models.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { modelId ->
-                list += ModelOption(
-                    key = directModelKey(p.id, modelId),
-                    name = modelId,
-                    provider = providerName,
-                    group = providerName,
-                    isDirect = true,
-                )
-            }
-        }
-        return list
     }
 
     /** 模型在界面上的显示名：直连模型显示「服务名 / 模型 ID」，网关模型原样显示。 */
@@ -726,16 +837,16 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** 当前选中模型的逐模型元数据；直连模型 / 未知模型返回 null。 */
-    fun modelInfo(key: String = selectedModel): RemoteModelInfo? =
+    fun modelInfo(key: String = activeChatModel): RemoteModelInfo? =
         remoteModels.firstOrNull { it.id == key }
 
     /** 当前模型已生效的生成参数（未单独配置时返回全局兜底值）。 */
     fun currentGeneration(): ModelGenerationSettings =
-        config.settings.generationFor(selectedModel.trim())
+        config.settings.generationFor(activeChatModel)
 
     /** 只更新当前模型的生成参数，不影响其他模型。 */
     fun updateCurrentModelGeneration(transform: (ModelGenerationSettings) -> ModelGenerationSettings) {
-        val key = selectedModel.trim()
+        val key = activeChatModel
         if (key.isEmpty()) return
         val next = transform(config.settings.generationFor(key))
         updateSettings(config.settings.withGenerationFor(key, next))
@@ -773,7 +884,9 @@ fun archivedConversations(): List<Conversation> =
         mediaRefreshJob?.cancel()
         mediaRefreshJob = scope.launch {
             val res = withContext(Dispatchers.Default) { remoteGateway.mediaModels(url, token) }
-            res.onSuccess { applyMediaCatalog(it) }
+            if (url == config.settings.gatewayUrl && token == config.settings.gatewayToken) {
+                applyMediaCatalog(res.getOrNull() ?: RemoteMediaModelsResponse())
+            }
         }
     }
 
@@ -902,19 +1015,12 @@ fun archivedConversations(): List<Conversation> =
         )
         val list = config.directProviders.toMutableList()
         val idx = list.indexOfFirst { it.id == normalized.id }
-        val isNew = idx < 0
-        if (isNew) list.add(normalized) else list[idx] = normalized
+        if (idx < 0) list.add(normalized) else list[idx] = normalized
         updateConfig(config.copy(directProviders = list))
         val selectedPair = parseDirectModelKey(selectedModel)
         if (selectedPair != null && selectedPair.first == normalized.id) {
             val stillValid = normalized.enabled && selectedPair.second in normalized.models
             if (!stillValid) chooseFallbackModel()
-        }
-        // 新添加第三方 API 且有模型时，自动切换到它的第一个模型，避免保存后仍走旧模型
-        if (isNew && normalized.enabled && normalized.models.isNotEmpty()) {
-            chooseModel(directModelKey(normalized.id, normalized.models.first()))
-        } else if (selectedModel.isBlank() && normalized.enabled && normalized.models.isNotEmpty()) {
-            chooseModel(directModelKey(normalized.id, normalized.models.first()))
         }
         tick()
     }
@@ -926,21 +1032,12 @@ fun archivedConversations(): List<Conversation> =
         tick()
     }
 
-    private fun chooseFallbackModel() {
-        val options = availableModelOptions()
-        val preferred = config.defaultModel.takeIf { it != selectedModel && options.any { o -> o.key == it } }
-        val next = preferred ?: options.firstOrNull()?.key ?: ""
-        selectedModel = next
-        if (config.defaultModel != next) {
-            config = config.copy(defaultModel = next)
-            configStore.save(config)
-        }
-        tick()
-    }
+    private fun chooseFallbackModel() = chooseModel("")
 
     /** 远程网关健康检查 + 拉取模型列表；网络请求在后台线程执行，不阻塞界面。 */
     fun refreshGateway() {
         gatewayRefreshJob?.cancel()
+        mediaRefreshJob?.cancel()
         val settings = config.settings
         val url = settings.gatewayUrl
         val token = settings.gatewayToken
@@ -949,48 +1046,29 @@ fun archivedConversations(): List<Conversation> =
         gatewayError = null
         gatewayRefreshJob = scope.launch {
             try {
-                val result = withContext(Dispatchers.Default) {
-                    val h = remoteGateway.health(url, token)
-                    if (h.isFailure) return@withContext Result.failure<RemoteGatewaySnapshot>(h.exceptionOrNull() ?: IllegalStateException("连接失败"))
-                    val m = remoteGateway.listModels(url, token)
-                    if (m.isFailure) return@withContext Result.failure<RemoteGatewaySnapshot>(m.exceptionOrNull() ?: IllegalStateException("获取模型失败"))
-                    val media = remoteGateway.mediaModels(url, token).getOrNull()
-                    Result.success(RemoteGatewaySnapshot(h.getOrThrow(), m.getOrThrow().models, media))
+                val (health, models) = coroutineScope {
+                    val catalogRequest = async { remoteGateway.listModels(url, token) }
+                    val status = remoteGateway.health(url, token).getOrThrow()
+                    check(status.ok) { status.error ?: "服务端健康检查失败" }
+                    status to catalogRequest.await().getOrThrow()
                 }
-                result.onSuccess { snapshot ->
-                    val health = snapshot.health
-                    val models = snapshot.models
-                    gatewayHealth = health
-                    remoteModels = models
-                    if (snapshot.media != null) {
-                        applyMediaCatalog(snapshot.media)
-                    } else {
-                        mediaModels = emptyList()
-                        defaultImageModel = ""
-                        defaultVideoModel = ""
-                    }
-                    gatewayState = GatewayConnectionState.ONLINE
-                    gatewayError = null
-                    val ids = models.map { it.id }
-                    val selectedDirectValid = parseDirectModelKey(selectedModel)?.let { (pid, mid) ->
-                        config.directProviders.any { it.enabled && it.id == pid && mid in it.models }
-                    } == true
-                    if (ids.isNotEmpty() && !selectedDirectValid && (selectedModel.isBlank() || selectedModel !in ids)) {
-                        val next = config.defaultModel.takeIf { it in ids } ?: ids.first()
-                        selectedModel = next
-                    }
-                    maybeIndexRecentConversations()
-                }.onFailure { t ->
-                    gatewayState = GatewayConnectionState.OFFLINE
-                    gatewayError = t.message ?: "连接失败"
-                }
+                if (url != config.settings.gatewayUrl || token != config.settings.gatewayToken) return@launch
+                catalog = ClientModelCatalog(models)
+                selectedModel = catalog.selection(config)
+                gatewayHealth = health
+                gatewayError = null
+                gatewayState = GatewayConnectionState.ONLINE
+                if (notice == GATEWAY_NOT_SENT) notice = null
+                refreshMediaModels()
+                maybeIndexRecentConversations()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 gatewayState = GatewayConnectionState.OFFLINE
+                gatewayHealth = null
                 gatewayError = t.message ?: "连接失败"
             } finally {
-                gatewayRefreshing = false
+                if (kotlin.coroutines.coroutineContext[Job]?.isActive == true) gatewayRefreshing = false
                 ticker++
             }
         }
@@ -1007,8 +1085,8 @@ fun archivedConversations(): List<Conversation> =
     /** 保存远程网关地址与访问令牌并立即重连。 */
     fun saveGatewayConnection(url: String, token: String) {
         val cleanUrl = url.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
-        updateSettings(config.settings.copy(gatewayUrl = cleanUrl, gatewayToken = token.trim()))
-        refreshGateway()
+        val next = config.settings.copy(gatewayUrl = cleanUrl, gatewayToken = token.trim())
+        if (config.settings == next) refreshGateway() else updateSettings(next)
     }
 
     /** 读取网关的 auto_route.json 配置。 */
@@ -1063,47 +1141,6 @@ fun archivedConversations(): List<Conversation> =
         autoRouteMessageOk = null
     }
 
-    fun saveProvider(provider: ProviderConfig) {
-        val list = config.providers.toMutableList()
-        val idx = list.indexOfFirst { it.id == provider.id }
-        if (idx >= 0) list[idx] = provider else list.add(provider)
-        updateConfig(config.copy(providers = list))
-    }
-
-    fun deleteProvider(id: String) {
-        updateConfig(config.copy(providers = config.providers.filterNot { it.id == id }))
-        catalog.clearProvider(id)
-    }
-
-    /** 生成上游配置备份 JSON（仅渠道、密钥池、模型列表与默认模型）。 */
-    fun exportUpstreamBackup(): String = UpstreamBackupCodec.encode(config, nowMillis())
-
-    /** 解析并导入上游配置备份，支持合并或覆盖；失败时配置保持不变。 */
-    fun importUpstreamBackup(text: String, mode: UpstreamImportMode): Result<UpstreamImportSummary> {
-        val backup = UpstreamBackupCodec.decode(text).getOrElse { return Result.failure(it) }
-        return try {
-            val result = UpstreamBackupCodec.apply(config, backup, mode)
-            updateConfig(result.config)
-            // 备份中涉及的渠道模型缓存已过时，清掉缓存并以配置里的模型列表为准
-            result.summary.providerIds.forEach { catalog.clearProvider(it) }
-            val validModels = result.config.providers.filter { it.enabled }.flatMap { it.models }.distinct()
-            if (selectedModel !in validModels) {
-                selectedModel = result.config.defaultModel.takeIf { it in validModels }
-                    ?: validModels.firstOrNull()
-                    ?: ""
-            }
-            tick()
-            val s = result.summary
-            notice = when (mode) {
-                UpstreamImportMode.MERGE -> "已合并导入 ${s.total} 个上游（新增 ${s.added}，更新 ${s.updated}），共 ${s.keyCount} 个密钥"
-                UpstreamImportMode.REPLACE -> "已覆盖导入 ${s.total} 个上游，共 ${s.keyCount} 个密钥"
-            }
-            Result.success(s)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
     fun tick() {
         ticker++
     }
@@ -1115,18 +1152,37 @@ fun archivedConversations(): List<Conversation> =
     fun activeConversation(): Conversation =
         store.conversations.firstOrNull { it.id == store.activeId }
             ?: store.conversations.firstOrNull()
-            ?: Conversation(model = selectedModel, workspaceId = activeWorkspaceId())
+            ?: emptyConversation(activeWorkspaceId(), selectedModel)
 
-    fun newConversation(workspaceId: String = activeWorkspaceId()) {
-        if (generatingMessageId != null) stopGeneration()
-        notice = null
-        val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
+    private fun emptyConversation(workspaceId: String, model: String): Conversation {
+        if (!workspaceMode) return Conversation(model = model)
         val agent = activeAgent()
-        val c = Conversation(
-            model = agent.model.ifBlank { selectedModel },
-            workspaceId = targetWorkspaceId,
+        return Conversation(
+            model = chatModel(agent.takeIf { config.settings.agentEnabled }, model),
+            workspaceId = workspaceId,
             agentId = agent.id,
         )
+    }
+
+    internal fun forkConversation(messageId: String) {
+        if (!workspaceMode) return
+        val branch = activeConversation().branchAt(messageId)
+        if (branch == null) {
+            notice = "请选择一条已完成的提问或回复"
+            return
+        }
+        val updated = store.copy(conversations = listOf(branch) + store.conversations, activeId = branch.id)
+        conversationStore.save(updated).onSuccess {
+            store = updated
+            notice = "已从所选消息创建分支，原对话已保留"
+        }.onFailure { notice = it.message ?: "无法保存对话分支" }
+    }
+
+    fun newConversation(workspaceId: String = activeWorkspaceId()) {
+        notice = null
+        val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
+        val c = emptyConversation(targetWorkspaceId, selectedModel)
+        syncActiveWorkspaceWithConversation(c)
         store = store.copy(conversations = listOf(c) + store.conversations, activeId = c.id)
         conversationStore.save(store)
     }
@@ -1140,10 +1196,10 @@ fun archivedConversations(): List<Conversation> =
         var nextActive = store.activeId
         var list = store.conversations.map { if (it.id == id) updated else it }
         if (archived && store.activeId == id) {
-            val wsId = workspaceFor(conv).id
-            val next = list.firstOrNull { !it.archived && workspaceFor(it).id == wsId }
+            val wsId = if (workspaceMode) workspaceFor(conv).id else ""
+            val next = list.firstOrNull { !it.archived && (!workspaceMode || workspaceFor(it).id == wsId) }
                 ?: list.firstOrNull { !it.archived }
-                ?: Conversation(model = selectedModel, workspaceId = wsId, agentId = activeAgent().id)
+                ?: emptyConversation(wsId, selectedModel)
             if (list.none { it.id == next.id }) list = listOf(next) + list
             nextActive = next.id
         } else if (!archived && store.activeId == id) {
@@ -1157,7 +1213,6 @@ fun archivedConversations(): List<Conversation> =
     fun selectConversation(id: String) {
         val conv = store.conversations.firstOrNull { it.id == id } ?: return
         if (id == store.activeId) return
-        if (generatingMessageId != null) stopGeneration()
         notice = null
         syncActiveWorkspaceWithConversation(conv)
         store = store.copy(activeId = id)
@@ -1166,18 +1221,20 @@ fun archivedConversations(): List<Conversation> =
 
     fun deleteConversation(id: String) {
         val activeDeleted = store.activeId == id
-        if (activeDeleted && generatingMessageId != null) stopGeneration()
+        if (generatingConversationId == id) stopGeneration()
+        drafts.remove(id)
+        clearQueuedMessages(id)
         val deleted = store.conversations.firstOrNull { it.id == id }
-        val fallbackWorkspaceId = deleted?.let { workspaceFor(it).id } ?: activeWorkspaceId()
+        val fallbackWorkspaceId = if (workspaceMode) deleted?.let { workspaceFor(it).id } ?: activeWorkspaceId() else ""
         val remaining = store.conversations.filterNot { it.id == id }.let {
             if (it.isEmpty()) {
-                listOf(Conversation(model = selectedModel, workspaceId = fallbackWorkspaceId, agentId = activeAgent().id))
+                listOf(emptyConversation(fallbackWorkspaceId, selectedModel))
             } else {
                 it
             }
         }
         val nextActive = if (activeDeleted) {
-            remaining.firstOrNull { !it.archived && workspaceFor(it).id == fallbackWorkspaceId }?.id
+            remaining.firstOrNull { !it.archived && (!workspaceMode || workspaceFor(it).id == fallbackWorkspaceId) }?.id
                 ?: remaining.firstOrNull { !it.archived }?.id
                 ?: remaining.first().id
         } else store.activeId
@@ -1300,7 +1357,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     private fun scheduleMemoryIndex(convIds: Collection<String>) {
-        if (convIds.isEmpty()) return
+        if (!config.settings.semanticMemoryEnabled || convIds.isEmpty()) return
         ensureMemoryLoaded()
         pendingMemoryIndexConvIds.addAll(convIds)
         if (memoryIndexJob?.isActive == true) return
@@ -1310,7 +1367,7 @@ fun archivedConversations(): List<Conversation> =
     private fun scheduleMemoryIndex(convId: String) = scheduleMemoryIndex(listOf(convId))
 
     private fun maybeIndexRecentConversations() {
-        if (initialMemoryScanStarted || gatewayState != GatewayConnectionState.ONLINE) return
+        if (!config.settings.semanticMemoryEnabled || initialMemoryScanStarted || gatewayState != GatewayConnectionState.ONLINE) return
         initialMemoryScanStarted = true
         val recent = store.conversations.sortedByDescending { it.updatedAt }.take(20)
         scheduleMemoryIndex(recent.map { it.id })
@@ -1318,6 +1375,10 @@ fun archivedConversations(): List<Conversation> =
 
     /** 重建本地语义索引：按最近更新时间重新索引最多 40 个对话；内容未变的消息会复用已有向量。 */
     fun rebuildSemanticIndex() {
+        if (!config.settings.semanticMemoryEnabled) {
+            notice = "请先开启语义记忆"
+            return
+        }
         ensureMemoryLoaded()
         pruneDeletedMemory()
         initialMemoryScanStarted = true
@@ -1433,7 +1494,9 @@ fun archivedConversations(): List<Conversation> =
         val q = query.trim()
         if (q.length < 2 || gatewayState == GatewayConnectionState.OFFLINE) return ""
         ensureMemoryLoaded()
-        val candidates = memoryEntries.filter { it.conversationId != currentConvId && it.vector.isNotBlank() }
+        val workspace = store.conversations.firstOrNull { it.id == currentConvId }?.let { workspaceFor(it) } ?: return ""
+        val allowed = store.conversations.filter { it.id != currentConvId && workspaceFor(it).id == workspace.id }.map { it.id }.toSet()
+        val candidates = memoryEntries.filter { it.conversationId in allowed && it.vector.isNotBlank() }
         if (candidates.isEmpty()) return ""
         val queryVec = embedQuery(q) ?: return ""
         val hits = SemanticIndex.rank(
@@ -1598,7 +1661,41 @@ fun archivedConversations(): List<Conversation> =
         if (!changed) return
         val newConv = conv.copy(messages = msgs, updatedAt = nowMillis())
         store = store.copy(conversations = store.conversations.map { if (it.id == convId) newConv else it })
-        if (persist) conversationStore.save(store)
+        if (persist) conversationStore.save(store).onFailure { notice = "会话未能保存。${it.message.orEmpty()}" }
+    }
+
+    private suspend fun prepareReferences(
+        text: String,
+        conversationId: String,
+        userId: String,
+        searchEnabled: Boolean,
+        original: ChatMessage?,
+        attachments: List<PastedAttachment>,
+    ) = coroutineScope {
+        generationStatus = "准备上下文"
+        val search = async {
+            if (!searchEnabled) "" else withTimeoutOrNull(8_000) {
+                buildWebSearchContext(text)
+            } ?: run {
+                notice = "联网搜索超时，本轮将使用现有上下文回答"
+                ""
+            }
+        }
+        val memory = withTimeoutOrNull(2_500) { buildMemoryContext(text, conversationId) }.orEmpty()
+        val extra = original?.attachmentReference ?: if (attachments.none {
+            it.kind == "text" && it.textContent.length > ATTACHMENT_INLINE_LIMIT_CHARS
+        }) "" else {
+            generationStatus = "检索长附件"
+            withTimeoutOrNull(12_000) { buildSemanticAttachmentContext(text, attachments) } ?: run {
+                notice = "长附件检索超时，本轮仅使用已附加的文本片段"
+                ""
+            }
+        }
+        if (extra.isNotEmpty() && original == null) {
+            updateMessage(conversationId, userId, persist = true) { it.copy(attachmentReference = extra) }
+        }
+        if (!search.isCompleted) generationStatus = "正在联网搜索"
+        Triple(memory, extra, search.await())
     }
 
     /** 使用免费 Bing RSS 检索，返回可注入系统提示词的上下文；失败时提示但不阻断对话。 */
@@ -1623,38 +1720,92 @@ fun archivedConversations(): List<Conversation> =
         return cfg.copy(settings = cfg.settings.copy(systemPrompt = merged))
     }
 
+    private fun admitConversation(updated: Conversation, activate: Boolean): Boolean {
+        val next = store.copy(
+            conversations = store.conversations.map { if (it.id == updated.id) updated else it },
+            activeId = if (activate) updated.id else store.activeId,
+        )
+        conversationStore.save(next).onFailure {
+            notice = "会话保存失败，尚未发送。${it.message.orEmpty()}"
+            return false
+        }
+        if (notice == GATEWAY_NOT_SENT && next.activeId == updated.id) notice = null
+        if (notice != null && next.activeId == updated.id) {
+            val previous = store.conversations.firstOrNull { it.id == updated.id }
+            if (notice == previous?.currentRun()?.error || notice == previous?.messages?.lastOrNull()?.error) notice = null
+        }
+        store = next
+        return true
+    }
+
+    private fun queuedTarget(conv: Conversation, media: String = ""): QueueTarget {
+        val agent = if (media.isEmpty()) chatAgent(conv) else null
+        val key = if (media.isEmpty()) chatModel(agent)
+            else effectiveMediaModel(media)?.id.orEmpty()
+        val providerId = if (media.isEmpty()) parseDirectModelKey(key)?.first else null
+        val url = if (providerId == null) config.settings.gatewayUrl
+            else config.directProviders.firstOrNull { it.id == providerId }?.baseUrl.orEmpty()
+        return QueueTarget(
+            model = key, endpoint = url,
+            workspace = if (agent != null) workspaceFor(conv) else null,
+            agentId = agent?.id.orEmpty(),
+            access = config.settings.agentAccessMode.takeIf { agent != null },
+            exemptTools = if (agent != null && config.settings.agentAccessMode == AgentAccessMode.ASK)
+                (config.settings.alwaysAllowTools + conv.approvedTools).toSet() else emptySet(),
+        )
+    }
+
     fun sendMessage(
         raw: String,
         pastedAttachments: List<PastedAttachment> = emptyList(),
         targetConversationId: String? = null,
         activate: Boolean = true,
-    ) {
+    ): SendResult = startMessage(raw, pastedAttachments, targetConversationId, activate)
+
+    private fun startMessage(
+        raw: String,
+        pastedAttachments: List<PastedAttachment> = emptyList(),
+        targetConversationId: String? = null,
+        activate: Boolean = true,
+        original: ChatMessage? = null,
+        resume: TaskRun? = null,
+    ): SendResult {
         val text = raw.trim()
-        val attachments = pastedAttachments.map { it.toChatAttachment() }
-        if (text.isEmpty() && attachments.isEmpty()) return
-        val desktopUi = isDesktopPlatform
+        val attachments = original?.attachments ?: pastedAttachments.map { it.toChatAttachment() }
+        if (text.isEmpty() && attachments.isEmpty()) return SendResult.REJECTED
+        val desktopUi = workspaceMode
         val baseCfg = config
         val conv = if (targetConversationId != null) {
-            store.conversations.firstOrNull { it.id == targetConversationId } ?: return
+            store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
         } else activeConversation()
+        if (!desktopUi && (attachments.any { it.kind != "image" && it.kind != "text" } ||
+                pastedAttachments.any { it.kind == "text" && it.textContent.isBlank() })) {
+            notice = "无法读取这个附件。请选择图片或能提取文字的文档。"
+            return SendResult.REJECTED
+        }
+        if (attachments.any { (it.kind == "image" && it.imageBase64.isBlank()) ||
+                (it.kind == "file" && (it.path.isBlank() || !fileExists(it.path))) ||
+                (it.kind == "text" && original != null && original.attachmentContext.isBlank()) }) {
+            notice = "附件内容缺失，请重新选择附件后发送。"
+            return SendResult.REJECTED
+        }
         // 生成中不丢弃输入：进入该对话的排队列表，当前轮结束后自动顺序发送
         if (generatingConversationId != null) {
+            if (original != null) return SendResult.REJECTED
             if (queuedMessages.size >= 20) {
                 notice = "排队消息已达上限（20 条），请等待当前回复完成"
-                return
+                return SendResult.REJECTED
             }
             queuedMessages = queuedMessages + QueuedOutgoingMessage(
-                conversationId = conv.id,
-                text = text,
-                attachments = pastedAttachments,
+                conversationId = conv.id, text = text, attachments = pastedAttachments, target = queuedTarget(conv),
             )
-            return
+            return SendResult.QUEUED
         }
-        val agent = agentForConversation(conv)
+        val agent = chatAgent(conv)
         // 桌面端：智能体提示词优先，其后追加用户自定义系统提示词；
         // 移动端为豆包式纯对话：明确声明无 Agent/工具能力，避免旧会话历史诱导模型自称具备本地工具。
         var mergedPrompt = if (desktopUi) {
-            listOf(agent.systemPrompt.trim(), baseCfg.settings.systemPrompt.trim())
+            listOf(agent?.systemPrompt.orEmpty().trim(), baseCfg.settings.systemPrompt.trim())
                 .filter { it.isNotEmpty() }.joinToString("\n\n")
         } else {
             listOf(
@@ -1662,7 +1813,7 @@ fun archivedConversations(): List<Conversation> =
                 baseCfg.settings.systemPrompt.trim(),
             ).filter { it.isNotEmpty() }.joinToString("\n\n")
         }
-        var modelKey = if (desktopUi) agent.model.trim().ifBlank { selectedModel.trim() } else selectedModel.trim()
+        var modelKey = chatModel(agent)
         // 外部插件可完整改写发送前的系统提示词与模型选择
         runCatching {
             val hookPayload = buildJsonObject {
@@ -1680,12 +1831,12 @@ fun archivedConversations(): List<Conversation> =
         }
         val cfg = baseCfg.copy(settings = baseCfg.settings.copy(systemPrompt = mergedPrompt))
         if (modelKey.isEmpty()) {
-            notice = if (availableModelOptions().isEmpty()) {
-                "暂无可用模型：请先在「设置 → 模型」连接网关，或添加第三方 API"
-            } else {
-                "请先选择模型"
+            notice = when {
+                gatewayState != GatewayConnectionState.ONLINE -> GATEWAY_NOT_SENT
+                availableModelOptions().isEmpty() -> "暂无可用模型，请在设置中检查模型服务"
+                else -> "请先选择模型"
             }
-            return
+            return SendResult.REJECTED
         }
         val directPair = parseDirectModelKey(modelKey)
         val backend: ChatBackend
@@ -1695,38 +1846,42 @@ fun archivedConversations(): List<Conversation> =
             val provider = baseCfg.directProviders.firstOrNull { it.id == directPair.first && it.enabled }
             if (provider == null) {
                 notice = "所选第三方模型服务已删除或停用，请重新选择模型"
-                return
+                return SendResult.REJECTED
             }
             val providerName = provider.name.trim().ifBlank { "第三方服务" }
             if (provider.models.isNotEmpty() && directPair.second !in provider.models) {
                 notice = "模型 ${directPair.second} 已不在「$providerName」的模型列表中，请重新选择"
-                return
+                return SendResult.REJECTED
             }
             if (provider.baseUrl.isBlank() || (provider.protocol != ProtocolType.OLLAMA && provider.apiKey.isBlank())) {
                 notice = "「$providerName」配置不完整：请到「设置 → 模型」填写 Base URL 与 API Key"
-                return
+                return SendResult.REJECTED
             }
             backend = directApiBackend
             displayModel = "$providerName / ${directPair.second}"
         } else {
             if (gatewayState == GatewayConnectionState.OFFLINE) {
-                notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」配置服务端地址，或在「设置 → 模型」添加第三方 API"}"
-                return
+                notice = GATEWAY_NOT_SENT
+                return SendResult.REJECTED
             }
-            val available = availableModelOptions().map { it.key }
+            val available = remoteModels.map { it.id }
             val aliasMap = remoteModels.associate { it.id to it.aliases }
             val validation = ModelValidator.validate(modelKey, available, aliasMap)
             if (!validation.valid) {
                 notice = validation.message
-                return
+                return SendResult.REJECTED
             }
             val resolved = validation.exactId ?: modelKey
             resolvedGatewayModel = resolved
-            backend = remoteGateway
+            backend = if (catalog.serviceDefaults) builtInModels else remoteGateway
             displayModel = resolved
         }
         val model = resolvedGatewayModel ?: modelKey
         val modelMeta = modelInfo(model)
+        if (modelMeta?.vision == false && attachments.any { it.kind == "image" }) {
+            notice = "当前模型不支持看图，请选择支持图片的模型。"
+            return SendResult.REJECTED
+        }
         // 最大输出默认使用当前模型元数据支持的最大值；上游未公布时保持 null，由上游决定
         val modelMetaMaxOutput = modelMeta?.maxOutputTokens?.takeIf { it > 0 }
         val modelGeneration = cfg.settings.generationFor(model)
@@ -1738,73 +1893,107 @@ fun archivedConversations(): List<Conversation> =
             ?: 0
         val initialInputTokens = ContextWindow.initialInputTokenBudget(effectiveContextTokens, modelMetaMaxOutput)
 
-        val attachmentContext = buildAttachmentContext(pastedAttachments)
-        val userMsg = ChatMessage(
-            role = Role.USER,
-            content = text,
-            attachments = attachments,
-            attachmentContext = attachmentContext,
+        val attachmentContext = original?.attachmentContext ?: buildAttachmentContext(
+            if (desktopUi) pastedAttachments else pastedAttachments.map { it.copy(path = "") },
         )
+        val runId = resume?.id ?: newId("run")
+        val userMsg = if (resume != null) requireNotNull(original) else ChatMessage(
+            role = Role.USER, content = text, attachments = attachments, attachmentContext = attachmentContext,
+            attachmentReference = original?.attachmentReference.orEmpty(), runId = runId,
+        )
+        val inputMessages = if (resume != null) conv.messages else conv.messages + userMsg
+        val modelHistory = when {
+            resume != null -> conv.messages
+            original != null -> conv.messages.takeWhile { it.id != original.id } + userMsg
+            else -> inputMessages
+        }
         val isFirstUser = conv.messages.none { it.role == Role.USER }
         val titleSource = text.ifBlank { attachments.firstOrNull()?.name ?: "新对话" }
         val title = if (isFirstUser) titleSource.replace("\n", " ").take(24) else conv.title
         val toolRegistry = pluginManager.toolRegistry
         val accessMode = cfg.settings.agentAccessMode
         // 移动端定位为豆包式纯对话客户端：不提供 Agent 工具循环、MCP/Skill、工作区与本地命令能力
-        val allAgentTools = if (desktopUi && cfg.settings.agentEnabled) toolRegistry?.list().orEmpty() else emptyList()
+        val allAgentTools = if (agent != null) toolRegistry?.list().orEmpty() else emptyList()
         // 只读权限模式：只向模型提供只读工具
         val agentTools = if (accessMode == AgentAccessMode.READ_ONLY) allAgentTools.filter { it.readOnly } else allAgentTools
-        val useAgent = desktopUi && agentTools.isNotEmpty()
+        val useAgent = agent != null && agentTools.isNotEmpty()
+        if (useAgent && modelMeta?.tools == false) {
+            notice = "当前模型不支持工具调用。请选择支持工具的模型，或关闭智能体后聊天。"
+            return SendResult.REJECTED
+        }
 
-        // 供模型使用的历史：去掉空白占位助手消息，并补全上次中断遗留的未完成工具调用，保证历史完整
-        val history = ContextWindow.trimToTokenBudget(
-            sanitizeHistoryForModel(
-                (conv.messages + userMsg).filterNot {
-                    it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
-                }
-            ),
-            initialInputTokens,
-        )
-
+        if (resume != null && (!useAgent || resume.model != model || resume.agentId != agent.id)) {
+            notice = "请恢复原任务的模型和智能体后继续。"
+            return SendResult.REJECTED
+        }
         if (useAgent) {
-            val updated = conv.copy(messages = conv.messages + userMsg, updatedAt = nowMillis(), model = model, title = title, agentId = agent.id)
-            store = store.copy(
-                conversations = store.conversations.map { if (it.id == conv.id) updated else it },
-                activeId = if (activate) conv.id else store.activeId,
+            val history = sanitizeHistoryForModel(modelHistory.filterNot {
+                it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
+            })
+            val runWorkspaceDir = workspaceFor(conv).path.trim().ifBlank { effectiveWorkspaceDir() }
+            generationStartedAtMs = nowMillis()
+            val task = (resume ?: TaskRun(
+                id = runId, goalId = userMsg.id, workspaceId = workspaceFor(conv).id,
+                workspaceDir = runWorkspaceDir, model = model, accessMode = accessMode.name, agentId = agent.id,
+            )).let { it.copy(
+                stage = TaskStage.PREPARING, error = null, activeCallId = "", preview = null,
+                events = it.events + TaskEvent(
+                    generationStartedAtMs, TaskStage.PREPARING, messageId = userMsg.id,
+                    approval = if (resume?.stage == TaskStage.REVIEW) "REVIEWED" else "",
+                ),
+            ) }
+            val updated = conv.copy(
+                messages = inputMessages, updatedAt = nowMillis(), model = model, title = title, agentId = agent.id,
+                runs = conv.runs.filterNot { it.id == runId } + task, plan = task.plan,
             )
-            conversationStore.save(store)
+            if (!admitConversation(updated, activate)) {
+                generationStartedAtMs = 0L
+                return SendResult.REJECTED
+            }
             generatingConversationId = updated.id
-            chatJob = scope.launch {
-                val session = ChatAgentSession(updated.id)
+            chatJob = scope.launch(streamProgress, start = CoroutineStart.UNDISPATCHED) {
+                // 任务启动时绑定所属工作区：用户切到其他工作区浏览时，后台任务仍读写原工作区。
+                val previousRunRoot = AgentWorkspace.runRoot
+                AgentWorkspace.runRoot = runWorkspaceDir
+                val session = ChatAgentSession(updated.id, task)
                 activeAgentSession = session
                 guidanceAvailable = true
                 try {
-                    val searchContext = if (cfg.settings.webSearchEnabled) buildWebSearchContext(text) else ""
-                    val memoryContext = buildMemoryContext(text, updated.id)
-                    val attachmentExtra = buildSemanticAttachmentContext(text, pastedAttachments)
-                    // 搜索/记忆/附件只作为「参考资料」传给 Agent，不混入系统提示词，避免被当成指令或挤压核心规则
-                    val referenceContext = listOf(memoryContext, attachmentExtra, searchContext)
+                    yield()
+                    val (memoryContext, attachmentExtra, searchContext) = prepareReferences(
+                        text, updated.id, userMsg.id, cfg.settings.webSearchEnabled, original, pastedAttachments,
+                    )
+                    val recoveryContext = if (resume == null) "" else buildString {
+                        appendLine("从任务检查点继续，保留原目标和所有补充要求。先核对已有工具回执，勿重复执行已产生副作用的操作。")
+                        resume.plan.forEach { appendLine("${it.status.label} ${it.title}") }
+                        resume.error?.let { appendLine("中断时的状态 $it") }
+                    }
+                    val referenceContext = listOf(memoryContext, attachmentExtra, searchContext, recoveryContext)
                         .filter { it.isNotBlank() }
                         .joinToString("\n\n")
-                    // Agent 专用解码与思考策略：默认低温、自动思考档位取中等；用户显式配置不覆盖
-                    val agentSettings = AgentModelPolicy.applyForAgent(cfg.settings, model, modelMeta)
-                    val runCfg = cfg.copy(settings = agentSettings)
-                    val runtime = AgentRuntime(backend, toolRegistry!!, contextTokens = effectiveContextTokens)
-                    val skills = if (isDesktopPlatform) {
-                        SkillCatalog.discover(effectiveWorkspaceDir(), cfg.settings.skillsDir)
-                    } else emptyList()
+                    val runCfg = if (backend === builtInModels) cfg else cfg.copy(
+                        settings = AgentModelPolicy.applyForAgent(cfg.settings, model, modelMeta),
+                    )
+                    val runtime = AgentRuntime(
+                        backend, toolRegistry!!, maxSteps = (AgentRuntime.MAX_STEPS - task.steps).coerceAtLeast(0),
+                        contextTokens = effectiveContextTokens,
+                    )
+                    val skills = withContext(Dispatchers.Default) {
+                        SkillCatalog.discover(runWorkspaceDir, cfg.settings.skillsDir)
+                    }
                     val run = runtime.run(
                         runCfg, model, history, agentTools, session, skills, accessMode, displayModel,
                         maxOutputTokens = modelMetaMaxOutput,
                         referenceContext = referenceContext,
                     )
-                    if (!run.success && run.error != null) notice = run.error
+                    if (run.success) session.finish()
+                    else finalizeStopped(updated.id, TaskStage.FAILED, run.error ?: "任务未完成")
                 } catch (ce: CancellationException) {
-                    finalizeStopped(updated.id)
+                    finalizeStopped(updated.id, TaskStage.CANCELLED, "已停止生成")
                 } catch (t: Throwable) {
-                    notice = t.message ?: "Agent 运行出错"
-                    finalizeStopped(updated.id)
+                    finalizeStopped(updated.id, TaskStage.INTERRUPTED, t.message ?: "Agent 运行出错")
                 } finally {
+                    AgentWorkspace.runRoot = previousRunRoot
                     pendingApproval = null
                     activeTools = emptyList()
                     if (activeAgentSession === session) {
@@ -1813,67 +2002,78 @@ fun archivedConversations(): List<Conversation> =
                     }
                     generatingMessageId = null
                     generatingConversationId = null
-                    conversationStore.save(store)
+                    generationStartedAtMs = 0L
+                    generationStatus = ""
+                    stopping = false
                     scheduleMemoryIndex(updated.id)
+                    if (store.activeId != updated.id && notice == null) {
+                        val title = store.conversations.firstOrNull { it.id == updated.id }?.title ?: updated.title
+                        notice = "后台任务已结束：$title"
+                    }
                     dispatchNextQueuedMessage()
                 }
             }
-            return
+            return SendResult.ACCEPTED
         }
 
-        val assistantMsg = ChatMessage(role = Role.ASSISTANT, content = "", model = displayModel)
-        // 移动端纯对话不延续旧的 Agent/工具调用上下文：丢掉 TOOL 与旧版 Agent 自称、伪工具标签回复
-        val plainHistory = if (desktopUi) {
-            conv.messages
-        } else {
-            MobileChatPolicy.cleanHistory(conv.messages)
-        }
+        val startedAt = nowMillis()
+        val assistantMsg = ChatMessage(
+            role = Role.ASSISTANT, content = "", model = displayModel,
+            generationStartedAtMs = startedAt, runId = runId,
+        )
+        val plainHistory = if (desktopUi) sanitizeHistoryForModel(modelHistory) else MobileChatPolicy.cleanHistory(modelHistory)
         val placeholderHistory = ContextWindow.trimToTokenBudget(
-            (plainHistory + userMsg).filterNot {
+            plainHistory.filterNot {
                 it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
             },
             initialInputTokens,
         )
         val updated = conv.copy(
             title = title,
-            messages = conv.messages + userMsg + assistantMsg,
+            messages = inputMessages + assistantMsg, plan = emptyList(),
             updatedAt = nowMillis(),
             model = model,
-            agentId = if (desktopUi) agent.id else conv.agentId,
+            agentId = agent?.id ?: conv.agentId,
         )
-        store = store.copy(
-            conversations = store.conversations.map { if (it.id == conv.id) updated else it },
-            activeId = if (activate) conv.id else store.activeId,
-        )
-        conversationStore.save(store)
+        if (!admitConversation(updated, activate)) return SendResult.REJECTED
+        generationStartedAtMs = startedAt
         generatingConversationId = updated.id
         generatingMessageId = assistantMsg.id
 
-        chatJob = scope.launch {
+        chatJob = scope.launch(streamProgress, start = CoroutineStart.UNDISPATCHED) {
             try {
-                val searchContext = if (cfg.settings.webSearchEnabled) buildWebSearchContext(text) else ""
-                val memoryContext = buildMemoryContext(text, updated.id)
-                val attachmentExtra = buildSemanticAttachmentContext(text, pastedAttachments)
+                yield()
+                val (memoryContext, attachmentExtra, searchContext) = prepareReferences(
+                    text, updated.id, userMsg.id, cfg.settings.webSearchEnabled, original, pastedAttachments,
+                )
                 val runCfg = appendSystemPrompt(
                     cfg,
                     listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
                 )
-                val result = backend.chat(
-                    config = runCfg,
-                    model = model,
-                    messages = placeholderHistory,
-                    systemPrompt = runCfg.settings.systemPrompt,
-                    maxOutputTokens = modelMetaMaxOutput,
-                    onDelta = { delta ->
-                        updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
-                            m.copy(
-                                content = m.content + delta.content,
-                                reasoning = m.reasoning + delta.reasoning,
-                                usage = delta.usage ?: m.usage,
-                            )
-                        }
-                    },
-                )
+                generationStatus = "等待模型首段"
+                val updates = StreamingReply { content, reasoning, usage ->
+                    updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
+                        val elapsed = (nowMillis() - startedAt).coerceAtLeast(0L)
+                        m.copy(
+                            content = content, reasoning = reasoning, usage = usage ?: m.usage,
+                            firstDeltaMs = m.firstDeltaMs ?: elapsed.takeIf { content.isNotEmpty() || reasoning.isNotEmpty() },
+                            generationDurationMs = elapsed,
+                        )
+                    }
+                }
+                val result = try {
+                    backend.chat(
+                        config = runCfg,
+                        model = model,
+                        messages = placeholderHistory,
+                        systemPrompt = runCfg.settings.systemPrompt,
+                        maxOutputTokens = modelMetaMaxOutput,
+                        onDelta = { updates.accept(it) },
+                    )
+                } finally {
+                    updates.flush()
+                }
+                if (!result.success && queuedMessages.isNotEmpty()) queuePaused = true
                 updateMessage(updated.id, assistantMsg.id, persist = true) { m ->
                     val rawContent = result.content.ifEmpty { m.content }
                     val finalContent = if (desktopUi) rawContent else {
@@ -1885,27 +2085,47 @@ fun archivedConversations(): List<Conversation> =
                         content = finalContent,
                         reasoning = result.reasoning.ifEmpty { m.reasoning },
                         usage = result.usage ?: m.usage,
-                        model = result.model.ifBlank { m.model },
-                        error = if (result.success) null else result.error,
+                        model = result.model.ifBlank { m.model }, requestId = result.requestId,
+                        attempts = result.attempts, attemptId = result.attemptId,
+                        error = if (result.success) null else result.error ?: "模型未返回完整回复",
+                        generationDurationMs = (nowMillis() - startedAt).coerceAtLeast(1L),
+                        generationStartedAtMs = 0L,
                     )
                 }
             } catch (ce: CancellationException) {
                 updateMessage(updated.id, assistantMsg.id, persist = true) { m ->
-                    m.copy(error = if (m.content.isBlank()) "已停止生成" else null)
+                    m.copy(
+                        error = "已停止生成",
+                        generationDurationMs = (nowMillis() - startedAt).coerceAtLeast(1L),
+                        generationStartedAtMs = 0L,
+                    )
                 }
             } catch (t: Throwable) {
+                if (queuedMessages.isNotEmpty()) queuePaused = true
                 updateMessage(updated.id, assistantMsg.id, persist = true) { m ->
-                    m.copy(error = t.message ?: "未知错误")
+                    m.copy(
+                        error = t.message ?: "未知错误",
+                        generationDurationMs = (nowMillis() - startedAt).coerceAtLeast(1L),
+                        generationStartedAtMs = 0L,
+                    )
                 }
             } finally {
                 if (generatingMessageId == assistantMsg.id) {
                     generatingMessageId = null
                     generatingConversationId = null
+                    generationStartedAtMs = 0L
+                    generationStatus = ""
+                    stopping = false
+                    if (store.activeId != updated.id && notice == null) {
+                        val title = store.conversations.firstOrNull { it.id == updated.id }?.title ?: updated.title
+                        notice = "后台任务已结束：$title"
+                    }
                 }
                 scheduleMemoryIndex(updated.id)
                 dispatchNextQueuedMessage()
             }
         }
+        return SendResult.ACCEPTED
     }
 
     /** 用户在当前回复生成过程中发送补充/纠正指令：桌面端 Agent 会在下一步模型调用前立即生效。 */
@@ -1921,32 +2141,30 @@ fun archivedConversations(): List<Conversation> =
         seconds: Int = 0,
         targetConversationId: String? = null,
         activate: Boolean = true,
-    ) {
+    ): SendResult {
         val text = raw.trim()
-        if (text.isEmpty()) return
-        val kind = if (mode == "video") "video" else if (mode == "image") "image" else return
+        if (text.isEmpty()) return SendResult.REJECTED
+        val kind = if (mode == "video") "video" else if (mode == "image") "image" else return SendResult.REJECTED
         val conv = if (targetConversationId != null) {
-            store.conversations.firstOrNull { it.id == targetConversationId } ?: return
+            store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
         } else activeConversation()
         if (generatingConversationId != null) {
             if (queuedMessages.size >= 20) {
                 notice = "排队消息已达上限（20 条），请等待当前回复完成"
-                return
+                return SendResult.REJECTED
             }
             queuedMessages = queuedMessages + QueuedOutgoingMessage(
-                conversationId = conv.id,
-                text = text,
-                mediaMode = kind,
-                mediaAspectRatio = aspectRatio,
-                mediaSize = size,
-                mediaSeconds = seconds,
+                conversationId = conv.id, text = text, target = queuedTarget(conv, kind), mediaMode = kind,
+                mediaAspectRatio = aspectRatio.ifBlank { if (kind == "video") videoAspectRatio() else imageAspectRatio() },
+                mediaSize = size.ifBlank { if (kind == "video") videoSize() else imageSize() },
+                mediaSeconds = if (kind == "video" && seconds == 0) videoSeconds() else seconds,
             )
             notice = "已加入排队，将在当前生成完成后开始"
-            return
+            return SendResult.QUEUED
         }
         if (gatewayState == GatewayConnectionState.OFFLINE) {
-            notice = "未连接网关：${gatewayError ?: "请到「设置 → 连接网关」检查服务端"}，暂时无法生成${if (kind == "image") "图片" else "视频"}"
-            return
+            notice = GATEWAY_NOT_SENT
+            return SendResult.REJECTED
         }
         val model = effectiveMediaModel(kind)
         if (model == null) {
@@ -1956,7 +2174,7 @@ fun archivedConversations(): List<Conversation> =
                 "网关暂未提供视频生成模型，请确认服务端已升级并配置 Agnes AI 渠道"
             }
             refreshMediaModels()
-            return
+            return SendResult.REJECTED
         }
         val effectiveRatio = when {
             kind == "image" -> aspectRatio.takeIf { it.isNotBlank() && (model.aspectRatios.isEmpty() || it in model.aspectRatios) } ?: imageAspectRatio()
@@ -1994,21 +2212,19 @@ fun archivedConversations(): List<Conversation> =
             title = title,
             messages = conv.messages + userMsg + assistantMsg,
             updatedAt = nowMillis(),
-            model = model.id,
+            model = model.id, plan = emptyList(),
         )
-        store = store.copy(
-            conversations = store.conversations.map { if (it.id == conv.id) updated else it },
-            activeId = if (activate) conv.id else store.activeId,
-        )
-        conversationStore.save(store)
+        if (!admitConversation(updated, activate)) return SendResult.REJECTED
         val convId = updated.id
         val msgId = assistantMsg.id
+        generationStartedAtMs = nowMillis()
         generatingConversationId = convId
         generatingMessageId = msgId
         activeVideoTaskId = null
         notice = null
-        chatJob = scope.launch {
+        chatJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
+                yield()
                 updateMessage(convId, msgId, persist = false) {
                     it.copy(mediaStatus = "in_progress", mediaProgress = 8, error = null)
                 }
@@ -2072,7 +2288,7 @@ fun archivedConversations(): List<Conversation> =
                     val created = withContext(Dispatchers.Default) { remoteGateway.createVideoTask(url, token, req) }
                         .getOrElse { error(it.message ?: "视频任务创建失败") }
                     activeVideoTaskId = created.id
-                    updateMessage(convId, msgId, persist = false) {
+                    if (created.status in setOf("queued", "in_progress")) updateMessage(convId, msgId, persist = false) {
                         it.copy(mediaStatus = created.status, mediaProgress = created.progress.coerceAtLeast(5), error = null)
                     }
                     var task = created
@@ -2087,6 +2303,7 @@ fun archivedConversations(): List<Conversation> =
                         }
                         transientFailures = 0
                         task = polled.getOrThrow()
+                        if (task.status != "queued" && task.status != "in_progress") break
                         updateMessage(convId, msgId, persist = false) {
                             it.copy(
                                 mediaStatus = task.status,
@@ -2152,12 +2369,21 @@ fun archivedConversations(): List<Conversation> =
             } finally {
                 activeVideoTaskId = null
                 if (generatingMessageId == msgId) generatingMessageId = null
-                if (generatingConversationId == convId) generatingConversationId = null
-                conversationStore.save(store)
+                if (generatingConversationId == convId) {
+                    generatingConversationId = null
+                    generationStartedAtMs = 0L
+                    generationStatus = ""
+                    stopping = false
+                    if (store.activeId != convId && notice == null) {
+                        val title = store.conversations.firstOrNull { it.id == convId }?.title ?: updated.title
+                        notice = "后台任务已结束：$title"
+                    }
+                }
                 scheduleMemoryIndex(convId)
                 dispatchNextQueuedMessage()
             }
         }
+        return SendResult.ACCEPTED
     }
 
     /** 生成媒体缓存文件名：同一结果重复打开 / 保存时复用同一个缓存文件。 */
@@ -2233,35 +2459,50 @@ fun archivedConversations(): List<Conversation> =
         }
     }
 
-    fun sendGuidance(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()) {
+    fun sendGuidance(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()): SendResult {
         val text = raw.trim()
-        if (text.isEmpty() && pastedAttachments.isEmpty()) return
+        if (text.isEmpty() && pastedAttachments.isEmpty()) return SendResult.REJECTED
         val conv = activeConversation()
         val session = activeAgentSession
         if (session == null || session.convId != conv.id || generatingConversationId != conv.id) {
-            // 非 Agent 运行中（或已结束）不支持中途引导，退回普通发送/排队
-            sendMessage(raw, pastedAttachments)
-            return
+            return sendMessage(raw, pastedAttachments)
         }
         val msg = ChatMessage(
-            role = Role.USER,
-            content = text,
-            attachments = pastedAttachments.map { it.toChatAttachment() },
-            attachmentContext = buildAttachmentContext(pastedAttachments),
-            guidance = true,
+            role = Role.USER, content = text, attachments = pastedAttachments.map { it.toChatAttachment() },
+            attachmentContext = buildAttachmentContext(pastedAttachments), guidance = true, runId = session.task.id,
         )
-        appendMessage(conv.id, msg, persist = true)
+        if (!admitConversation(conv.copy(messages = conv.messages + msg, updatedAt = nowMillis()), false)) return SendResult.REJECTED
         session.enqueueGuidance(msg)
-        notice = "引导已发送，将在当前任务的下一次模型调用前生效"
+        rejectPendingApproval()
+        notice = "已记录引导，将在下一步使用"
+        return SendResult.ACCEPTED
     }
 
-    /** 当前轮结束后自动取出下一条排队消息继续发送（优先当前打开的对话）。 */
-    private fun dispatchNextQueuedMessage() {
+    fun resumeQueue() {
         if (generatingConversationId != null) return
+        queuePaused = false
+        dispatchNextQueuedMessage()
+    }
+
+    private fun dispatchNextQueuedMessage() {
+        if (generatingConversationId != null || queuePaused) return
         val activeId = store.activeId
         val next = queuedMessages.firstOrNull { it.conversationId == activeId } ?: queuedMessages.firstOrNull() ?: return
-        queuedMessages = queuedMessages.filterNot { it.id == next.id }
-        if (next.mediaMode.isNotBlank()) {
+        val current = store.conversations.firstOrNull { it.id == next.conversationId }?.let { queuedTarget(it, next.mediaMode) }
+        val target = next.target
+        val reason = when {
+            current == null -> "原对话已不可用"
+            target.model != current.model || target.endpoint != current.endpoint -> "模型服务已变化"
+            target.workspace?.id != current.workspace?.id || target.workspace?.path != current.workspace?.path -> "工作区已变化"
+            target.access != current.access || target.agentId != current.agentId || target.exemptTools != current.exemptTools -> "智能体或权限已变化"
+            else -> null
+        }
+        if (reason != null) {
+            queuePaused = true
+            notice = "$reason，已暂停排队。请恢复原设置后继续，或移除后重新发送。"
+            return
+        }
+        val result = if (next.mediaMode.isNotBlank()) {
             generateMedia(
                 raw = next.text,
                 mode = next.mediaMode,
@@ -2274,132 +2515,151 @@ fun archivedConversations(): List<Conversation> =
         } else {
             sendMessage(next.text, next.attachments, targetConversationId = next.conversationId, activate = false)
         }
+        if (result == SendResult.ACCEPTED) removeQueuedMessage(next.id)
+        else queuePaused = true
     }
 
     fun stopGeneration() {
-        val pending = pendingApproval
-        pendingApproval = null
-        activeTools = emptyList()
-        pending?.deferred?.complete(ApprovalDecision.REJECT)
-        activeAgentSession?.clearGuidance()
-        activeAgentSession = null
+        if (generatingConversationId == null || stopping) return
+        stopping = true
+        queuePaused = queuedMessages.isNotEmpty()
+        if (queuePaused) notice = "已暂停排队，待发送消息已保留"
         guidanceAvailable = false
-        val convId = generatingConversationId
-        if (convId != null && queuedMessages.any { it.conversationId == convId }) {
-            queuedMessages = queuedMessages.filterNot { it.conversationId == convId }
-            notice = "已停止生成并清空该对话的排队消息"
-        }
         chatJob?.cancel()
+        rejectPendingApproval()
+    }
+
+    /** 打开对话产物中的本地文件（未能打开时在提示条里说明原因）。 */
+    fun openArtifact(path: String) {
+        val target = path.trim().trim('"')
+        if (target.isBlank()) return
+        if (!fileExists(target)) {
+            notice = "找不到产物文件：$target"
+            return
+        }
+        val ext = target.substringAfterLast('.', "").lowercase()
+        val mime = when (ext) {
+            "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "webp" -> "image/webp"
+            "gif" -> "image/gif"; "mp4" -> "video/mp4"; "md", "txt", "json" -> "text/plain"
+            "html", "htm" -> "text/html"; "pdf" -> "application/pdf"
+            else -> "application/octet-stream"
+        }
+        if (!openLocalMedia(target, mime)) notice = "无法打开产物：$target"
     }
 
     /** 上下文消息窗口：只保留最近 limit 条消息，并从第一条用户消息开始，避免截断出孤立的助手/工具消息。 */
     private fun trimContextMessages(messages: List<ChatMessage>, limit: Int): List<ChatMessage> =
         com.abzmdbzb.chat.core.chat.ContextWindow.trim(messages, limit)
 
-    /** 补全被中断的工具调用：助手声明了 tool_calls 但缺少对应 tool 结果时，补一条“未执行”结果，避免下一轮请求被协议拒绝。 */
-    private fun sanitizeHistoryForModel(messages: List<ChatMessage>): List<ChatMessage> {
-        val out = ArrayList<ChatMessage>(messages.size)
-        var i = 0
-        while (i < messages.size) {
-            val m = messages[i]
-            out.add(m)
-            if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) {
-                val following = mutableListOf<ChatMessage>()
-                var j = i + 1
-                while (j < messages.size && messages[j].role == Role.TOOL) {
-                    following.add(messages[j])
-                    j++
-                }
-                out.addAll(following)
-                val answered = following.map { it.toolCallId }.toSet()
-                for (c in m.toolCalls) {
-                    if (c.id !in answered) {
-                        out.add(
-                            ChatMessage(
-                                role = Role.TOOL,
-                                content = "上次运行在此工具执行前中断，该工具未执行。",
-                                toolCallId = c.id,
-                                toolName = c.name,
-                                toolArgs = "{}",
-                                toolOk = false,
-                            )
-                        )
-                    }
-                }
-                i = j
-            } else {
-                i++
-            }
-        }
-        return out
-    }
+    private fun sanitizeHistoryForModel(messages: List<ChatMessage>): List<ChatMessage> =
+        com.abzmdbzb.chat.core.chat.ContextWindow.forModel(messages)
 
-    /** 停止/出错后收尾：给未执行的工具调用补一条结果消息，保证后续对话的历史完整。 */
-    private fun finalizeStopped(convId: String) {
+    private fun finalizeStopped(convId: String, stage: TaskStage, reason: String) {
         val conv = store.conversations.firstOrNull { it.id == convId } ?: return
-        val msgs = conv.messages.toMutableList()
-        val lastAssistantIdx = msgs.indexOfLast { it.role == Role.ASSISTANT }
-        if (lastAssistantIdx >= 0) {
-            val assistant = msgs[lastAssistantIdx]
-            if (assistant.toolCalls.isNotEmpty()) {
-                val answered = msgs.drop(lastAssistantIdx + 1).filter { it.role == Role.TOOL }.map { it.toolCallId }.toSet()
-                for (c in assistant.toolCalls) {
-                    if (c.id !in answered) {
-                        msgs.add(
-                            ChatMessage(
-                                role = Role.TOOL,
-                                content = "用户已停止生成，未执行该工具。",
-                                toolCallId = c.id,
-                                toolName = c.name,
-                                toolArgs = "{}",
-                                toolOk = false,
-                            )
-                        )
-                    }
-                }
-            } else if (assistant.content.isBlank() && assistant.reasoning.isBlank() && assistant.error == null) {
-                msgs[lastAssistantIdx] = assistant.copy(error = "已停止生成")
-            }
+        val stopped = conv.interruptRun(stage, reason)
+        if (stage != TaskStage.CANCELLED && store.activeId == convId && stopped.messages.lastOrNull()?.error != reason) {
+            notice = reason
         }
-        val newConv = conv.copy(messages = msgs, updatedAt = nowMillis())
-        store = store.copy(conversations = store.conversations.map { if (it.id == convId) newConv else it })
-        conversationStore.save(store)
+        store = store.copy(conversations = store.conversations.map { if (it.id == convId) stopped else it })
+        if (queuedMessages.isNotEmpty()) queuePaused = true
+        conversationStore.save(store).onFailure { notice = "未能保存中断记录。${it.message.orEmpty()}" }
     }
 
     private fun appendMessage(convId: String, msg: ChatMessage, persist: Boolean) {
         val conv = store.conversations.firstOrNull { it.id == convId } ?: return
         val newConv = conv.copy(messages = conv.messages + msg, updatedAt = nowMillis())
         store = store.copy(conversations = store.conversations.map { if (it.id == convId) newConv else it })
-        if (persist) conversationStore.save(store)
+        if (persist) conversationStore.save(store).onFailure { notice = "会话未能保存。${it.message.orEmpty()}" }
     }
 
     /** Agent 会话回调：把每一步助手输出、工具调用、工具结果、计划与改动记录落到当前会话里并驱动 UI。 */
-    private inner class ChatAgentSession(val convId: String) : AgentSession {
+    private inner class ChatAgentSession(val convId: String, val task: TaskRun) : AgentSession {
         private val guidanceQueue = ArrayDeque<ChatMessage>()
+        private val consumed = mutableSetOf<String>()
+        private var stepId = ""
+        private var preview: FileChange? = null
+        private var approvedTool = ""
+        private fun conversation(): Conversation = store.conversations.firstOrNull { it.id == convId }
+            ?: throw CancellationException("会话已关闭")
+
+        private fun checkpoint(
+            stage: TaskStage, callId: String = "", approval: String = "",
+            message: ChatMessage? = null, starting: Boolean = false, newStep: Boolean = false,
+        ) {
+            val conv = conversation()
+            val run = conv.currentRun()?.takeIf { it.id == task.id } ?: error("当前任务已变化，暂停执行")
+            val event = TaskEvent(nowMillis(), stage, stepId, callId, approval, message?.toolReceipt?.status, message?.id.orEmpty())
+            val updated = run.copy(
+                stage = stage, events = run.events + event, steps = run.steps + if (newStep) 1 else 0,
+                activeCallId = if (starting) callId else "", preview = if (starting) preview else null,
+                plan = conv.plan,
+                actualModel = conv.messages.lastOrNull { it.runId == task.id && it.role == Role.ASSISTANT && it.requestId.isNotBlank() }?.model ?: run.actualModel,
+            )
+            val next = conv.copy(
+                runs = conv.runs.map { if (it.id == run.id) updated else it },
+                messages = if (message == null) conv.messages else conv.messages + message,
+                updatedAt = event.at,
+            )
+            if (!admitConversation(next, false)) {
+                if (message?.role == Role.TOOL) {
+                    store = store.copy(conversations = store.conversations.map { if (it.id == convId) next else it })
+                }
+                error("检查点写入失败，后续操作已暂停。请检查数据目录。")
+            }
+        }
+
+        fun finish() = checkpoint(conversation().finishStage())
 
         fun enqueueGuidance(message: ChatMessage) {
             synchronized(guidanceQueue) { guidanceQueue.add(message) }
         }
 
-        fun clearGuidance() {
-            synchronized(guidanceQueue) { guidanceQueue.clear() }
-        }
-
         override suspend fun takeGuidanceMessages(): List<ChatMessage> = synchronized(guidanceQueue) {
             val out = guidanceQueue.toList()
+            consumed += out.map { it.id }
             guidanceQueue.clear()
             out
         }
+
         override suspend fun onAssistantStart(model: String): String {
-            val msg = ChatMessage(role = Role.ASSISTANT, content = "", model = model)
-            appendMessage(convId, msg, persist = false)
+            stepId = newId("step")
+            val conv = conversation()
+            if (task.steps > 0) consumed += conv.messages.filter { it.runId == task.id && it.guidance && it.stepId.isEmpty() }
+                .filterNot { pending -> guidanceQueue.any { it.id == pending.id } }.map { it.id }
+            if (consumed.isNotEmpty()) {
+                val updated = conv.copy(messages = conv.messages.map {
+                    if (it.id in consumed) it.copy(stepId = stepId) else it
+                })
+                store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+                consumed.clear()
+            }
+            generationStatus = "等待模型首段"
+            val msg = ChatMessage(
+                id = stepId, stepId = stepId, runId = task.id, role = Role.ASSISTANT,
+                model = model, generationStartedAtMs = nowMillis(),
+            )
+            checkpoint(TaskStage.MODEL, message = msg, newStep = true)
             generatingMessageId = msg.id
             return msg.id
         }
 
+        override suspend fun onStepResponse(messageId: String, result: com.abzmdbzb.chat.core.engine.ChatResult) {
+            val actual = result.model.takeIf { it.isNotBlank() && parseDirectModelKey(task.model) == null }
+            updateMessage(convId, messageId, false) {
+                it.copy(requestId = result.requestId, attemptId = result.attemptId, attempts = result.attempts, model = actual ?: it.model)
+            }
+        }
+
         override suspend fun onAssistantDelta(messageId: String, content: String, reasoning: String, usage: UsageInfo?) {
             updateMessage(convId, messageId, persist = false) { m ->
-                m.copy(content = content, reasoning = reasoning, usage = usage ?: m.usage)
+                val elapsed = m.generationStartedAtMs.takeIf { it > 0L }?.let { (nowMillis() - it).coerceAtLeast(0L) }
+                m.copy(
+                    content = content,
+                    reasoning = reasoning,
+                    usage = usage ?: m.usage,
+                    firstDeltaMs = m.firstDeltaMs ?: elapsed?.takeIf { content.isNotEmpty() || reasoning.isNotEmpty() },
+                    generationDurationMs = elapsed ?: m.generationDurationMs,
+                )
             }
         }
 
@@ -2412,24 +2672,58 @@ fun archivedConversations(): List<Conversation> =
             usage: UsageInfo?,
             error: String?,
         ) {
-            updateMessage(convId, messageId, persist = true) { m ->
+            updateMessage(convId, messageId, persist = false) { m ->
+                val elapsed = m.generationStartedAtMs.takeIf { it > 0L }?.let { (nowMillis() - it).coerceAtLeast(1L) }
                 m.copy(
-                    content = content,
-                    reasoning = reasoning,
+                    content = content.ifEmpty { m.content },
+                    reasoning = reasoning.ifEmpty { m.reasoning },
                     toolCalls = toolCalls,
                     usage = usage ?: m.usage,
                     error = error,
+                    generationDurationMs = elapsed ?: m.generationDurationMs,
+                    generationStartedAtMs = 0L,
                 )
             }
+            checkpoint(if (toolCalls.isEmpty()) TaskStage.MODEL else TaskStage.EXECUTING)
+            if (generatingMessageId == messageId) generatingMessageId = null
         }
 
         override suspend fun onToolStart(call: ToolCallItem, argsJson: String) {
+            preview = null
+            approvedTool = ""
             activeTools = activeTools.filterNot { it.callId == call.id } + ActiveToolRun(
                 callId = call.id,
                 toolName = call.name,
                 args = argsJson,
                 startedAt = nowMillis(),
             )
+        }
+
+        private fun executionBlock(): String? {
+            val workspace = workspaceFor(conversation())
+            return when {
+                !config.settings.agentEnabled || config.settings.agentAccessMode.name != task.accessMode -> "权限已变更，已暂停执行。"
+                task.workspaceId != workspace.id || task.workspaceDir != workspace.path.trim().ifBlank { effectiveWorkspaceDir() } ||
+                    AgentWorkspace.effectiveRoot != task.workspaceDir -> "原工作区已变更，已暂停执行。"
+                else -> null
+            }
+        }
+
+        override suspend fun beforeToolExecution(call: ToolCallItem, tool: ToolDef, approval: String): String? {
+            executionBlock()?.let { return it }
+            if (tool.readOnly) return null
+            if (task.accessMode != AgentAccessMode.AUTO.name && tool.requiresApproval && approvedTool != tool.name) {
+                return "授权已失效，未执行。"
+            }
+            if (tool.name == "write_file" || tool.name == "replace_in_file") {
+                val args = Json.parseToJsonElement(call.arguments.trim()).jsonObject
+                val current = previewFileChange(tool.name, args, task.workspaceDir) ?: return "无法核对文件，请先重新读取。"
+                if (preview != null && preview != current) return "文件在确认期间已变化，操作未执行，请重新读取。"
+                if (current.before == null && fileExists(current.filePath)) return "无法核对原文件，操作未执行。"
+                preview = current
+            }
+            checkpoint(TaskStage.EXECUTING, call.id, approval, starting = true)
+            return executionBlock()
         }
 
         override suspend fun onToolResult(
@@ -2439,20 +2733,22 @@ fun archivedConversations(): List<Conversation> =
             ok: Boolean,
             durationMs: Long,
             fileChanges: List<FileChange>,
+            receipt: ToolReceipt,
         ): ChatMessage {
             activeTools = activeTools.filterNot { it.callId == call.id }
             val toolMsg = ChatMessage(
-                role = Role.TOOL,
+                role = Role.TOOL, runId = task.id, stepId = stepId,
                 content = result,
                 toolCallId = call.id,
                 toolName = call.name,
                 toolArgs = argsJson,
                 toolOk = ok,
-                model = modelLabel(selectedModel),
+                toolReceipt = receipt,
+                model = modelLabel(task.model),
                 fileChanges = fileChanges,
                 toolDurationMs = durationMs,
             )
-            appendMessage(convId, toolMsg, persist = true)
+            checkpoint(TaskStage.EXECUTING, call.id, receipt.approval, message = toolMsg)
             return toolMsg
         }
 
@@ -2460,7 +2756,7 @@ fun archivedConversations(): List<Conversation> =
             val conv = store.conversations.firstOrNull { it.id == convId } ?: return
             val updated = conv.copy(plan = steps, updatedAt = nowMillis())
             store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
-            conversationStore.save(store)
+            checkpoint(TaskStage.EXECUTING)
         }
 
         override suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {
@@ -2475,18 +2771,25 @@ fun archivedConversations(): List<Conversation> =
             requestApprovalDecision(tool, args) != ApprovalDecision.REJECT
 
         override suspend fun requestApprovalDecision(tool: ToolDef, args: JsonObject): ApprovalDecision {
-            // 始终允许 / 本对话已允许的工具直接放行
-            if (tool.name in config.settings.alwaysAllowTools) return ApprovalDecision.ALLOW_ONCE
-            val currentConv = store.conversations.firstOrNull { it.id == convId }
-            if (currentConv?.approvedTools?.contains(tool.name) == true) return ApprovalDecision.ALLOW_ONCE
-            val workspace = currentConv?.let { workspaceFor(it).path }.orEmpty().ifBlank { effectiveWorkspaceDir() }
-            val preview = previewFileChange(tool.name, args, workspace)
+            if (executionBlock() != null) return ApprovalDecision.REJECT
+            val currentConv = conversation()
+            preview = previewFileChange(tool.name, args, task.workspaceDir)
+            if (tool.name in config.settings.alwaysAllowTools || tool.name in currentConv.approvedTools) {
+                approvedTool = tool.name
+                return if (tool.name in config.settings.alwaysAllowTools) ApprovalDecision.ALLOW_ALWAYS else ApprovalDecision.ALLOW_CONVERSATION
+            }
+            checkpoint(TaskStage.APPROVAL, activeTools.lastOrNull()?.callId.orEmpty())
             val approval = PendingToolApproval(
                 id = newId("appr"),
                 toolName = tool.name,
                 description = tool.description,
                 args = args.toString(),
                 diffPreview = preview,
+                workspace = task.workspaceDir,
+                model = modelLabel(task.model),
+                goal = currentConv.messages.firstOrNull { it.id == task.goalId }?.let { goal ->
+                    goal.content.ifBlank { goal.attachments.joinToString { it.name } }
+                }.orEmpty(),
                 deferred = CompletableDeferred(),
             )
             pendingApproval = approval
@@ -2495,6 +2798,8 @@ fun archivedConversations(): List<Conversation> =
             } finally {
                 if (pendingApproval?.id == approval.id) pendingApproval = null
             }
+            if (executionBlock() != null || guidanceQueue.isNotEmpty()) return ApprovalDecision.REJECT
+            if (decision != ApprovalDecision.REJECT) approvedTool = tool.name
             when (decision) {
                 ApprovalDecision.ALLOW_CONVERSATION -> {
                     val conv = store.conversations.firstOrNull { it.id == convId }
@@ -2518,27 +2823,50 @@ fun archivedConversations(): List<Conversation> =
         }
     }
 
-    fun retryLast() {
-        if (generatingConversationId != null) return
+    fun retryLast(): SendResult {
+        if (generatingConversationId != null) return SendResult.REJECTED
         val conv = activeConversation()
-        val lastUserIdx = conv.messages.indexOfLast { it.role == Role.USER }
-        if (lastUserIdx < 0) return
-        val lastUser = conv.messages[lastUserIdx]
-        val userText = lastUser.content
-        val kept = conv.messages.take(lastUserIdx)
-        val trimmedConv = conv.copy(messages = kept, plan = emptyList(), updatedAt = nowMillis())
-        store = store.copy(conversations = store.conversations.map { if (it.id == conv.id) trimmedConv else it })
-        if (lastUser.mediaMode.isNotBlank()) {
-            generateMedia(
-                raw = userText,
-                mode = lastUser.mediaMode,
-                aspectRatio = lastUser.mediaAspectRatio,
-                size = lastUser.mediaSize,
-                seconds = lastUser.mediaSeconds,
-            )
-        } else {
-            sendMessage(userText)
+        val original = conv.messages.lastOrNull { it.role == Role.USER && !it.guidance } ?: return SendResult.REJECTED
+        val run = conv.currentRun()
+        if (run != null && run.stage.resumable) return continueTask()
+        if (run != null && conv.messages.any { it.runId == run.id && it.role == Role.TOOL && it.toolReceipt?.readOnly != true }) {
+            notice = "此任务已有操作记录，请发送新的要求，避免重复执行。"
+            return SendResult.REJECTED
         }
+        return if (original.mediaMode.isNotBlank()) {
+            generateMedia(
+                raw = original.content, mode = original.mediaMode, aspectRatio = original.mediaAspectRatio,
+                size = original.mediaSize, seconds = original.mediaSeconds,
+            )
+        } else startMessage(original.content, original = original)
+    }
+
+    fun continueTask(reviewed: Boolean = false): SendResult {
+        if (generatingConversationId != null) return SendResult.REJECTED
+        val conv = activeConversation()
+        val task = conv.currentRun()?.takeIf { it.stage.resumable } ?: return SendResult.REJECTED
+        val original = conv.messages.firstOrNull { it.id == task.goalId } ?: return SendResult.REJECTED
+        val workspace = workspaceFor(conv)
+        val runDir = workspace.path.trim().ifBlank { effectiveWorkspaceDir() }
+        val conflict = when {
+            task.workspaceId != workspace.id || runDir != task.workspaceDir -> "工作区已变更，请恢复原目录后继续。"
+            task.accessMode != config.settings.agentAccessMode.name -> "权限已变更，请核对原权限或另发新任务。"
+            task.steps >= AgentRuntime.MAX_STEPS -> "本次任务已达到轮数上限，请整理剩余目标后另发任务。"
+            task.stage == TaskStage.REVIEW && !reviewed -> "上次操作结果待核对，确认实际状态后才能继续。"
+            else -> null
+        }
+        if (conflict != null) {
+            notice = conflict
+            return SendResult.REJECTED
+        }
+        val changes = conv.messages.filter { it.runId == task.id }.flatMap { it.fileChanges }
+            .filterNot { it.undone }.associateBy { it.filePath }
+        for ((path, change) in changes) {
+            if (runCatching { readTextFile(path) == change.after }.getOrDefault(false)) continue
+            notice = "文件 ${change.path} 已变化或不可读，暂停恢复以免覆盖，请重新核对。"
+            return SendResult.REJECTED
+        }
+        return startMessage(original.content, original = original, resume = task)
     }
 
     // ------------------------------------------------------------------
@@ -2564,7 +2892,7 @@ fun archivedConversations(): List<Conversation> =
 
     /** 重新连接所有启用的 MCP Server，并把它们的工具注册/注销到 ToolRegistry。 */
     private fun refreshMcpServers() {
-        if (!isDesktopPlatform) return
+        if (!workspaceMode) return
         val servers = config.mcpServers
         val generation = ++mcpGeneration
         mcpRefreshJob?.cancel()
@@ -2646,7 +2974,7 @@ fun archivedConversations(): List<Conversation> =
 
     /** 测试连接（不修改已保存配置），结果通过 notice 与可选回调提示。 */
     fun testMcpServer(server: McpServerConfig, onResult: ((String) -> Unit)? = null) {
-        if (!isDesktopPlatform) {
+        if (!workspaceMode) {
             val msg = "MCP 目前仅支持桌面端（Windows）"
             notice = msg
             onResult?.invoke(msg)
@@ -2686,7 +3014,9 @@ fun archivedConversations(): List<Conversation> =
         updateJob?.cancel()
         runCatching { externalPlugins.shutdown() }
         mcpGeneration++
-        runCatching { mcpRuntime.shutdown() }
+        if (workspaceMode) runCatching { mcpRuntime.shutdown() }
+        mediaRefreshJob?.cancel()
+        memoryIndexJob?.cancel()
     }
 
     // ------------------------------------------------------------------
@@ -2914,7 +3244,7 @@ fun archivedConversations(): List<Conversation> =
     init {
         syncActiveWorkspaceWithConversation(activeConversation())
         syncWorkspace(config)
-        BuiltinPluginSkill.ensureInstalled()
+        if (workspaceMode) BuiltinPluginSkill.ensureInstalled()
         externalPlugins.onChanged = { ticker++ }
         externalPlugins.startAll()
         externalPluginsStarted = true
@@ -2929,21 +3259,13 @@ fun archivedConversations(): List<Conversation> =
                 settingsOpen = false
             }
             // 插件重载后工具注册表会重建，若 MCP 工具丢失则自动重新连接
-            if (isDesktopPlatform && config.mcpServers.any { it.enabled } &&
+            if (workspaceMode && config.mcpServers.any { it.enabled } &&
                 mcpRegisteredTools.isNotEmpty() && pluginManager.toolRegistry?.let { reg ->
                     mcpRegisteredTools.any { reg.get(it) == null }
                 } == true
             ) {
                 mcpRegisteredTools = emptyList()
                 refreshMcpServers()
-            }
-        }
-        if (selectedModel.isBlank()) {
-            val first = availableModels().firstOrNull()?.first
-            if (first != null) {
-                selectedModel = first
-                config = config.copy(defaultModel = first)
-                configStore.save(config)
             }
         }
     }

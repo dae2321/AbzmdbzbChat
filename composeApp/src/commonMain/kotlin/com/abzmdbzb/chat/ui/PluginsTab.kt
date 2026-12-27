@@ -45,15 +45,10 @@ private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
 
 private fun pluginTitle(id: String): String = when (id) {
     "core.storage" -> "存储服务"
-    "core.http" -> "HTTP 传输层"
-    "core.scheduler" -> "16 算法密钥调度"
-    "core.models" -> "多协议适配器"
-    "core.gateway" -> "内置网关引擎"
     "core.tools" -> "工具注册表"
     "tools.builtin" -> "内置工具（文件 / 终端 / 浏览器）"
     "ui.pages" -> "页面注册表"
     "ui.chat" -> "对话页面"
-    "ui.admin" -> "网关后台页面"
     "ui.admin.plugins" -> "设置与扩展页面"
     else -> id
 }

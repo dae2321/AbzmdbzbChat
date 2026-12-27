@@ -595,6 +595,12 @@ class LegacyBridge(legacyDirOverride: String? = null) {
             ),
         )
 
+        internal fun officialChannel(provider: ProviderConfig): String? {
+            if (provider.protocol != ProtocolType.OPENAI) return null
+            val url = provider.baseUrl.trim().trimEnd('/')
+            return PROVIDER_META.entries.firstOrNull { it.value.baseUrl.equals(url, ignoreCase = true) }?.key
+        }
+
         private val NON_CHAT_KEYWORDS = listOf(
             "image", "video", "embed", "rerank", "reward", "safety", "guard", "pii",
             "calibration", "translate", "parse", "tts", "whisper", "asr", "diffusion", "flux",

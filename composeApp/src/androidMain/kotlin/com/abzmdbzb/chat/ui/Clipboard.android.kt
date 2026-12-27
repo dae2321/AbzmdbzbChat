@@ -1,11 +1,16 @@
 package com.abzmdbzb.chat.ui
 
+import android.app.Activity
 import android.content.ClipData
+import android.content.Intent
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
+import android.speech.RecognizerIntent
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.widget.Toast
@@ -13,12 +18,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.FileProvider
 import com.abzmdbzb.chat.AndroidPlatform
 import com.abzmdbzb.chat.core.text.DocumentTextExtractor
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +41,7 @@ import kotlin.math.max
 
 actual fun copyText(text: String) {
     val cm = AndroidPlatform.context().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("abzmdbzb", text))
+    cm.setPrimaryClip(ClipData.newPlainText("YunRuan", text))
 }
 
 actual fun readClipboardAttachments(): List<PastedAttachment> {
@@ -57,28 +66,75 @@ actual fun decodeImageBase64(base64: String): ImageBitmap? = runCatching {
 }.getOrNull()
 
 @Composable
-actual fun rememberAttachmentPicker(onPicked: (List<PastedAttachment>) -> Unit): AttachmentPickerHandle {
+actual fun rememberAttachmentPicker(
+    onSpoken: (String) -> Unit,
+    onPicked: (List<PastedAttachment>) -> Unit,
+): AttachmentPickerHandle {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentOnPicked by rememberUpdatedState(onPicked)
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    val currentOnSpoken by rememberUpdatedState(onSpoken)
+    var pictureName by rememberSaveable { mutableStateOf("") }
+    fun inform(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    fun pictureUri(file: File) = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+    fun attach(uris: List<Uri>, temporary: File? = null) {
+        if (uris.isEmpty()) return
         scope.launch {
-            val items = withContext(Dispatchers.IO) {
-                uris.take(MAX_PENDING_ATTACHMENTS).mapNotNull { uri ->
-                    runCatching { readContentAttachment(context, uri) }.getOrNull()
+            val items = try {
+                withContext(Dispatchers.IO) {
+                    uris.take(MAX_PENDING_ATTACHMENTS).mapNotNull { uri ->
+                        runCatching { readContentAttachment(context, uri) }.getOrNull()
+                    }
                 }
+            } finally {
+                temporary?.delete()
             }
             if (items.isNotEmpty()) currentOnPicked(items)
-            else Toast.makeText(context, "所选文件无法读取或暂不支持该格式", Toast.LENGTH_SHORT).show()
+            if (items.size < uris.size) inform("部分附件过大、无法读取或超过数量上限")
         }
     }
-    return remember(launcher) {
-        AttachmentPickerHandle {
-            runCatching { launcher.launch(arrayOf("*/*")) }.onFailure {
-                Toast.makeText(context, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
-            }
+    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { attach(it) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val name = pictureName
+        pictureName = ""
+        if ((name.startsWith("yunruan-shot-") || name.startsWith("yunrun-shot-")) && name.endsWith(".jpg") && File(name).name == name) {
+            val file = File(context.cacheDir, name)
+            if (ok && file.length() > 0L) attach(listOf(pictureUri(file)), file) else file.delete()
         }
+    }
+    val speech = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val words = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull { it.isNotBlank() }?.trim()
+            if (words != null) currentOnSpoken(words) else inform("没有识别到语音，请再试一次")
+        }
+    }
+    fun pick(mime: String) {
+        runCatching { files.launch(arrayOf(mime)) }.onFailure { inform("无法打开文件选择器") }
+    }
+    return remember(files, camera, speech, context) {
+        AttachmentPickerHandle(
+            gallery = { pick("image/*") },
+            camera = {
+                runCatching {
+                    val file = File.createTempFile("yunruan-shot-", ".jpg", context.cacheDir)
+                    pictureName = file.name
+                    try {
+                        camera.launch(pictureUri(file))
+                    } catch (e: Exception) {
+                        file.delete()
+                        pictureName = ""
+                        throw e
+                    }
+                }.onFailure { inform("无法打开相机，请从相册选择图片") }
+            },
+            dictate = {
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                runCatching { speech.launch(intent) }.onFailure { inform("系统语音识别不可用，请使用键盘输入") }
+            },
+            launch = { pick("*/*") },
+        )
     }
 }
 
@@ -112,13 +168,13 @@ private fun readContentAttachment(context: Context, uri: Uri): PastedAttachment?
         looksDoc -> 24 * 1024 * 1024
         else -> 2 * 1024 * 1024
     }
-    val bytes = resolver.openInputStream(uri)?.use { readStreamCapped(it, maxRead) } ?: return null
-    if (bytes.isEmpty()) return null
+    if (declaredSize > maxRead) return null
+    val bytes = resolver.openInputStream(uri)?.use { readStreamCapped(it, maxRead + 1) } ?: return null
+    if (bytes.isEmpty() || bytes.size > maxRead) return null
     val size = if (declaredSize > 0) declaredSize else bytes.size.toLong()
 
     if (looksImage) {
-        val img = imageAttachment(safeName, mime.ifBlank { "image/png" }, bytes, size)
-        if (img != null) return img
+        return imageAttachment(safeName, bytes, size)
     }
 
     val isDocLike = looksDoc || DocumentTextExtractor.isTextLike(safeName, bytes)
@@ -137,14 +193,7 @@ private fun readContentAttachment(context: Context, uri: Uri): PastedAttachment?
         }
     }
 
-    val saved = saveAttachmentFile(safeName, bytes)
-    return PastedAttachment(
-        name = safeName,
-        mime = mime.ifBlank { "application/octet-stream" },
-        size = size,
-        path = saved.absolutePath,
-        kind = "file",
-    )
+    return null
 }
 
 private fun readStreamCapped(input: InputStream, maxBytes: Int): ByteArray {
@@ -170,16 +219,31 @@ private fun saveAttachmentFile(name: String, bytes: ByteArray): File {
     return file
 }
 
-private fun imageAttachment(name: String, mime: String, bytes: ByteArray, size: Long): PastedAttachment? {
+private fun imageAttachment(name: String, bytes: ByteArray, size: Long): PastedAttachment? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     val longest = max(bounds.outWidth, bounds.outHeight)
     while (longest / (sample * 2) >= MAX_IMAGE_DIMENSION) sample *= 2
-    val decoded = runCatching {
+    val raw = runCatching {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }.getOrNull() ?: return null
+    val orientation = runCatching {
+        bytes.inputStream().use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val transform = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> transform.setRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> transform.setRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> transform.setRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> transform.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> { transform.setRotate(90f); transform.postScale(-1f, 1f) }
+        ExifInterface.ORIENTATION_TRANSVERSE -> { transform.setRotate(-90f); transform.postScale(-1f, 1f) }
+    }
+    val decoded = if (transform.isIdentity) raw else Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, transform, true)
+    if (decoded !== raw) raw.recycle()
     var maxDim = MAX_IMAGE_DIMENSION
     var png = ByteArray(0)
     repeat(5) {

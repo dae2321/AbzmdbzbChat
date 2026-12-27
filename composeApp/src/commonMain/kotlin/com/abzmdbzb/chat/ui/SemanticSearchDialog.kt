@@ -1,7 +1,6 @@
 package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,7 +18,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.abzmdbzb.chat.AppController
 import com.abzmdbzb.chat.SemanticSearchHit
 import com.abzmdbzb.chat.ui.theme.appMonoFont
@@ -75,9 +76,16 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
         if (query.isNotBlank()) delay(320)
         controller.searchSemantic(query)
     }
-    val scale by animateFloatAsState(if (shown) 1f else 0.97f, spring(dampingRatio = 0.85f, stiffness = 520f), label = "searchScale")
     val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(160), label = "searchAlpha")
-    val results = controller.semanticSearchResults
+    val results = if (query.trim() == controller.semanticSearchQuery.trim()) controller.semanticSearchResults else emptyList()
+    var selected by remember(query) { mutableStateOf(0) }
+    val list = rememberLazyListState()
+    LaunchedEffect(selected, results) {
+        if (selected > results.lastIndex) selected = 0
+        if (selected in results.indices && list.layoutInfo.visibleItemsInfo.none { it.index == selected }) {
+            list.requestScrollToItem(selected)
+        }
+    }
     val searching = controller.semanticSearching
     val indexedCount = controller.memoryIndexCount
 
@@ -86,15 +94,15 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
         onDismiss()
     }
 
-    Dialog(onDismissRequest = ::closeAndClear) {
+    Dialog(onDismissRequest = ::closeAndClear, properties = DialogProperties(usePlatformDefaultWidth = !controller.workspaceMode)) {
         Box(Modifier.padding(20.dp)) {
             Column(
-                Modifier.widthIn(max = 620.dp).fillMaxWidth()
-                    .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
-                    .shadow(30.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
-                    .clip(RoundedCornerShape(16.dp))
+                Modifier.widthIn(max = 670.dp).fillMaxWidth()
+                    .graphicsLayer { this.alpha = alpha }
+                    .shadow(14.dp, RoundedCornerShape(12.dp), ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(studioDialogSurface())
-                    .border(1.dp, colors.outline.copy(alpha = 0.85f), RoundedCornerShape(16.dp)),
+                    .border(1.dp, colors.outline.copy(alpha = 0.85f), RoundedCornerShape(12.dp)),
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
@@ -106,10 +114,17 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
                         value = query,
                         onValueChange = { query = it },
                         modifier = Modifier.weight(1f).focusRequester(focusRequester).onPreviewKeyEvent { e ->
-                            if (e.type == KeyEventType.KeyDown && e.key == Key.Escape) {
-                                closeAndClear()
-                                true
-                            } else false
+                            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (e.key) {
+                                Key.Escape -> { closeAndClear(); true }
+                                Key.DirectionDown -> { if (results.isNotEmpty()) selected = (selected + 1).coerceAtMost(results.lastIndex); true }
+                                Key.DirectionUp -> { selected = (selected - 1).coerceAtLeast(0); true }
+                                Key.Enter -> {
+                                    results.getOrNull(selected)?.let { controller.selectConversation(it.conversationId); closeAndClear() }
+                                    true
+                                }
+                                else -> false
+                            }
                         },
                         singleLine = true,
                         textStyle = TextStyle(fontSize = 15.sp, color = colors.onSurface, fontFamily = appSansFont()),
@@ -117,7 +132,7 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
                         decorationBox = { inner ->
                             Box {
                                 if (query.isEmpty()) {
-                                    Text("问一个问题，搜索历史对话…", fontSize = 14.sp, color = colors.onSurfaceVariant)
+                                    Text("搜索对话标题或内容…", fontSize = 14.sp, color = colors.onSurfaceVariant)
                                 }
                                 inner()
                             }
@@ -157,11 +172,12 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
                     }
                     else -> {
                         LazyColumn(
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).padding(horizontal = 8.dp, vertical = 8.dp),
+                            state = list,
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 410.dp).padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            items(results, key = { it.conversationId + ":" + it.messageId.ifBlank { "title" } }) { hit ->
-                                SearchResultRow(controller, hit) {
+                            itemsIndexed(results, key = { _, item -> item.conversationId + ":" + item.messageId.ifBlank { "title" } }) { index, hit ->
+                                SearchResultRow(controller, hit, controller.workspaceMode && index == selected) {
                                     closeAndClear()
                                 }
                             }
@@ -187,7 +203,7 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
                     if (searching && results.isNotEmpty()) {
                         Text("更新中…", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.8f), fontFamily = appMonoFont())
                     } else {
-                        Text("本地存储", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f), fontFamily = appMonoFont())
+                        Text(if (controller.workspaceMode) "↑ ↓ 选择  ·  Enter 打开" else "本地存储", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f), fontFamily = appMonoFont())
                     }
                 }
             }
@@ -196,10 +212,11 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun SearchResultRow(controller: AppController, hit: SemanticSearchHit, onDismiss: () -> Unit) {
+private fun SearchResultRow(controller: AppController, hit: SemanticSearchHit, selected: Boolean, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .background(if (selected) colors.primaryContainer else Color.Transparent)
             .clickable {
                 controller.selectConversation(hit.conversationId)
                 onDismiss()

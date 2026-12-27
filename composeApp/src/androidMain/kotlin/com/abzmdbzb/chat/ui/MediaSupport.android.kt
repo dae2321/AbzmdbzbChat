@@ -42,9 +42,9 @@ actual fun saveMediaToDownloads(fileName: String, mime: String, bytes: ByteArray
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         }
         val relative = if (isImage) {
-            Environment.DIRECTORY_PICTURES + "/Abzmdbzb"
+            Environment.DIRECTORY_PICTURES + "/YunRuan"
         } else {
-            Environment.DIRECTORY_MOVIES + "/Abzmdbzb"
+            Environment.DIRECTORY_MOVIES + "/YunRuan"
         }
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
@@ -60,7 +60,7 @@ actual fun saveMediaToDownloads(fileName: String, mime: String, bytes: ByteArray
         } else {
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
         }
-        val dir = File(base, "Abzmdbzb").apply { mkdirs() }
+        val dir = File(base, "YunRuan").apply { mkdirs() }
         val file = File(dir, safeName)
         file.writeBytes(bytes)
         file.absolutePath

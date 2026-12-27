@@ -1,6 +1,5 @@
 package com.abzmdbzb.chat.core.store
 
-import androidx.compose.ui.text.font.FontFamily
 import java.io.File
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -8,30 +7,10 @@ import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 
-@OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
-actual fun systemNamedFont(name: String, fallback: FontFamily): FontFamily = FontFamily(name)
-
-actual val isDesktopPlatform: Boolean = true
-
-actual fun platformDataDir(): String {
-    val override = System.getProperty("abzmdbzb.dataDir")?.takeIf { it.isNotBlank() }
-        ?: System.getenv("ABZMDBZB_DATA_DIR")?.takeIf { it.isNotBlank() }
-    if (override != null) {
-        val custom = File(override)
-        custom.mkdirs()
-        return custom.absolutePath
-    }
-    val dir = File(System.getProperty("user.home"), ".abzmdbzb-chat")
-    dir.mkdirs()
-    return dir.absolutePath
-}
-
 actual fun defaultWorkspaceDir(): String {
     val dir = File(System.getProperty("user.home"))
     return dir.absolutePath
 }
-
-actual fun nowMillis(): Long = System.currentTimeMillis()
 
 actual fun currentDateTimeText(): String {
     val now = java.time.LocalDateTime.now()
@@ -40,15 +19,13 @@ actual fun currentDateTimeText(): String {
     return "${now.year}年${now.monthValue}月${now.dayOfMonth}日 $weekday ${now.hour}:$minute（${java.util.TimeZone.getDefault().id}）"
 }
 
-actual fun readTextFile(path: String): String? {
-    val f = File(path)
-    return if (f.exists()) f.readText(Charsets.UTF_8) else null
-}
-
-actual fun writeTextFile(path: String, content: String) {
-    val f = File(path)
-    f.parentFile?.mkdirs()
-    f.writeText(content, Charsets.UTF_8)
+actual fun withSnapshotLock(path: String, write: () -> Unit) {
+    val lockFile = File(path)
+    lockFile.parentFile?.mkdirs()
+    java.io.RandomAccessFile(lockFile, "rw").use { file ->
+        checkNotNull(file.channel.tryLock()) { "另一窗口正在保存会话，请稍后重试。" }
+        write()
+    }
 }
 
 actual fun fileExists(path: String): Boolean = File(path).exists()

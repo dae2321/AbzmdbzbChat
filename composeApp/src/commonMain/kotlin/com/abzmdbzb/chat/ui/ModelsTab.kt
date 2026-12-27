@@ -4,6 +4,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import com.abzmdbzb.chat.core.model.ModelMetaFormat
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -47,7 +51,7 @@ import com.abzmdbzb.chat.ui.theme.AppColors
 import com.abzmdbzb.chat.ui.theme.appMonoFont
 
 /**
- * 设置页「模型」分区：内置 Abzmdbzb 网关 + 客户端直连第三方模型服务。
+ * 设置页「模型」分区：内置 YunRuan 网关 + 客户端直连第三方模型服务。
  */
 @Composable
 fun ModelsTab(controller: AppController) {
@@ -60,11 +64,31 @@ fun ModelsTab(controller: AppController) {
 
     StudioPageHeader(
         title = "模型服务",
-        subtitle = "默认通过 Abzmdbzb 网关获取模型；也可添加 WorkBuddy、DSH 或任意第三方 API，由客户端直接请求，不经过网关调度。",
+        subtitle = "内置模型由服务器调度。手动选择第三方模型后，对话直接发给该服务商。",
         action = {
             StudioButton("添加服务", onClick = { adding = true }, primary = true, leadingIcon = AppIcons.Add)
         },
     )
+
+    var source by remember { mutableStateOf(if (controller.selectedModel.isNotEmpty() &&
+        controller.config.directProviders.any { p -> p.models.any { directModelKey(p.id, it) == controller.selectedModel } }) 1 else 0) }
+    if (controller.workspaceMode) {
+        Row(Modifier.fillMaxWidth().padding(bottom = 9.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            listOf("内置模型" to controller.remoteModels.size, "第三方直连" to directProviders.size).forEachIndexed { index, (name, count) ->
+                val active = source == index
+                Column(Modifier.clickable { source = index }) {
+                    Text("$name  $count", fontSize = 13.5.sp, color = if (active) colors.primary else colors.onSurfaceVariant,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.padding(vertical = 9.dp))
+                    Box(Modifier.height(2.dp).width(28.dp).background(if (active) colors.primary else Color.Transparent))
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Text("网关状态", fontSize = 12.sp, color = colors.primary,
+                modifier = Modifier.clickable { controller.settingsTab = "connection" }.padding(6.dp))
+        }
+    }
 
     val online = controller.gatewayState == GatewayConnectionState.ONLINE
     val checking = controller.gatewayState == GatewayConnectionState.CHECKING || controller.gatewayRefreshing
@@ -73,7 +97,7 @@ fun ModelsTab(controller: AppController) {
         online -> AppColors.Emerald
         else -> AppColors.Rose
     }
-    StudioPanel(
+    if (!controller.workspaceMode) StudioPanel(
         modifier = Modifier.padding(bottom = 20.dp),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp, vertical = 18.dp),
     ) {
@@ -88,55 +112,60 @@ fun ModelsTab(controller: AppController) {
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Abzmdbzb 网关（内置）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                    Text("内置模型", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, maxLines = 1)
                     StudioBadge(if (online) "在线" else if (checking) "连接中" else "离线", color = statusColor)
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "内置网关自动连接" + if (online) " · ${controller.remoteModels.size} 个可用模型" else if (checking) " · 正在连接" else "",
+                    "YunRuan" + if (online) " · ${controller.remoteModels.size} 个可用模型" else if (checking) " · 正在连接" else "",
                     fontSize = 11.5.sp, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
             StudioButton("网关状态", onClick = { controller.settingsTab = "connection" }, compact = true)
         }
+        if (controller.serviceDefaultModel.isNotBlank()) ServiceDefaultRow(controller)
     }
 
-    Row(
-        Modifier.fillMaxWidth().padding(bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("第三方直连服务", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-        Spacer(Modifier.width(8.dp))
-        Text("${directProviders.size}", fontSize = 11.5.sp, color = colors.onSurfaceVariant, fontFamily = appMonoFont())
-    }
+    if (controller.workspaceMode && source == 0) {
+        BuiltInCatalog(controller)
+    } else {
+        if (!controller.workspaceMode) Row(
+            Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("第三方直连服务", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+            Spacer(Modifier.width(8.dp))
+            Text("${directProviders.size}", fontSize = 11.5.sp, color = colors.onSurfaceVariant, fontFamily = appMonoFont())
+        }
 
-    if (directProviders.isEmpty()) {
-        StudioPanel {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("尚未添加第三方 API", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "支持 OpenAI 兼容、Anthropic、Gemini 与 Ollama；保存后可在输入框底部的模型选择器中切换。",
-                        fontSize = 12.sp, lineHeight = 19.sp, color = colors.onSurfaceVariant,
+        if (directProviders.isEmpty()) {
+            StudioPanel {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("尚未添加第三方 API", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "支持 OpenAI 兼容、Anthropic、Gemini 与 Ollama；保存后可在输入框底部的模型选择器中切换。",
+                            fontSize = 12.sp, lineHeight = 19.sp, color = colors.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    StudioButton("添加第一个服务", onClick = { adding = true }, compact = true, leadingIcon = AppIcons.Add)
+                }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                directProviders.forEach { provider ->
+                    DirectProviderCard(
+                        provider = provider,
+                        selectedModel = controller.selectedModel,
+                        onToggle = { controller.saveDirectProvider(provider.copy(enabled = it)) },
+                        onEdit = { editing = provider },
+                        onDelete = { deleting = provider },
+                        onSelectModel = { controller.chooseModel(it) },
                     )
                 }
-                Spacer(Modifier.width(12.dp))
-                StudioButton("添加第一个服务", onClick = { adding = true }, compact = true, leadingIcon = AppIcons.Add)
-            }
-        }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            directProviders.forEach { provider ->
-                DirectProviderCard(
-                    provider = provider,
-                    selectedModel = controller.selectedModel,
-                    onToggle = { controller.saveDirectProvider(provider.copy(enabled = it)) },
-                    onEdit = { editing = provider },
-                    onDelete = { deleting = provider },
-                    onSelectModel = { controller.chooseModel(it) },
-                )
             }
         }
     }
@@ -148,6 +177,7 @@ fun ModelsTab(controller: AppController) {
             onDismiss = { adding = false; editing = null },
             onSave = { saved ->
                 controller.saveDirectProvider(saved)
+                source = 1
                 controller.notice = "已保存模型服务「${saved.name.ifBlank { "第三方服务" }}」"
                 adding = false
                 editing = null
@@ -165,6 +195,123 @@ fun ModelsTab(controller: AppController) {
             },
             onDismiss = { deleting = null },
         )
+    }
+}
+
+@Composable
+private fun BuiltInCatalog(controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    val all = controller.remoteModels
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("全部") }
+    val matches = remember(all, query, filter) {
+        val needle = query.trim()
+        all.filter { row ->
+            val named = row.id.contains(needle, true) || row.provider.contains(needle, true) || row.aliases.any { it.contains(needle, true) }
+            named && when (filter) {
+                "工具" -> row.tools == true
+                "图片" -> row.vision == true
+                "思考" -> row.reasoning?.supported == true
+                else -> true
+            }
+        }
+    }
+    if (controller.serviceDefaultModel.isNotBlank()) ServiceDefaultRow(controller)
+    if (controller.activeChatModel != controller.selectedModel) {
+        Text("当前智能体指定了 " + controller.modelLabel(controller.activeChatModel) + "，这里修改的是本机默认模型。",
+            fontSize = 12.sp, lineHeight = 18.sp, color = colors.tertiary, modifier = Modifier.padding(vertical = 8.dp))
+    }
+    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        SettingsSearchBox(query, { query = it }, Modifier.weight(1f), hint = "搜索模型、别名或渠道")
+        Spacer(Modifier.width(12.dp))
+        listOf("全部", "工具", "图片", "思考").forEach { option ->
+            val selected = filter == option
+            Text(option, color = if (selected) colors.primary else colors.onSurfaceVariant, fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = Modifier.clip(RoundedCornerShape(7.dp))
+                    .background(if (selected) colors.primaryContainer else Color.Transparent)
+                    .clickable { filter = option }.padding(horizontal = 11.dp, vertical = 8.dp))
+        }
+        StudioIconButton(AppIcons.Refresh, "刷新内置模型", { controller.refreshGateway() }, size = 30.dp)
+    }
+    if (matches.isEmpty()) {
+        val reason = when {
+            controller.gatewayRefreshing -> "正在读取服务端模型目录…"
+            controller.gatewayState != GatewayConnectionState.ONLINE -> "连接网关后可查看内置模型，仍可使用已配置的第三方服务。"
+            all.isEmpty() -> "服务端暂未提供对话模型。"
+            else -> "没有匹配的模型，试试切换能力筛选或更换关键词。"
+        }
+        Text(reason, modifier = Modifier.padding(vertical = 16.dp), fontSize = 13.sp, color = colors.onSurfaceVariant)
+        return
+    }
+    val small = Modifier.width(84.dp)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("模型  ·  ${matches.size}", Modifier.weight(1f), fontSize = 12.sp, color = colors.onSurfaceVariant)
+        Text("上下文", small, fontSize = 12.sp, color = colors.onSurfaceVariant)
+        Text("最大输出", small, fontSize = 12.sp, color = colors.onSurfaceVariant)
+        Spacer(Modifier.width(58.dp))
+    }
+    StudioDivider()
+    matches.forEach { model ->
+        val interaction = remember(model.id) { MutableInteractionSource() }
+        val hovered by interaction.collectIsHoveredAsState()
+        val selected = controller.config.defaultModel == model.id
+        val bg = when {
+            selected -> colors.primaryContainer
+            hovered -> colors.surfaceContainerLow
+            else -> Color.Transparent
+        }
+        val capabilities = buildList {
+            if (model.id == "auto") add("按候选模型适配")
+            else {
+                if (model.provider.isNotBlank()) add(model.provider)
+                if (model.tools == true) add("工具")
+                if (model.vision == true) add("图片")
+                if (model.reasoning?.supported == true) add("思考")
+            }
+        }
+        Row(Modifier.fillMaxWidth().hoverable(interaction).background(bg).clickable {
+            controller.chooseModel(model.id)
+        }.padding(horizontal = 10.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(model.id, fontSize = 13.sp, fontFamily = appMonoFont(), color = colors.onSurface,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 2, lineHeight = 18.sp, overflow = TextOverflow.Ellipsis)
+                if (capabilities.isNotEmpty()) Text(capabilities.joinToString("  ·  "),
+                    fontSize = 11.5.sp, color = colors.onSurfaceVariant)
+            }
+            listOf(model.contextLength, model.maxOutputTokens).forEach { n ->
+                val limit = if (model.id == "auto") "动态" else if (n == null || n <= 0) "未提供" else ModelMetaFormat.tokens(n)
+                Text(limit, small, fontSize = 12.sp, color = colors.onSurfaceVariant, fontFamily = appMonoFont())
+            }
+            Box(Modifier.width(58.dp), contentAlignment = Alignment.CenterEnd) {
+                if (selected) Icon(AppIcons.Check, "已选择", Modifier.size(17.dp), tint = colors.primary)
+                else Text("选用", fontSize = 12.sp, color = if (hovered) colors.primary else colors.onSurfaceVariant)
+            }
+        }
+        StudioDivider()
+    }
+}
+
+@Composable
+internal fun ServiceDefaultRow(controller: AppController, onSelect: () -> Unit = {}) {
+    val colors = MaterialTheme.colorScheme
+    val following = controller.config.defaultModel.isBlank()
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            controller.chooseModel("")
+            onSelect()
+        }.padding(horizontal = 6.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("跟随服务端", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+            Text(controller.serviceDefaultModel, fontSize = 12.sp, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (following) Icon(AppIcons.Check, "已选择", Modifier.size(17.dp), tint = colors.primary)
+        else Text("使用默认模型", fontSize = 12.sp, color = colors.primary)
     }
 }
 

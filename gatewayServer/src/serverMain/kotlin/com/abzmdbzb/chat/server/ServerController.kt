@@ -5,19 +5,44 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.abzmdbzb.chat.core.catalog.ModelCatalog
 import com.abzmdbzb.chat.core.engine.GatewayEngine
+import com.abzmdbzb.chat.core.engine.ChatRequestContext
+import com.abzmdbzb.chat.core.engine.UpstreamAttempts
+import com.abzmdbzb.chat.core.engine.ChatResult
+import com.abzmdbzb.chat.core.protocol.ChatDelta
+import com.abzmdbzb.chat.core.protocol.linkToolResults
+import com.abzmdbzb.chat.core.model.newId
+import com.abzmdbzb.chat.core.model.AgentModelPolicy
+import com.abzmdbzb.chat.core.model.generationFor
+import com.abzmdbzb.chat.core.model.effectiveTemperature
+import com.abzmdbzb.chat.core.engine.requiredCapabilities
+import com.abzmdbzb.chat.core.chat.MessageTokens
+import com.abzmdbzb.chat.core.protocol.ToolSpec
+import com.abzmdbzb.chat.core.protocol.GenerationControls
+import com.abzmdbzb.chat.core.remote.RemoteModelsResponse
+import com.abzmdbzb.chat.model.ChatMessage
+import com.abzmdbzb.chat.core.remote.RemoteHealth
+import com.abzmdbzb.chat.core.tools.validateToolArguments
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.concurrent.atomic.AtomicInteger
 import com.abzmdbzb.chat.core.model.AppSettings
 import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.model.UpstreamBackupCodec
 import com.abzmdbzb.chat.core.model.UpstreamImportMode
 import com.abzmdbzb.chat.core.model.UpstreamImportSummary
 import com.abzmdbzb.chat.core.model.ProviderConfig
+import com.abzmdbzb.chat.core.model.ProtocolType
+import com.abzmdbzb.chat.core.model.ReasoningDirective
 import com.abzmdbzb.chat.core.model.ReasoningResolver
 import com.abzmdbzb.chat.core.remote.RemoteModelInfo
 import com.abzmdbzb.chat.core.net.createHttpTransport
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.nowMillis
-import com.abzmdbzb.chat.core.store.readTextFile
-import com.abzmdbzb.chat.core.store.writeTextFile
+import com.abzmdbzb.chat.core.store.writeAtomicTextFile
 import com.abzmdbzb.chat.ui.ProviderEditorHost
 import com.abzmdbzb.chat.ui.UpstreamConfigHost
 import kotlinx.serialization.Serializable
@@ -25,6 +50,33 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
+
+private const val INVALID_TOOL = "返回了未声明的工具或参数不合法，已拦截"
+
+internal class ModelRequest(
+    val messages: List<ChatMessage>,
+    val systemPrompt: String,
+    val temperature: Float?,
+    val tools: List<ToolSpec>,
+    val maxTokens: Int?,
+    val reasoningEffort: String?,
+    val reasoningBudget: Int?,
+    val serviceDefaults: Boolean,
+    val adaptiveThinking: Boolean,
+    val controls: GenerationControls = GenerationControls(),
+) {
+    val capabilities = requiredCapabilities(messages, tools)
+    fun fits(record: ModelCapabilityRecord?): Boolean {
+        val inputLimit = record?.maxInputTokens?.takeIf { it > 0 }
+        val context = record?.contextLength?.takeIf { it > 0 }
+        return (inputLimit == null || inputTokens <= inputLimit) && (context == null || inputTokens < context)
+    }
+
+    val inputTokens: Int by lazy {
+        val overhead = tools.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
+        MessageTokens.estimateTokens(messages) + MessageTokens.estimateTextTokens(systemPrompt.length + overhead + (controls.format?.toString()?.length ?: 0))
+    }
+}
 
 @Serializable
 data class ServerHttpSettings(
@@ -55,6 +107,10 @@ data class ServerHttpSettings(
     val autoRouteEnabled: Boolean = true,
     val autoRaceCandidates: Int = 3,
     val autoRaceTimeoutSec: Int = 55,
+    val maxConcurrentChats: Int = 4,
+    val maxRequestBytes: Int = 8 * 1024 * 1024,
+    val maxUpstreamAttempts: Int = 6,
+    val requestTimeoutSec: Int = 240,
 )
 
 private val serverJson = Json {
@@ -70,19 +126,22 @@ private val serverJson = Json {
 class ServerController(
     val dataDir: String = resolveDataDir(),
     autoStart: Boolean = true,
+    videoSubmitTimeoutMs: Long = 5 * 60 * 1000L,
+    videoRetryDelayMs: Long = 4_000L,
+    headless: Boolean = false,
 ) : ProviderEditorHost, UpstreamConfigHost {
     private val autoStartEnabled: Boolean = autoStart
     override val catalog: ModelCatalog = ModelCatalog(dataDir)
     override val engine: GatewayEngine = GatewayEngine(createHttpTransport())
     val embedding: EmbeddingService = EmbeddingService(engine)
-    val media: MediaGenerationService = MediaGenerationService(this, dataDir)
+    val media: MediaGenerationService = MediaGenerationService(this, dataDir, videoSubmitTimeoutMs, videoRetryDelayMs)
     private val configStore = ConfigStore(dataDir)
     val legacy: LegacyBridge = LegacyBridge()
 
     override var config by mutableStateOf(loadConfig())
         private set
 
-    var serverSettings by mutableStateOf(loadServerSettings())
+    var serverSettings by mutableStateOf(readServerSettings(dataDir, headless))
         private set
     var serverRunning by mutableStateOf(false)
         private set
@@ -97,6 +156,7 @@ class ServerController(
     val autoRouter: GatewayAutoRouter by lazy { GatewayAutoRouter(this) }
 
     private var httpServer: GatewayHttpServer? = null
+    internal val diagnostics = GatewayDiagnostics(dataDir)
 
     private fun loadConfig(): GatewayConfig {
         val loaded = configStore.load()
@@ -104,25 +164,10 @@ class ServerController(
         return loaded
     }
 
-    private fun serverSettingsPath(): String = "$dataDir/server_config.json"
-
-    private fun loadServerSettings(): ServerHttpSettings {
-        val text = readTextFile(serverSettingsPath()) ?: return ServerHttpSettings()
-        return runCatching { serverJson.decodeFromString<ServerHttpSettings>(text) }.getOrElse { ServerHttpSettings() }
-    }
-
-    private fun saveServerSettings(s: ServerHttpSettings) {
-        runCatching { writeTextFile(serverSettingsPath(), serverJson.encodeToString(ServerHttpSettings.serializer(), s)) }
-    }
-
     init {
         // 引擎失败回调 → 能力自学习（仅在服务端装配）
         engine.onAttemptFailure = { model, errorText, statusCode ->
             automation.onUpstreamError(model, errorText, statusCode)
-        }
-        // auto 路由 / 指定模型兜底时，实际命中的模型各自按自己的元数据解析思考参数
-        engine.reasoningDirectiveResolver = { model, requested, budget ->
-            ReasoningResolver.resolve(automation.modelRecord(model)?.reasoningSpec, requested, budget)
         }
         // 引擎成功回调 → 对应能力拒绝计数清零 + 撤销自学习限制
         engine.onAttemptSuccess = { model, usedKinds ->
@@ -130,7 +175,6 @@ class ServerController(
         }
         if (autoStart) {
             startServerInternal()
-            automation.start()
         }
     }
 
@@ -207,11 +251,19 @@ class ServerController(
         catalog.clearProvider(id)
     }
 
+    internal fun canonicalModel(model: String): String {
+        val id = model.trim()
+        if (id.isEmpty() || id == AUTO_MODEL_ID) return id
+        val target = automation.aliasTarget(id) ?: return id
+        val owner = config.providers.singleOrNull { it.enabled && id in it.models } ?: return id
+        return target.takeIf { it in owner.models } ?: id
+    }
+
     fun availableModels(): List<Pair<String, String>> {
         val result = ArrayList<Pair<String, String>>()
         for (p in config.providers.filter { it.enabled }) {
             for (m in engine.providerModels(p, catalog)) {
-                if (!LegacyBridge.isChatModel(m) || automation.isConfirmedDropped(m)) continue
+                if (!LegacyBridge.isChatModel(m) || automation.isConfirmedDropped(m) || canonicalModel(m) != m) continue
                 if (result.none { it.first == m }) result.add(m to p.name)
             }
         }
@@ -234,47 +286,235 @@ class ServerController(
         maxTokens: Int? = null,
         reasoningEffort: String? = null,
         reasoningBudget: Int? = null,
-        onDelta: suspend (com.abzmdbzb.chat.core.protocol.ChatDelta) -> Unit = {},
-    ): com.abzmdbzb.chat.core.engine.ChatResult {
-        val cfg = if (reasoningEffort.isNullOrBlank()) config else {
-            config.copy(settings = config.settings.copy(reasoningEffort = reasoningEffort))
+        requestId: String = newId("req"),
+        runId: String = "",
+        stepId: String = "",
+        preferredModel: String = "",
+        queueMs: Long = 0,
+        serviceDefaults: Boolean = true,
+        adaptiveThinking: Boolean = false,
+        controls: GenerationControls = GenerationControls(),
+        onDelta: suspend (ChatDelta) -> Unit = {},
+    ): ChatResult {
+        val start = nowMillis()
+        val count = AtomicInteger()
+        val limit = serverSettings.maxUpstreamAttempts.coerceIn(1, 16)
+        val context = ChatRequestContext(requestId, runId, stepId, canonicalModel(preferredModel))
+        val width = if (serverSettings.autoRouteEnabled) minOf(limit, serverSettings.autoRaceCandidates.coerceIn(1, 6)) else 1
+        val attempts = UpstreamAttempts(
+            firstOutputTimeoutMs = 30_000L,
+            remainingAttempts = { (limit - count.get()).coerceAtLeast(0) },
+            concurrency = serverSettings.maxConcurrentChats.coerceIn(1, 16) * width,
+        ) {
+            val attempt = count.incrementAndGet()
+            if (attempt <= limit) attempt else 0
         }
+        val text = StringBuilder()
+        val thinking = StringBuilder()
+        var firstMs: Long? = null
+        var lastMs = 0L
+        var selected = model
+        var selectedAttempt = ""
+        var state = "error"
+        var toolStatus = ""
+        try {
+            val response = withTimeoutOrNull(serverSettings.requestTimeoutSec.coerceIn(1, 900) * 1000L) {
+                withContext(context + attempts) {
+                    val linked = try {
+                        linkToolResults(messages)
+                    } catch (e: IllegalArgumentException) {
+                        return@withContext ChatResult(false, model = model, error = e.message)
+                    }
+                    val request = ModelRequest(linked, systemPrompt.ifBlank { config.settings.systemPrompt }, temperature,
+                        if (controls.choice == "none") emptyList() else tools, maxTokens, reasoningEffort,
+                        reasoningBudget, serviceDefaults, adaptiveThinking, controls)
+                    routeChat(canonicalModel(model), request) { d ->
+                        selected = d.actualModel.ifEmpty { selected }
+                        selectedAttempt = d.attemptId
+                        lastMs = nowMillis() - start
+                        if (firstMs == null && (d.content.isNotEmpty() || d.reasoning.isNotEmpty() || d.toolCalls.isNotEmpty())) firstMs = lastMs
+                        text.append(d.content)
+                        thinking.append(d.reasoning)
+                        if (d.toolCalls.isEmpty()) onDelta(d)
+                    }
+                }
+            }
+            val raw = response ?: ChatResult(
+                false, text.toString(), thinking.toString(), error = "网关请求超过总时限", model = selected,
+                requestId = requestId, attemptId = selectedAttempt,
+            )
+            selected = raw.model.ifEmpty { selected }
+            selectedAttempt = raw.attemptId.ifEmpty { selectedAttempt }
+            val valid = raw.toolCalls.all { call -> validTool(tools, call.name, call.arguments) }
+            if (raw.toolCalls.isNotEmpty()) toolStatus = if (valid) "valid" else "invalid"
+            if (!raw.success && raw.error?.contains(INVALID_TOOL) == true) toolStatus = "invalid"
+            val result = when {
+                !valid -> raw.copy(success = false, error = INVALID_TOOL, toolCalls = emptyList())
+                !raw.success -> raw.copy(toolCalls = emptyList())
+                else -> raw
+            }
+            if (result.success && result.toolCalls.isNotEmpty()) {
+                onDelta(ChatDelta(finishReason = "tool_calls", usage = result.usage, attemptId = selectedAttempt,
+                    actualModel = selected, toolCalls = result.toolCalls.mapIndexed { index, call ->
+                        com.abzmdbzb.chat.core.protocol.ToolCallDelta(index, call.id, call.name, call.arguments)
+                    }))
+            }
+            state = when {
+                response == null -> "timeout"
+                result.success -> "ok"
+                text.isNotEmpty() || thinking.isNotEmpty() -> "interrupted"
+                else -> "failed"
+            }
+            return result.copy(
+                requestId = requestId, attempts = minOf(count.get(), limit), elapsedMs = nowMillis() - start,
+                attemptId = selectedAttempt, model = selected,
+            )
+        } catch (e: CancellationException) {
+            state = if (e.message == "client disconnected") "disconnected" else "cancelled"
+            throw e
+        } finally {
+            diagnostics.record(context, selected, selectedAttempt, state, toolStatus, minOf(count.get(), limit),
+                queueMs, firstMs, lastMs, nowMillis() - start)
+        }
+    }
+
+    private fun validTool(tools: List<ToolSpec>, name: String, arguments: String): Boolean {
+        val spec = tools.firstOrNull { it.name == name } ?: return false
+        val args = runCatching { Json.parseToJsonElement(arguments) as? JsonObject }.getOrNull() ?: return false
+        return validateToolArguments(args, spec.parameters) == null
+    }
+
+    internal fun controlsError(
+        model: String,
+        controls: GenerationControls,
+        record: ModelCapabilityRecord? = automation.modelRecord(model),
+        cfg: GatewayConfig = config,
+    ): String? {
+        if (!controls.requested) return null
+        if (controls.topP != null && record?.topP == false) return "top_p 不受模型 $model 支持"
+        if (controls.forced && (record?.toolChoice == false || record?.capability("tools", nowMillis()) == false)) {
+            return "tool_choice 要求强制工具调用，模型 $model 不支持"
+        }
+        if (controls.format != null) {
+            val supported = if (controls.schema == null) record?.jsonOutput else record?.structuredOutputs
+            if (supported == false) return "response_format 指定的格式不受模型 $model 支持"
+        }
+        val declared = cfg.providers.filter { p -> p.enabled && p.models.any { it.trim() == model } }
+        val providers = declared.ifEmpty { cfg.providers.filter { it.enabled && it.id == record?.providerId } }
+        val errors = providers.map { controls.protocolError(it.protocol) }
+        return if (errors.all { it != null }) errors.firstOrNull() else null
+    }
+
+    internal fun incompatibleRequest(model: String, controls: GenerationControls): String? {
+        if (!controls.requested) return null
+        if (model != AUTO_MODEL_ID) return controlsError(model, controls)
+        val plan = autoRouter.loadPlan()
+        val errors = (plan.main + plan.fallback).map { controlsError(it, controls) }
+        if (errors.isEmpty() || errors.any { it == null }) return null
+        return "Auto 没有满足请求参数的候选模型，" + errors.distinct().take(3).joinToString("，")
+    }
+
+    internal suspend fun executeModel(
+        config: GatewayConfig,
+        model: String,
+        request: ModelRequest,
+        racing: Boolean = false,
+        onDelta: suspend (ChatDelta) -> Unit,
+    ): ChatResult {
+        val meta = automation.modelRecord(model)
+        controlsError(model, request.controls, meta, config)?.let { return ChatResult(false, model = model, error = it) }
+        val controls = request.controls.copy(
+            choice = request.controls.choice?.takeUnless { it == "auto" && meta?.toolChoice == false },
+            parallelSupported = meta?.parallelTools, stopSupported = meta?.stopSequences,
+        )
+        val now = nowMillis()
+        val denied = request.capabilities.firstOrNull { meta?.capability(it, now) == false }
+        if (denied != null) {
+            val capability = when (denied) {
+                "tools" -> "工具调用"
+                "vision" -> "图片理解"
+                else -> denied
+            }
+            return ChatResult(false, model = model, error = "模型 $model 不支持$capability，请更换模型")
+        }
+        val settings = config.settings
+        val alias = meta?.aliases?.singleOrNull { it in settings.modelParams && canonicalModel(it) == model }
+        val base = settings.modelParams[model] ?: settings.generationFor(alias ?: model)
+        val params = base.copy(
+            reasoningEffort = request.reasoningEffort?.takeIf { it.isNotBlank() } ?: base.reasoningEffort,
+            reasoningBudget = request.reasoningBudget ?: base.reasoningBudget,
+            temperature = request.temperature ?: base.temperature,
+        )
+        val spec = meta?.reasoningSpec
+        val generation = if (request.serviceDefaults && request.tools.isNotEmpty()) {
+            AgentModelPolicy.resolve(params, spec)
+        } else params
+        val protocol = config.providers.firstOrNull { it.enabled && it.id == meta?.providerId }?.protocol
+            ?: config.providers.singleOrNull { it.enabled && model in it.models }?.protocol
+        val off = ReasoningResolver.isOff(generation.reasoningEffort)
+        val nativeBudget = protocol == ProtocolType.GEMINI ||
+            (protocol == ProtocolType.ANTHROPIC && spec?.adaptive == null)
+        val budget = generation.reasoningBudget?.takeIf {
+            !off && it > 0 && (nativeBudget || spec != null && (spec.budgetField.isNotBlank() || spec.budgetMax > 0))
+        }
+        val resolved = ReasoningResolver.resolve(spec, generation.reasoningEffort, budget)?.takeIf {
+            it.effort == null || spec == null || it.effort in spec.tiers
+        }
+        val adaptive = protocol == ProtocolType.ANTHROPIC && spec?.supported != false && spec?.adaptive != false &&
+            !off && budget == null && (request.adaptiveThinking || (spec?.adaptive == true && resolved != null))
+        val directive = when {
+            adaptive -> (resolved ?: ReasoningDirective()).copy(adaptive = true)
+            protocol == ProtocolType.ANTHROPIC && controls.forced && !off -> null
+            else -> resolved
+        }
+        val temperature = if (request.serviceDefaults) generation.effectiveTemperature() else request.temperature
+        val maximum = meta?.maxOutputTokens?.takeIf { it > 0 }
+        val desired = request.maxTokens?.takeIf { it > 0 } ?: if (request.serviceDefaults) {
+            generation.maxTokens.takeIf { it > 0 } ?: maximum?.takeUnless { it == meta?.contextLength }
+        } else null
+        val room = meta?.contextLength?.takeIf { it > 0 }?.let { it - request.inputTokens }
+        if (!request.fits(meta)) return ChatResult(false, model = model, error = "输入内容超过模型上下文，未提交上游")
+        val maxTokens = desired?.coerceAtMost(maximum ?: Int.MAX_VALUE)?.coerceAtMost(room ?: Int.MAX_VALUE)
+        val checked: suspend (ChatDelta) -> Unit = { delta ->
+            if (delta.toolCalls.isNotEmpty()) {
+                val valid = delta.toolCalls.all { validTool(request.tools, it.name, it.arguments) }
+                diagnostics.recordTools(model, valid)
+                if (!valid) throw com.abzmdbzb.chat.core.protocol.RejectedOutput(INVALID_TOOL)
+            }
+            onDelta(delta)
+        }
+        return if (racing) engine.chatCancelNeutral(
+            config, model, request.messages, request.systemPrompt, temperature, request.tools, maxTokens, directive, meta?.streaming != false, controls, checked,
+        ) else engine.chatWithDirective(
+            config, model, request.messages, request.systemPrompt, temperature, request.tools, maxTokens, directive, meta?.streaming != false, controls, checked,
+        )
+    }
+
+    private suspend fun routeChat(
+        model: String,
+        request: ModelRequest,
+        onDelta: suspend (ChatDelta) -> Unit,
+    ): ChatResult {
+        val cfg = config
         if (model == AUTO_MODEL_ID) {
             if (!serverSettings.autoRouteEnabled) {
                 return com.abzmdbzb.chat.core.engine.ChatResult(
                     success = false, error = "Auto 路由未启用，请在「服务设置」中开启", model = model,
                 )
             }
-            return autoRouter.chatAuto(cfg, messages, systemPrompt, temperature, tools, maxTokens, onDelta)
+            return autoRouter.chatAuto(cfg, request, onDelta)
         }
-        // 指定模型：按该模型真实思考形态（档位/开关/预算）解析成上游参数；模型不支持时直接省略
-        val requestedEffort = reasoningEffort?.takeIf { it.isNotBlank() } ?: config.settings.reasoningEffort
-        val directive = ReasoningResolver.resolve(
-            automation.modelRecord(model)?.reasoningSpec,
-            requestedEffort,
-            reasoningBudget,
-        )
-        val result = engine.chatWithDirective(
-            config = cfg,
-            model = model,
-            messages = messages,
-            systemPrompt = systemPrompt,
-            temperature = temperature,
-            tools = tools,
-            maxTokens = maxTokens,
-            reasoningDirective = directive,
-            onDelta = onDelta,
-        )
+        val result = executeModel(cfg, model, request, onDelta = onDelta)
         if (!result.success && result.content.isEmpty() && result.reasoning.isEmpty() && serverSettings.autoRouteEnabled) {
             if (autoRouter.loadPlan(cfg).specifiedFallback) {
                 val fallbackResult = try {
-                    autoRouter.chatSpecifiedFallback(cfg, model, messages, systemPrompt, temperature, tools, maxTokens, onDelta)
+                    autoRouter.chatSpecifiedFallback(cfg, model, request, onDelta)
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (_: Throwable) {
                     null
                 }
-                if (fallbackResult?.success == true) return fallbackResult
+                if (fallbackResult != null && (fallbackResult.success || fallbackResult.content.isNotEmpty() || fallbackResult.reasoning.isNotEmpty())) return fallbackResult
             }
         }
         return result
@@ -292,7 +532,7 @@ class ServerController(
     }
 
     fun remoteModels(): List<RemoteModelInfo> {
-        // 远程客户端尚未认识 auto 虚拟模型时保持原有模型清单；OpenAI 入口与 /api/models 单独追加 auto
+        val now = nowMillis()
         return availableModels().filter { it.first != AUTO_MODEL_ID }
             .map { (id, provider) ->
                 val rec = automation.modelRecord(id)
@@ -301,12 +541,30 @@ class ServerController(
                     provider = provider,
                     contextLength = rec?.contextLength,
                     maxOutputTokens = rec?.maxOutputTokens,
+                    maxInputTokens = rec?.maxInputTokens,
                     reasoning = rec?.reasoningSpec,
-                    tools = rec?.tools,
-                    vision = rec?.vision,
+                    tools = rec?.capability("tools", now),
+                    vision = rec?.capability("vision", now),
                     aliases = rec?.aliases.orEmpty(),
                 )
             }
+    }
+
+    fun modelCatalog(): RemoteModelsResponse {
+        val remote = remoteModels()
+        val models = if (serverSettings.autoRouteEnabled && remote.isNotEmpty()) {
+            val plan = autoRouter.loadPlan()
+            val candidates = (plan.main + plan.fallback).toSet()
+            val pool = remote.filter { it.id in candidates }
+            fun support(field: (RemoteModelInfo) -> Boolean?): Boolean? = when {
+                pool.any { field(it) == true } -> true
+                pool.isNotEmpty() && pool.all { field(it) == false } -> false
+                else -> null
+            }
+            listOf(RemoteModelInfo(AUTO_MODEL_ID, "Auto 智能路由", tools = support { it.tools }, vision = support { it.vision })) + remote
+        } else remote
+        val default = canonicalModel(config.defaultModel).takeIf { id -> models.any { it.id == id } } ?: models.firstOrNull()?.id.orEmpty()
+        return RemoteModelsResponse(models, default, serviceDefaults = true)
     }
 
     /** 当前可用模型的上游别名表：规范模型 ID -> 别名列表。 */
@@ -338,8 +596,8 @@ class ServerController(
         return result.distinct().ifEmpty { listOf("127.0.0.1") }
     }
 
-    fun updateServerSettings(host: String, port: Int, accessToken: String) {
-        updateServerSettings(
+    fun updateServerSettings(host: String, port: Int, accessToken: String): Boolean {
+        return updateServerSettings(
             serverSettings.copy(
                 host = host.trim().ifBlank { "0.0.0.0" },
                 port = port.coerceIn(1024, 65535),
@@ -348,7 +606,7 @@ class ServerController(
         )
     }
 
-    fun updateServerSettings(next: ServerHttpSettings) {
+    fun updateServerSettings(next: ServerHttpSettings): Boolean {
         val cleaned = next.copy(
             host = next.host.trim().ifBlank { "0.0.0.0" },
             port = next.port.coerceIn(1024, 65535),
@@ -362,6 +620,10 @@ class ServerController(
             smtpSecurity = next.smtpSecurity.trim().lowercase().let { if (it in setOf("starttls", "ssl", "none")) it else "starttls" },
             autoRaceCandidates = next.autoRaceCandidates.coerceIn(1, 6),
             autoRaceTimeoutSec = next.autoRaceTimeoutSec.coerceIn(5, 180),
+            maxConcurrentChats = next.maxConcurrentChats.coerceIn(1, 16),
+            maxRequestBytes = next.maxRequestBytes.coerceIn(1024, 32 * 1024 * 1024),
+            maxUpstreamAttempts = next.maxUpstreamAttempts.coerceIn(1, 16),
+            requestTimeoutSec = next.requestTimeoutSec.coerceIn(1, 900),
             notifyEmail = next.notifyEmail.trim(),
             smtpHost = next.smtpHost.trim(),
             smtpUser = next.smtpUser.trim(),
@@ -369,15 +631,23 @@ class ServerController(
         )
         val restart = cleaned.host != serverSettings.host ||
             cleaned.port != serverSettings.port ||
-            cleaned.accessToken != serverSettings.accessToken
+            cleaned.accessToken != serverSettings.accessToken ||
+            cleaned.maxConcurrentChats != serverSettings.maxConcurrentChats ||
+            cleaned.maxRequestBytes != serverSettings.maxRequestBytes
+        try {
+            writeAtomicTextFile("$dataDir/server_config.json", serverJson.encodeToString(ServerHttpSettings.serializer(), cleaned))
+        } catch (_: Exception) {
+            notice = "服务配置保存失败，保留原配置。请检查数据目录权限和剩余空间。"
+            return false
+        }
         serverSettings = cleaned
-        saveServerSettings(cleaned)
         if (restart) {
             stopServerInternal()
             startServerInternal()
         }
         if (autoStartEnabled) automation.onSettingsChanged()
         tick()
+        return true
     }
 
     private fun startServerInternal() {
@@ -389,6 +659,7 @@ class ServerController(
             httpServer = srv
             serverRunning = true
             serverError = null
+            if (autoStartEnabled) automation.start()
         } catch (t: Throwable) {
             serverRunning = false
             serverError = t.message ?: t::class.simpleName ?: "端口监听失败"
@@ -408,9 +679,91 @@ class ServerController(
     }
 
     companion object {
+        internal fun readServerSettings(dataDir: String, headless: Boolean = false): ServerHttpSettings {
+            val file = File(dataDir, "server_config.json")
+            if (java.nio.file.Files.notExists(file.toPath())) {
+                return if (headless) ServerHttpSettings(host = "127.0.0.1") else ServerHttpSettings()
+            }
+            return try {
+                serverJson.decodeFromString<ServerHttpSettings>(file.readText()).also {
+                    require(it.host.isNotBlank() && it.port in 1..65535)
+                }
+            } catch (_: Exception) {
+                throw IllegalStateException("无法读取 server_config.json，请检查文件内容、权限和监听地址")
+            }
+        }
+
         fun resolveDataDir(): String {
             System.getProperty("abzmdbzb.server.dataDir")?.takeIf { it.isNotBlank() }?.let { return it }
             return File(System.getProperty("user.home"), ".abzmdbzb-gateway").absolutePath
         }
+    }
+}
+
+internal class GatewayDiagnostics(dataDir: String) {
+    private data class Sample(val time: Long, val model: String, val state: String, val tool: String, val first: Long?)
+    private val recent = ArrayDeque<Sample>()
+    private val toolAttempts = ArrayDeque<Sample>()
+    private val log = File(dataDir, "requests.log")
+
+    private fun prune(now: Long) {
+        while (recent.isNotEmpty() && (recent.size > 256 || now - recent.first().time > 300_000L)) recent.removeFirst()
+    }
+
+    @Synchronized
+    fun record(
+        context: ChatRequestContext, model: String, attempt: String, state: String, tool: String,
+        attempts: Int, queueMs: Long, first: Long?, last: Long, elapsed: Long,
+    ) {
+        val now = nowMillis()
+        recent.addLast(Sample(now, model, state, tool, first))
+        prune(now)
+        fun identifier(value: String) = value.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{1,64}")) }.orEmpty()
+        val entry = buildJsonObject {
+            put("at", now)
+            put("requestId", identifier(context.requestId))
+            put("runId", identifier(context.runId))
+            put("stepId", identifier(context.stepId))
+            put("attempt", attempt)
+            put("state", state)
+            put("tool", tool)
+            put("attempts", attempts)
+            put("queueMs", queueMs)
+            if (first != null) put("firstMs", first)
+            put("lastMs", last)
+            put("elapsedMs", elapsed)
+        }
+        runCatching {
+            if (log.length() > 2_000_000L) java.nio.file.Files.move(
+                log.toPath(), File(log.parentFile, "requests.log.1").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+            log.appendText("$entry\n")
+        }
+    }
+
+    @Synchronized
+    fun recordTools(model: String, valid: Boolean) {
+        toolAttempts.addLast(Sample(nowMillis(), model, "", if (valid) "valid" else "invalid", null))
+        if (toolAttempts.size > 256) toolAttempts.removeFirst()
+    }
+
+    @Synchronized
+    fun invalidTools(model: String): Int {
+        val cutoff = nowMillis() - 300_000L
+        val samples = toolAttempts.filter { it.model == model && it.time > cutoff }
+        return samples.count { it.tool == "invalid" } * 100 / maxOf(1, samples.size)
+    }
+
+    @Synchronized
+    fun health(base: RemoteHealth): RemoteHealth {
+        prune(nowMillis())
+        val results = recent.filterNot { it.state == "cancelled" || it.state == "disconnected" }
+        val first = results.mapNotNull { it.first }.sorted()
+        return base.copy(
+            modelStatus = when (results.lastOrNull()?.state) { null -> "unknown"; "ok" -> "ok"; else -> "degraded" },
+            recentRequests = results.size, recentFailures = results.count { it.state != "ok" },
+            recentCancellations = recent.size - results.size,
+            firstDeltaP95Ms = first.getOrNull((first.size * 95 + 99) / 100 - 1),
+        )
     }
 }

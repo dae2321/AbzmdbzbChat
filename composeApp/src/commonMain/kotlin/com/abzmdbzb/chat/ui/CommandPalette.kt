@@ -1,7 +1,6 @@
 package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,7 +50,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.abzmdbzb.chat.AppController
+import com.abzmdbzb.chat.model.TaskStage
+import com.abzmdbzb.chat.model.currentRun
 import com.abzmdbzb.chat.ui.theme.appMonoFont
 import com.abzmdbzb.chat.ui.theme.appSansFont
 
@@ -65,12 +67,17 @@ private data class PaletteCommand(
 )
 
 @Composable
-fun CommandPalette(
+internal fun CommandPalette(
     controller: AppController,
     onDismiss: () -> Unit,
     onRename: () -> Unit,
     onOpenModels: () -> Unit,
     onToggleTerminal: () -> Unit,
+    onToggleGit: (() -> Unit)? = null,
+    onFiles: ((ProjectFileMode) -> Unit)? = null,
+    onSidebar: (() -> Unit)? = null,
+    onOverview: (() -> Unit)? = null,
+    onShortcuts: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val conv = controller.activeConversation()
@@ -80,18 +87,40 @@ fun CommandPalette(
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
-    val commands = remember(controller.ticker, controller.config, conv.id, conv.archived, conv.title, generating, controller.config.settings.alwaysAllowTools, conv.approvedTools) {
+    val stage = conv.currentRun()?.stage
+    val commands = remember(stage, controller.generatingConversationId, controller.ticker, controller.config, conv.id, conv.archived, conv.title, generating, controller.config.settings.alwaysAllowTools, conv.approvedTools) {
         buildList {
             add(PaletteCommand("new", "新建对话", "在当前工作区创建空白会话", "Ctrl N", "会话") { controller.newConversation() })
             add(PaletteCommand("search", "搜索历史对话", "按语义匹配之前聊过的内容", "Ctrl F", "会话") { controller.searchOpen = true })
             add(PaletteCommand("rename", "重命名当前对话", conv.title, "", "会话") { onRename() })
             add(PaletteCommand("archive", if (conv.archived) "取消归档当前对话" else "归档当前对话", conv.title, "", "会话") { controller.archiveConversation(conv.id, archived = !conv.archived) })
             if (generating) {
-                add(PaletteCommand("stop", "停止生成", "中止当前 Agent 运行", "", "会话") { controller.stopGeneration() })
+                if (controller.generatingConversationId == conv.id) {
+                    add(PaletteCommand("stop", "停止生成", "保留已收到的回复和工具回执", "Ctrl .", "会话") { controller.stopGeneration() })
+                } else {
+                    val running = controller.generatingConversationId
+                    if (running != null) add(PaletteCommand("running", "返回后台任务", group = "会话") { controller.selectConversation(running) })
+                }
+            } else if (stage == TaskStage.REVIEW) {
+                add(PaletteCommand("review-last", "核对操作结果", "继续前需要确认实际状态", "Ctrl Shift R", "会话") { onOverview?.invoke() })
+            } else if (stage?.resumable == true) {
+                add(PaletteCommand("continue", "继续任务", "沿用检查点及已有工具回执", "Ctrl Shift R", "会话") { controller.continueTask() })
             } else if (conv.messages.any { it.role == com.abzmdbzb.chat.model.Role.USER }) {
                 add(PaletteCommand("retry", "重新生成上一条回复", "从最后一条用户消息重试", "", "会话") { controller.retryLast() })
             }
-            add(PaletteCommand("terminal", "展开 / 收起内置终端", "在当前工作区打开本地 shell", "", "工具") { onToggleTerminal() })
+            if (onFiles != null) {
+                add(PaletteCommand("find-file", "查找项目文件", "按名称或路径定位文件并引用行段", "Ctrl P", "项目") { onFiles(ProjectFileMode.NAMES) })
+                add(PaletteCommand("find-text", "搜索项目内容", "查找当前项目中的文本", "Ctrl Shift F", "项目") { onFiles(ProjectFileMode.CONTENT) })
+                add(PaletteCommand("tree", "浏览项目文件树", "", "", "项目") { onFiles(ProjectFileMode.TREE) })
+            }
+            if (onSidebar != null) add(PaletteCommand("sidebar", "切换项目侧栏", "", "Ctrl B", "视图", onSidebar))
+            if (onOverview != null) add(PaletteCommand("tasks", "任务进度与操作记录", "", "", "视图", onOverview))
+            if (onShortcuts != null) add(PaletteCommand("shortcuts", "键盘快捷键", "", "Ctrl /", "视图", onShortcuts))
+            if (onToggleGit != null) {
+                add(PaletteCommand("git", "Git 项目改动", "查看文件差异、暂存和本地提交", "Ctrl Shift G", "工具", onToggleGit))
+            }
+            add(PaletteCommand("terminal", "展开 / 收起内置终端", "在项目底部显示或隐藏终端", "Ctrl `", "工具") { onToggleTerminal() })
+            add(PaletteCommand("reconnect", "重新连接网关", "检查连接并刷新模型列表，不重发消息", "", "工具", controller::refreshGateway))
             add(PaletteCommand("models", "切换模型…", "打开模型选择弹窗", "", "工具") { onOpenModels() })
             if (conv.approvedTools.isNotEmpty()) {
                 add(PaletteCommand("clear-conv-tools", "清除本对话允许的工具", conv.approvedTools.joinToString("、"), "", "权限") {
@@ -132,28 +161,26 @@ fun CommandPalette(
         keyword.isBlank() || c.title.contains(keyword, true) || c.subtitle.contains(keyword, true) || c.group.contains(keyword, true)
     }
 
-    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
-    LaunchedEffect(keyword) { selected = 0 }
     LaunchedEffect(selected) {
-        if (filtered.isNotEmpty() && selected in filtered.indices) {
-            runCatching { listState.animateScrollToItem(selected) }
+        if (selected in filtered.indices && listState.layoutInfo.visibleItemsInfo.none { it.index == selected }) {
+            listState.requestScrollToItem(selected)
         }
     }
 
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
-    val scale by animateFloatAsState(if (shown) 1f else 0.97f, spring(dampingRatio = 0.85f, stiffness = 520f), label = "palScale")
     val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(160), label = "palAlpha")
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        LaunchedEffect(Unit) { focusRequester.requestFocus() }
         Box(Modifier.padding(24.dp)) {
             Column(
-                Modifier.widthIn(max = 600.dp).fillMaxWidth()
-                    .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
-                    .shadow(30.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
-                    .clip(RoundedCornerShape(16.dp))
+                Modifier.widthIn(max = 670.dp).fillMaxWidth()
+                    .graphicsLayer { this.alpha = alpha }
+                    .shadow(14.dp, RoundedCornerShape(12.dp), ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(studioDialogSurface())
-                    .border(1.dp, colors.outline.copy(alpha = 0.85f), RoundedCornerShape(16.dp)),
+                    .border(1.dp, colors.outline.copy(alpha = 0.85f), RoundedCornerShape(12.dp)),
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
@@ -163,7 +190,7 @@ fun CommandPalette(
                     Spacer(Modifier.width(12.dp))
                     BasicTextField(
                         value = keyword,
-                        onValueChange = { keyword = it },
+                        onValueChange = { keyword = it; selected = 0; listState.requestScrollToItem(0) },
                         modifier = Modifier.weight(1f).focusRequester(focusRequester).onPreviewKeyEvent { e ->
                             if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                             when (e.key) {
@@ -202,7 +229,7 @@ fun CommandPalette(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 390.dp).padding(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp).padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         itemsIndexed(filtered, key = { _, c -> c.id }) { index, c ->
@@ -250,7 +277,7 @@ fun CommandPalette(
                     Kbd("Enter"); Text("执行", fontSize = 11.sp, color = colors.onSurfaceVariant)
                     Kbd("Esc"); Text("关闭", fontSize = 11.sp, color = colors.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
-                    Text("Command Palette", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f), fontFamily = appMonoFont())
+                    Text("${filtered.size} 项命令", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f), fontFamily = appMonoFont())
                 }
             }
         }

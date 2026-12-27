@@ -12,7 +12,6 @@ import java.awt.Image
 import java.awt.RenderingHints
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
-import java.awt.datatransfer.StringSelection
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -22,12 +21,6 @@ import java.util.Base64
 import javax.imageio.ImageIO
 import javax.swing.JFileChooser
 import org.jetbrains.skia.Image as SkiaImage
-
-actual fun copyText(text: String) {
-    runCatching {
-        Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
-    }
-}
 
 private const val MAX_ATTACHMENTS = 6
 private const val MAX_TEXT_BYTES = 512 * 1024
@@ -190,7 +183,10 @@ private fun encodePng(image: BufferedImage): ByteArray {
     return out.toByteArray()
 }
 @Composable
-actual fun rememberAttachmentPicker(onPicked: (List<PastedAttachment>) -> Unit): AttachmentPickerHandle {
+actual fun rememberAttachmentPicker(
+    onSpoken: (String) -> Unit,
+    onPicked: (List<PastedAttachment>) -> Unit,
+): AttachmentPickerHandle {
     val currentOnPicked by rememberUpdatedState(onPicked)
     return remember {
         AttachmentPickerHandle {
@@ -207,4 +203,3 @@ actual fun rememberAttachmentPicker(onPicked: (List<PastedAttachment>) -> Unit):
         }
     }
 }
-

@@ -23,6 +23,7 @@ class AppControllerFeaturesTest {
         System.setProperty("user.home", tempHome.absolutePath)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
+            com.abzmdbzb.chat.core.store.ConfigStore().save(localTestConfig())
             val controller = AppController(scope)
 
             // 默认智能体与新建会话绑定
@@ -99,6 +100,22 @@ class AppControllerFeaturesTest {
         } finally {
             terminal.stop()
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun terminalRejectsMissingWorkspaceInsteadOfWritingInAnotherFolder() {
+        val terminal = createLocalTerminal()
+        val dir = Files.createTempDirectory("terminal-parent").toFile()
+        val output = StringBuffer()
+        val exit = CountDownLatch(1)
+        try {
+            terminal.start(File(dir, "missing").absolutePath, { output.append(it) }, { exit.countDown() })
+            assertTrue(exit.await(2, TimeUnit.SECONDS))
+            assertTrue(output.contains("工作目录"))
+        } finally {
+            terminal.stop()
+            dir.delete()
         }
     }
 }

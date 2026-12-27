@@ -65,6 +65,36 @@ class AgentExecutionTest {
     }
 
     @Test
+    fun persistentTerminalDistinguishesShellExitFromTimeoutAndRestarts() {
+        val session = PersistentTerminalSession()
+        try {
+            val exit = session.run("exit 7", ".", 4)
+            assertFalse(exit.contains("超时"), exit)
+            assertTrue(exit.contains("退出码: 7"), exit)
+            val next = session.run("echo restarted", ".", 4)
+            assertTrue(next.contains("restarted"), next)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    fun persistentTerminalPreservesCompletionAndTailAfterLargeOutput() {
+        val session = PersistentTerminalSession()
+        try {
+            val command = if (System.getProperty("os.name").lowercase().contains("win"))
+                "for /L %i in (1,1,6000) do @echo ${"a".repeat(100)}%i"
+            else "for i in {1..6000}; do echo ${"a".repeat(100)}\$i; done"
+            val result = session.run(command, ".", 8)
+            assertTrue(result.contains("退出码: 0"), result.take(150))
+            assertTrue(result.contains("a6000"), result.takeLast(150))
+            assertTrue(result.contains("已截断"))
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
     fun persistentTerminalKeepsSessionStateBetweenCommands() {
         val dir = Files.createTempDirectory("abz-pterm").toFile()
         val session = PersistentTerminalSession()

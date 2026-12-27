@@ -1,7 +1,6 @@
 package com.abzmdbzb.chat
 
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -18,21 +17,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.CompositionLocalProvider
+import com.abzmdbzb.chat.ui.LocalWorkspaceView
+import com.abzmdbzb.chat.ui.rememberWorkspaceView
 import com.abzmdbzb.chat.ui.BrandLogo
-import com.abzmdbzb.chat.ui.BrandSplashScreen
 import com.abzmdbzb.chat.ui.theme.AppTheme
-import kotlinx.coroutines.delay
 
 @Composable
 fun App(onDarkThemeChanged: ((Boolean) -> Unit)? = null) {
@@ -41,46 +38,33 @@ fun App(onDarkThemeChanged: ((Boolean) -> Unit)? = null) {
     DisposableEffect(controller) {
         onDispose { controller.shutdown() }
     }
-    var showSplash by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) {
-        delay(1550)
-        showSplash = false
-    }
     val dark = when (controller.config.settings.themeMode) {
         "dark" -> true
         "light" -> false
         else -> isSystemInDarkTheme()
     }
-    Crossfade(targetState = dark, animationSpec = tween(360), label = "theme") { isDark ->
-        AppTheme(darkTheme = isDark) {
+    val screen: @Composable (Boolean) -> Unit = { isDark ->
+        AppTheme(darkTheme = isDark, desktopClient = controller.workspaceMode) {
             LaunchedEffect(isDark) { onDarkThemeChanged?.invoke(isDark) }
-            Crossfade(
-                targetState = showSplash,
-                animationSpec = tween(420, easing = FastOutSlowInEasing),
-                label = "splash",
-            ) { splash ->
-                if (splash) {
-                    BrandSplashScreen()
-                } else {
-                    // 页面由 ui.* 插件注册到 ui.pages 服务，这里只按注册表渲染
-                    val pages = remember(controller.ticker) { controller.rootPages() }
-                    val target = when {
-                        controller.settingsOpen && pages.any { it.id == "settings" } -> "settings"
-                        pages.any { it.id == "chat" } -> "chat"
-                        pages.isNotEmpty() -> pages.first().id
-                        else -> "__missing__"
-                    }
-                    Crossfade(targetState = target, animationSpec = tween(260), label = "screen") { pageId ->
-                        val page = pages.firstOrNull { it.id == pageId }
-                        if (page != null) {
-                            page.content(controller)
-                        } else {
-                            MissingPages(controller)
-                        }
-                    }
-                }
+            val pages = remember(controller.ticker) { controller.rootPages() }
+            val target = when {
+                controller.settingsOpen && pages.any { it.id == "settings" } -> "settings"
+                pages.any { it.id == "chat" } -> "chat"
+                pages.isNotEmpty() -> pages.first().id
+                else -> "__missing__"
             }
+            val render: @Composable (String) -> Unit = { pageId ->
+                val page = pages.firstOrNull { it.id == pageId }
+                if (page != null) page.content(controller) else MissingPages(controller)
+            }
+            if (controller.workspaceMode) render(target)
+            else Crossfade(targetState = target, animationSpec = tween(260), label = "screen", content = render)
         }
+    }
+    if (controller.workspaceMode) {
+        CompositionLocalProvider(LocalWorkspaceView provides rememberWorkspaceView()) { screen(dark) }
+    } else {
+        Crossfade(targetState = dark, animationSpec = tween(360), label = "theme", content = screen)
     }
 }
 

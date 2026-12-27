@@ -1,19 +1,22 @@
 package com.abzmdbzb.chat.server
 
 import com.abzmdbzb.chat.core.engine.ChatResult
-import com.abzmdbzb.chat.core.engine.requiredCapabilities
+import com.abzmdbzb.chat.core.engine.UpstreamAttempts
+import com.abzmdbzb.chat.core.engine.AutoBatch
 import com.abzmdbzb.chat.core.model.GatewayConfig
+import com.abzmdbzb.chat.core.engine.ChatRequestContext
 import com.abzmdbzb.chat.core.protocol.ChatDelta
-import com.abzmdbzb.chat.core.protocol.ToolSpec
 import com.abzmdbzb.chat.core.store.nowMillis
-import com.abzmdbzb.chat.model.ChatMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 /** 虚拟模型 ID：自动路由 / 竞速 / 兜底。 */
 const val AUTO_MODEL_ID = "auto"
@@ -66,12 +69,22 @@ class GatewayAutoRouter(private val controller: ServerController) {
         /** auto_route.json race.bottom_seconds：首字兜底期限（秒，0 = 不覆盖服务端竞速超时） */
         val bottomSeconds: Double = 0.0,
         val hedgeSeconds: Double = 0.0,
+        val unavailable: Boolean = false,
+        internal val providers: Map<String, Set<String>> = emptyMap(),
     )
 
     fun availableModels(): List<String> =
         controller.availableModels().map { it.first }.filter { it != AUTO_MODEL_ID }
 
-    fun loadPlan(config: GatewayConfig = controller.config): RoutePlan {
+    private fun batch(pool: List<String>, size: Int, amdSlots: Int): List<String> {
+        if (amdSlots <= 0) return pool.take(size)
+        var amd = 0
+        return pool.asSequence().filter { !it.startsWith("amd/", true) || ++amd <= amdSlots }.take(size).toList()
+    }
+
+    fun loadPlan(config: GatewayConfig = controller.config): RoutePlan = buildPlan(config, null)
+
+    private fun buildPlan(config: GatewayConfig, request: ModelRequest?): RoutePlan {
         val availableList = availableModels()
         val available = availableList.toSet()
         if (available.isEmpty()) {
@@ -84,16 +97,16 @@ class GatewayAutoRouter(private val controller: ServerController) {
             data != null -> "auto_route.json"
             else -> "default"
         }
-        val preference = data?.preference?.map { it.trim() }?.filter { it in available }.orEmpty()
+        val preference = data?.preference?.map(controller::canonicalModel)?.filter { it in available }.orEmpty()
             .ifEmpty { availableList }
-        val flagshipRaw = data?.flagshipModels?.map { it.trim() }.orEmpty()
+        val flagshipRaw = data?.flagshipModels?.map(controller::canonicalModel).orEmpty()
         val mainPoolRaw = if (flagshipRaw.isEmpty() || "*" in flagshipRaw) preference else flagshipRaw.filter { it in available }
         val orderedMain = LinkedHashSet<String>()
         preference.filter { it in mainPoolRaw }.forEach { orderedMain.add(it) }
         mainPoolRaw.filter { it in available }.forEach { orderedMain.add(it) }
         if (orderedMain.isEmpty()) preference.forEach { orderedMain.add(it) }
 
-        val fallbackRaw = data?.fallbackModels?.map { it.trim() }?.filter { it in available }.orEmpty()
+        val fallbackRaw = data?.fallbackModels?.map(controller::canonicalModel)?.filter { it in available }.orEmpty()
         val fallbackOrdered = LinkedHashSet<String>()
         fallbackRaw.filterNot { it in orderedMain }.forEach { fallbackOrdered.add(it) }
         preference.filterNot { it in orderedMain }.forEach { fallbackOrdered.add(it) }
@@ -125,18 +138,17 @@ class GatewayAutoRouter(private val controller: ServerController) {
         )
         val bottomSeconds = raceNum("bottom_seconds", 0.0).coerceAtLeast(0.0)
         val hedgeSeconds = raceNum("hedge_seconds", 0.0).coerceAtLeast(0.0)
-        fun limitAmd(list: List<String>): List<String> {
-            if (amdSlots <= 0) return list
-            val amd = list.filter { it.lowercase().startsWith("amd/") }
-            if (amd.size <= amdSlots) return list
-            val keep = amd.take(amdSlots).toSet()
-            return list.filter { !it.lowercase().startsWith("amd/") || it in keep }
-        }
-        val orderedMainAll = limitAmd(orderedMain.toList())
-        val mainLimit = if (raceEnabled) minOf(maxCandidates, raceKeys, orderedMainAll.size).coerceAtLeast(1) else 1
-        val main = orderedMainAll.take(mainLimit)
-        val restMain = orderedMainAll.drop(mainLimit)
-        val fallback = limitAmd((restMain + fallbackOrdered).distinct())
+        fun eligible(pool: Collection<String>) = if (request == null) pool.toList()
+            else capabilityFiltered(pool.toList(), request)
+        val primary = eligible(orderedMain)
+        val secondary = eligible(fallbackOrdered)
+        val providers = if (request == null) null
+            else controller.engine.autoProviders(config, primary + secondary, request.controls)
+        val availableNow = providers?.keys
+        val orderedMainAll = if (availableNow == null) primary else primary.filter { it in availableNow }
+        val mainLimit = if (raceEnabled) minOf(maxCandidates, raceKeys) else 1
+        val main = batch(orderedMainAll, mainLimit, amdSlots)
+        val fallback = (orderedMainAll - main.toSet()) + secondary.filter { availableNow == null || it in availableNow }
         return RoutePlan(
             main = main,
             fallback = fallback,
@@ -148,46 +160,95 @@ class GatewayAutoRouter(private val controller: ServerController) {
             raceTuning = tuning,
             bottomSeconds = bottomSeconds,
             hedgeSeconds = hedgeSeconds,
+            unavailable = availableNow?.isEmpty() == true && (primary.isNotEmpty() || secondary.isNotEmpty()),
+            providers = providers.orEmpty(),
         )
     }
 
+    private data class RaceWindow(
+        val width: Int,
+        val held: Int,
+        val standby: Int,
+        val delayMs: Long,
+        val amdSlots: Int,
+    )
+
+    private fun raceWindow(plan: RoutePlan, main: List<String>, rest: List<String>): RaceWindow {
+        val represented = mutableSetOf<String>()
+        var duplicate = -1
+        for ((i, model) in main.withIndex()) {
+            val providers = plan.providers[model].orEmpty()
+            if (i > 0 && providers.isNotEmpty() && providers.all { it in represented }) duplicate = i
+            represented.addAll(providers)
+        }
+        val amd = main.count { it.startsWith("amd/", true) }
+        val standby = if (duplicate < 0) -1 else rest.indexOfFirst { model ->
+            val providers = plan.providers[model].orEmpty()
+            providers.isNotEmpty() && providers.none { it in represented } &&
+                (plan.amdMainSlots <= 0 || !model.startsWith("amd/", true) || amd < plan.amdMainSlots ||
+                    main[duplicate].startsWith("amd/", true))
+        }
+        return RaceWindow(main.size, duplicate.takeIf { standby >= 0 } ?: -1,
+            if (standby < 0) -1 else main.size + standby, (plan.hedgeSeconds * 1000).toLong(), plan.amdMainSlots)
+    }
+
     /** 模型是 `auto` 时的完整路由：主路由竞速 → 兜底竞速/串行。 */
-    suspend fun chatAuto(
+    internal suspend fun chatAuto(
         config: GatewayConfig,
-        messages: List<ChatMessage>,
-        systemPrompt: String,
-        temperature: Float?,
-        tools: List<ToolSpec>,
-        maxTokens: Int? = null,
+        request: ModelRequest,
         onDelta: suspend (ChatDelta) -> Unit,
     ): ChatResult {
         val started = nowMillis()
-        val plan = loadPlan(config)
-        if (plan.main.isEmpty()) {
+        val plan = buildPlan(config, request)
+        if (plan.source == "none") {
             return ChatResult(success = false, error = "auto 路由没有可用模型，请先配置上游渠道", model = AUTO_MODEL_ID)
         }
-        val required = requiredCapabilities(messages, tools)
-        val mainPool = capabilityFiltered(plan.main, required)
-        val fallbackAll = capabilityFiltered(plan.fallback, required)
+        val required = request.capabilities
+        val remaining = kotlin.coroutines.coroutineContext[UpstreamAttempts]?.remainingAttempts
+        val eligible = plan.main
+        val fallback = plan.fallback
+        val previous = kotlin.coroutines.coroutineContext[ChatRequestContext]?.preferredModel
+        val pin = previous?.takeIf { "tools" in required && (it in eligible || it in fallback) }
+        val hedge = if (pin != null && plan.raceEnabled && plan.hedgeSeconds > 0 &&
+            controller.serverSettings.maxUpstreamAttempts > 1) {
+            val choices = if (plan.fallbackRace) eligible + fallback else eligible
+            val alternates = choices.filter { other ->
+                other != pin && !(plan.amdMainSlots == 1 && pin.startsWith("amd/", true) && other.startsWith("amd/", true))
+            }
+            val pinnedProviders = plan.providers[pin].orEmpty()
+            alternates.firstOrNull { model -> plan.providers[model].orEmpty().none { it in pinnedProviders } }
+                ?: alternates.firstOrNull()
+        } else null
+        val mainPool = (if (pin != null) listOfNotNull(pin, hedge) else eligible).take(remaining?.invoke() ?: Int.MAX_VALUE)
+        val fallbackAll = (eligible + fallback).distinct().filterNot { it in mainPool }
         if (mainPool.isEmpty() && fallbackAll.isEmpty()) {
             return ChatResult(
                 success = false,
-                error = "auto 路由没有满足本次请求能力要求的模型（需要：${required.joinToString("/")}）",
+                error = if (plan.unavailable) "Auto 候选暂时冷却、正在恢复或没有可用密钥，请稍后重试"
+                    else if (required.isEmpty()) "Auto 路由没有足够的上下文空间，请缩短输入"
+                    else "Auto 路由没有同时满足能力和上下文要求的模型（" + required.joinToString("/") + "）",
                 model = AUTO_MODEL_ID,
             )
         }
         val failureReasons = ArrayList<String>()
         val raceTimeoutSec = effectiveRaceTimeoutSec(plan)
-        if (mainPool.isNotEmpty()) {
-            val primary = if (plan.raceEnabled && mainPool.size > 1) {
-                race(mainPool, config, messages, systemPrompt, temperature, tools, maxTokens, onDelta, plan.raceTuning, raceTimeoutSec)
-            } else {
-                controller.engine.chat(
-                    config = config, model = mainPool.first(), messages = messages, systemPrompt = systemPrompt,
-                    temperature = temperature, tools = tools, maxTokens = maxTokens, onDelta = onDelta,
-                )
+        val allowance = remaining?.invoke() ?: 0
+        if (plan.raceEnabled && plan.fallbackRace && plan.hedgeSeconds > 0 &&
+            mainPool.size > 1 && fallbackAll.isNotEmpty() && allowance > mainPool.size) {
+            val window = if (pin == null) raceWindow(plan, mainPool, fallbackAll)
+                else RaceWindow(mainPool.size, 1, 1, (plan.hedgeSeconds * 1000).toLong(), plan.amdMainSlots)
+            val batch = AutoBatch(allowance, mainPool.size, true)
+            val result = withContext(batch) {
+                race(mainPool + fallbackAll, config, request, onDelta, plan.raceTuning, raceTimeoutSec, window = window)
             }
-            if (primary.success) {
+            return if (result.success || result.content.isNotEmpty() || result.reasoning.isNotEmpty()) result
+            else result.copy(model = AUTO_MODEL_ID)
+        }
+        if (mainPool.isNotEmpty()) {
+            val primary = runBatch(mainPool, config, request, onDelta, plan,
+                if (hedge == null) raceTimeoutSec else minOf(raceTimeoutSec, 30), fallbackAll.isNotEmpty(),
+                hedgeDelayMs = if (hedge == null) 0L else (plan.hedgeSeconds * 1000).toLong())
+            if (primary.success || primary.content.isNotEmpty() || primary.reasoning.isNotEmpty()) {
                 return primary.copy(model = primary.model.ifBlank { mainPool.first() })
             }
             failureReasons.add("主路由[${mainPool.joinToString("/")}] 失败：${primary.error ?: "未知错误"}")
@@ -197,21 +258,15 @@ class GatewayAutoRouter(private val controller: ServerController) {
         var pool = fallbackAll.filter { it in available }
         val maxBatch = controller.serverSettings.autoRaceCandidates.coerceIn(1, 6)
         while (pool.isNotEmpty()) {
-            val batchSize = if (plan.fallbackRace) minOf(maxBatch, pool.size) else 1
-            val batch = pool.take(batchSize)
-            val res = if (batch.size > 1) {
-                race(batch, config, messages, systemPrompt, temperature, tools, maxTokens, onDelta, plan.raceTuning, raceTimeoutSec)
-            } else {
-                controller.engine.chat(
-                    config = config, model = batch.first(), messages = messages, systemPrompt = systemPrompt,
-                    temperature = temperature, tools = tools, maxTokens = maxTokens, onDelta = onDelta,
-                )
-            }
-            if (res.success) {
+            val budget = remaining?.invoke() ?: Int.MAX_VALUE
+            if (budget <= 0) break
+            val batch = batch(pool, if (plan.fallbackRace) minOf(maxBatch, budget) else 1, plan.amdMainSlots)
+            val res = runBatch(batch, config, request, onDelta, plan, raceTimeoutSec, pool.size > batch.size)
+            if (res.success || res.content.isNotEmpty() || res.reasoning.isNotEmpty()) {
                 return res.copy(model = res.model.ifBlank { batch.first() })
             }
             failureReasons.add("兜底[${batch.joinToString("/")}] 失败：${res.error ?: "未知错误"}")
-            pool = pool.drop(batch.size)
+            pool = pool - batch.toSet()
         }
         return ChatResult(
             success = false,
@@ -225,39 +280,29 @@ class GatewayAutoRouter(private val controller: ServerController) {
      * 指定模型请求失败且没有任何输出时，按 auto 路由的候选顺序无感切到其它模型。
      * 返回 null 表示没有可用兜底候选；调用方保留原失败结果。
      */
-    suspend fun chatSpecifiedFallback(
+    internal suspend fun chatSpecifiedFallback(
         config: GatewayConfig,
         specifiedModel: String,
-        messages: List<ChatMessage>,
-        systemPrompt: String,
-        temperature: Float?,
-        tools: List<ToolSpec>,
-        maxTokens: Int? = null,
+        request: ModelRequest,
         onDelta: suspend (ChatDelta) -> Unit,
     ): ChatResult? {
         val plan = loadPlan(config)
+        val remaining = kotlin.coroutines.coroutineContext[UpstreamAttempts]?.remainingAttempts
         val available = availableModels().toSet()
-        val required = requiredCapabilities(messages, tools)
-        var pool = capabilityFiltered((plan.main + plan.fallback).distinct(), required)
+        var pool = capabilityFiltered((plan.main + plan.fallback).distinct(), request)
             .filter { it != specifiedModel && it in available }
         if (pool.isEmpty()) return null
         val maxBatch = controller.serverSettings.autoRaceCandidates.coerceIn(1, 6)
         val raceTimeoutSec = effectiveRaceTimeoutSec(plan)
         val reasons = ArrayList<String>()
         while (pool.isNotEmpty()) {
-            val batchSize = if (plan.fallbackRace) minOf(maxBatch, pool.size) else 1
-            val batch = pool.take(batchSize)
-            val res = if (batch.size > 1) {
-                race(batch, config, messages, systemPrompt, temperature, tools, maxTokens, onDelta, plan.raceTuning, raceTimeoutSec)
-            } else {
-                controller.engine.chat(
-                    config = config, model = batch.first(), messages = messages, systemPrompt = systemPrompt,
-                    temperature = temperature, tools = tools, maxTokens = maxTokens, onDelta = onDelta,
-                )
-            }
-            if (res.success) return res.copy(model = res.model.ifBlank { batch.first() })
+            val budget = remaining?.invoke() ?: Int.MAX_VALUE
+            if (budget <= 0) break
+            val batch = batch(pool, if (plan.fallbackRace) minOf(maxBatch, budget) else 1, plan.amdMainSlots)
+            val res = runBatch(batch, config, request, onDelta, plan, raceTimeoutSec, pool.size > batch.size)
+            if (res.success || res.content.isNotEmpty() || res.reasoning.isNotEmpty()) return res.copy(model = res.model.ifBlank { batch.first() })
             reasons.add("${batch.joinToString("/")}：${res.error ?: "失败"}")
-            pool = pool.drop(batch.size)
+            pool = pool - batch.toSet()
         }
         controller.engine.scheduler.addLog(
             nowMillis(), "WARN", specifiedModel, "auto",
@@ -270,36 +315,38 @@ class GatewayAutoRouter(private val controller: ServerController) {
      * auto 能力准入闸：按自学习/元数据判断为不支持所需能力（tools / vision / video / audio）的候选直接剔除；
      * 能力未知（无记录或三态未知）的候选保留，宁漏勿杀。自学习结论 7 天过期后自动失效。
      */
-    private fun capabilityFiltered(pool: List<String>, required: Set<String>): List<String> {
-        if (required.isEmpty() || pool.isEmpty()) return pool
+    private fun capabilityFiltered(pool: List<String>, request: ModelRequest): List<String> {
+        val required = request.capabilities
+        if (pool.isEmpty()) return pool
         val records = runCatching { controller.automation.modelsSnapshot().associateBy { it.modelId } }
             .getOrDefault(emptyMap())
         val now = nowMillis()
-        return pool.filter { capabilityAllows(it, required, records, now) }
+        val filtered = pool.filter { model ->
+            val record = records[model]
+            request.fits(record) && required.none { record?.capability(it, now) == false } &&
+                controller.controlsError(model, request.controls, record) == null
+        }
+        if ("tools" !in required) return filtered
+        val penalties = filtered.associateWith { controller.diagnostics.invalidTools(it) }
+        return filtered.sortedBy { penalties[it] }
     }
 
-    private fun capabilityAllows(
-        model: String,
-        required: Set<String>,
-        records: Map<String, ModelCapabilityRecord>,
-        now: Long,
-    ): Boolean {
-        val rec = records[model] ?: return true
-        val learnedActive = rec.learnedAt <= 0 || now - rec.learnedAt <= CapabilityLearner.LEARNED_TTL_MS
-        for (kind in required) {
-            when (kind) {
-                "tools" -> {
-                    if (rec.tools == false) return false
-                    if (learnedActive && rec.learnedCaps["tools"] == false) return false
-                }
-                "vision" -> {
-                    if (rec.vision == false) return false
-                    if (learnedActive && rec.learnedCaps["vision"] == false) return false
-                }
-                else -> if (learnedActive && rec.learnedCaps[kind] == false) return false
-            }
+    private suspend fun runBatch(
+        models: List<String>,
+        config: GatewayConfig,
+        request: ModelRequest,
+        onDelta: suspend (ChatDelta) -> Unit,
+        plan: RoutePlan,
+        timeoutSec: Int,
+        hasFallback: Boolean,
+        hedgeDelayMs: Long = 0,
+    ): ChatResult {
+        val remaining = kotlin.coroutines.coroutineContext[UpstreamAttempts]?.remainingAttempts?.invoke() ?: Int.MAX_VALUE
+        val batch = AutoBatch(remaining, models.size, hasFallback && remaining > models.size)
+        return withContext(batch) {
+            if (models.size > 1) race(models, config, request, onDelta, plan.raceTuning, timeoutSec, hedgeDelayMs)
+            else controller.executeModel(config, models.first(), request, onDelta = onDelta)
         }
-        return true
     }
 
     private fun effectiveRaceTimeoutSec(plan: RoutePlan): Int {
@@ -322,14 +369,12 @@ class GatewayAutoRouter(private val controller: ServerController) {
     private suspend fun race(
         models: List<String>,
         config: GatewayConfig,
-        messages: List<ChatMessage>,
-        systemPrompt: String,
-        temperature: Float?,
-        tools: List<ToolSpec>,
-        maxTokens: Int? = null,
+        request: ModelRequest,
         onDelta: suspend (ChatDelta) -> Unit,
         tuning: RaceTuning = RaceTuning(),
         timeoutSecOverride: Int? = null,
+        hedgeDelayMs: Long = 0,
+        window: RaceWindow? = null,
     ): ChatResult = coroutineScope {
         val raceStart = nowMillis()
         val timeoutSec = (timeoutSecOverride ?: controller.serverSettings.autoRaceTimeoutSec).coerceIn(5, 180)
@@ -338,24 +383,20 @@ class GatewayAutoRouter(private val controller: ServerController) {
         val ttfbP90 = models.associateWith { m ->
             runCatching { controller.engine.modelTtfbP90(m) }.getOrDefault(0.0)
         }
-        val candidates = models.map { model ->
-            val ch = Channel<RaceEvent>(Channel.UNLIMITED)
-            val job = launch {
+        val failedPrimary = if (hedgeDelayMs > 0L) CompletableDeferred<Unit>() else null
+        val candidates = models.mapIndexed { index, model ->
+            val ch = Channel<RaceEvent>(32)
+            val job = launch(start = CoroutineStart.LAZY) {
                 try {
-                    val res = controller.engine.chatCancelNeutral(
-                        config = config,
-                        model = model,
-                        messages = messages,
-                        systemPrompt = systemPrompt,
-                        temperature = temperature,
-                        tools = tools,
-                        maxTokens = maxTokens,
-                    ) { d -> ch.trySend(RaceEvent.Delta(d)) }
-                    ch.trySend(RaceEvent.Done(res))
+                    if (index > 0 && failedPrimary != null) withTimeoutOrNull(hedgeDelayMs) { failedPrimary.await() }
+                    val res = controller.executeModel(config, model, request, racing = true) { d -> ch.send(RaceEvent.Delta(d)) }
+                    if (index == 0 && !res.success) failedPrimary?.complete(Unit)
+                    ch.send(RaceEvent.Done(res))
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
-                    ch.trySend(RaceEvent.Done(ChatResult(success = false, error = t.message ?: "竞速请求失败", model = model)))
+                    if (index == 0) failedPrimary?.complete(Unit)
+                    ch.send(RaceEvent.Done(ChatResult(success = false, error = t.message ?: "竞速请求失败", model = model)))
                 } finally {
                     ch.close()
                 }
@@ -372,10 +413,45 @@ class GatewayAutoRouter(private val controller: ServerController) {
         var provisional = -1
         var firstArrived = -1
         var graceDeadline = 0L
-        var lastError: String? = null
+        val errors = linkedSetOf<String>()
         var timedOut = false
 
-        fun allFinished(): Boolean = (0 until n).all { completed[it] || failed[it] || closed[it] }
+        val started = BooleanArray(n)
+        val remaining = coroutineContext[UpstreamAttempts]?.remainingAttempts
+        val standbyAt = raceStart + (window?.delayMs ?: 0L).coerceAtMost((overallDeadline - raceStart) / 2)
+
+        fun start(index: Int) {
+            started[index] = true
+            candidates[index].job.start()
+        }
+
+        fun active(i: Int): Boolean = started[i] && !completed[i] && !closed[i]
+        fun waitingForStandby() = window != null && window.standby >= 0 && !started[window.standby]
+        fun fill(now: Long) {
+            if (window == null) return
+            if (waitingForStandby() && now < standbyAt && failed.none { it }) return
+            var capacity = minOf(window.width - models.indices.count(::active), remaining?.invoke() ?: n)
+            var amd = models.indices.count { active(it) && models[it].startsWith("amd/", true) }
+            fun startIfFree(i: Int) {
+                if (capacity <= 0 || started[i]) return
+                if (models[i].startsWith("amd/", true)) {
+                    if (window.amdSlots > 0 && amd >= window.amdSlots) return
+                    amd++
+                }
+                start(i)
+                capacity--
+            }
+            if (waitingForStandby()) startIfFree(window.standby)
+            for (i in models.indices) {
+                if (capacity <= 0) break
+                startIfFree(i)
+            }
+        }
+
+        for (i in 0 until (window?.width ?: n)) {
+            if (i != window?.held) start(i)
+        }
+        fun allFinished(): Boolean = models.indices.none(::active)
 
         fun rebuildProvisional(): Int {
             var best = -1
@@ -389,7 +465,7 @@ class GatewayAutoRouter(private val controller: ServerController) {
 
         fun hasStrongerPending(winnerIdx: Int): Boolean {
             for (j in 0 until winnerIdx) {
-                if (!completed[j] && !failed[j] && !closed[j] && firstAt[j] == 0L) return true
+                if (active(j) && !failed[j] && firstAt[j] == 0L) return true
             }
             return false
         }
@@ -405,7 +481,7 @@ class GatewayAutoRouter(private val controller: ServerController) {
             if (tuning.qualityGrace && winnerIdx > 0) {
                 var bestWait = 0.0
                 for (j in 0 until winnerIdx) {
-                    if (completed[j] || failed[j] || closed[j] || firstAt[j] != 0L) continue
+                    if (!active(j) || failed[j] || firstAt[j] != 0L) continue
                     // 收益闸：只强 1 档不值得额外推迟，交给强度让赛窗口；强 ≥2 档才开质量让赛
                     if (winnerIdx - j < 2) continue
                     val tt = ttfbP90[models[j]] ?: 0.0
@@ -421,7 +497,7 @@ class GatewayAutoRouter(private val controller: ServerController) {
                     grace = maxOf(grace, bestWait)
                 }
             }
-            return (grace * 1000.0).toLong().coerceAtLeast(0L)
+            return (grace * 1000.0).toLong().coerceIn(0L, 1_000L)
         }
 
         fun setProvisional(idx: Int, now: Long) {
@@ -443,7 +519,7 @@ class GatewayAutoRouter(private val controller: ServerController) {
                     failed[idx] = true
                     if (provisional == idx) {
                         provisional = rebuildProvisional()
-                        graceDeadline = if (provisional >= 0) now + computeGraceMs(provisional, now) else 0L
+                        if (provisional < 0) graceDeadline = 0L
                     }
                 }
                 return
@@ -464,10 +540,10 @@ class GatewayAutoRouter(private val controller: ServerController) {
                         setProvisional(idx, now)
                     } else {
                         failed[idx] = true
-                        lastError = ev.result.error ?: lastError
+                        ev.result.error?.takeIf { it.isNotBlank() }?.let { errors.add(it.take(240)) }
                         if (provisional == idx) {
                             provisional = rebuildProvisional()
-                            graceDeadline = if (provisional >= 0) now + computeGraceMs(provisional, now) else 0L
+                            if (provisional < 0) graceDeadline = 0L
                         }
                     }
                 }
@@ -483,18 +559,23 @@ class GatewayAutoRouter(private val controller: ServerController) {
                     break
                 }
             } else {
-                if (allFinished()) break
                 if (now >= overallDeadline) {
-                    timedOut = true
+                    timedOut = !allFinished()
                     break
                 }
+                fill(now)
+                if (allFinished()) break
             }
-            val endAt = if (provisional >= 0) minOf(graceDeadline, overallDeadline) else overallDeadline
+            val endAt = when {
+                provisional >= 0 -> minOf(graceDeadline, overallDeadline)
+                waitingForStandby() && now < standbyAt -> minOf(standbyAt, overallDeadline)
+                else -> overallDeadline
+            }
             val waitMs = (endAt - now).coerceAtLeast(1L)
             withTimeoutOrNull(waitMs) {
                 select<Unit> {
                     for ((idx, cand) in candidates.withIndex()) {
-                        if (!closed[idx]) {
+                        if (active(idx) && buffers[idx].size < 64) {
                             cand.channel.onReceiveCatching { res ->
                                 handle(idx, res.getOrNull(), nowMillis())
                             }
@@ -505,11 +586,17 @@ class GatewayAutoRouter(private val controller: ServerController) {
         }
 
         if (finalWinner < 0) {
+            val batch = coroutineContext[AutoBatch]
+            if (timedOut) batch?.timedOut = true
             candidates.forEach { runCatching { it.job.cancel() } }
-            val reason = lastError ?: if (timedOut) "竞速超时（${timeoutSec}s 内没有候选返回内容）" else "全部候选失败"
+            val reasons = linkedSetOf<String>()
+            if (timedOut) reasons.add("竞速超时（${timeoutSec}s 内未收到有效输出）")
+            batch?.quotaError?.let { reasons.add(it) }
+            reasons.addAll(errors)
+            val prefix = if (window != null) "Auto 未收到有效输出" else "全部候选失败"
             return@coroutineScope ChatResult(
                 success = false,
-                error = "全部候选失败：$reason",
+                error = if (reasons.isEmpty()) prefix else prefix + "：" + reasons.joinToString("；").take(650),
                 model = models.firstOrNull().orEmpty(),
                 elapsedMs = nowMillis() - raceStart,
             )

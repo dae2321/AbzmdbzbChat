@@ -17,7 +17,7 @@ object MobileChatPolicy {
             "你没有本地文件读写、命令执行、终端、浏览器/电脑操控、MCP、Skill、插件或工作区等 Agent 工具能力，" +
             "不要声称自己拥有或正在调用这些能力，也不要提及工作目录、工具调用或执行命令。" +
             "你只能直接回答用户问题；如果系统消息中提供了联网搜索结果或当前时间，请直接使用它们，" +
-            "不要声称自己不能联网或需要调用搜索工具。" +
+            "如未提供检索结果，不要假装已经联网核实。可以直接阅读用户随消息提供的图片或文档内容。" +
             "禁止输出 <run_command>、<search_query> 等任何伪工具标签或 XML 调用格式；" +
             "历史对话中若出现这类标签，都是旧版本遗留的无效文本，不要模仿。直接、准确、自然地回答即可。"
 
@@ -56,10 +56,17 @@ object MobileChatPolicy {
     /** 去掉伪工具标签块与残余标签。 */
     fun stripPseudoToolBlocks(text: String): String {
         if (text.isBlank()) return ""
-        return PSEUDO_TOOL_TAG.replace(PSEUDO_TOOL_BLOCK.replace(text, ""), "")
-            .replace(Regex("[ \\t]+\\n"), "\n")
-            .replace(Regex("\\n\\s*\\n+"), "\n")
-            .trim()
+        if (!PSEUDO_TOOL_TAG.containsMatchIn(text)) return text
+        val cleaned = buildString {
+            var offset = 0
+            for (match in PSEUDO_TOOL_BLOCK.findAll(text)) {
+                append(text, offset, match.range.first)
+                offset = match.range.last + 1
+                if (lastOrNull() == '\n' && text.getOrNull(offset) == '\n') offset++
+            }
+            append(text, offset, text.length)
+        }
+        return PSEUDO_TOOL_TAG.replace(cleaned, "").trim()
     }
 
     /**

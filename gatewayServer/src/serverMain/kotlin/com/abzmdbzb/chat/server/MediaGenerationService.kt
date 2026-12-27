@@ -47,6 +47,8 @@ import java.util.concurrent.atomic.AtomicLong
 class MediaGenerationService(
     private val controller: ServerController,
     private val dataDir: String,
+    private val videoSubmitTimeoutMs: Long = 5 * 60 * 1000L,
+    private val videoRetryDelayMs: Long = 4_000L,
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -60,6 +62,7 @@ class MediaGenerationService(
     private val keyCursor = AtomicLong(0)
     private val cooldowns = ConcurrentHashMap<String, Long>()
     private val tasks = ConcurrentHashMap<String, TaskState>()
+    private val videoSlots = java.util.concurrent.Semaphore(2)
 
     init {
         runCatching { pruneMediaDir() }
@@ -84,6 +87,8 @@ class MediaGenerationService(
                 if (seen.add(id)) models.add(imageModel(id, p.name))
             }
             for (id in AGNES_VIDEO_MODELS) {
+                // 付费 agnes-video-2.5 在现行 0.1 代币余额下连默认 5 秒都无法预扣（旧网关同样不展示），不作为可选模型
+                if (id == "agnes-video-2.5") continue
                 if (seen.add(id)) models.add(videoModel(id, p.name))
             }
         }
@@ -133,8 +138,9 @@ class MediaGenerationService(
         id = id,
         provider = providerName,
         kind = "video",
-        sizes = listOf("720P", "1080P", "1K", "2K"),
-        aspectRatios = COMMON_RATIOS,
+        // 官方规格：flash 仅支持 720P，付费 2.5 支持 720P/1080P/1K/2K
+        sizes = if (id.contains("flash")) listOf("720P") else AGNES_VIDEO_SIZES,
+        aspectRatios = VIDEO_RATIOS,
         minSeconds = 4,
         maxSeconds = 12,
         defaultSize = "720P",
@@ -387,74 +393,131 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
         }
         pruneTasks()
         val seconds = req.seconds.trim().ifBlank { "5" }.toIntOrNull()?.coerceIn(4, 12)?.toString() ?: "5"
-        val size = req.size.trim().ifBlank { "720P" }.uppercase()
-        val ratio = req.aspectRatio.trim().ifBlank { "16:9" }
-        var lastError = "视频任务创建失败"
-        for (provider in providers) {
-            val transport = transportFor(provider)
-            val keys = rotationKeys(provider, 4)
-            for (key in keys) {
-                val body = buildJsonObject {
-                    put("model", model)
-                    put("prompt", prompt)
-                    put("mode", req.mode.trim().ifBlank { "text" })
-                    put("seconds", seconds)
-                    put("size", size)
-                    put("aspect_ratio", ratio)
-                }
-                val res = try {
-                    transport.execute(
-                        HttpRequest(
-                            url = "${provider.baseUrl.trimEnd('/')}/videos",
-                            method = "POST",
-                            headers = authHeaders(key.apiKey),
-                            body = body.toString(),
-                            readTimeoutMs = 60_000,
+        val isFlash = model.contains("flash", ignoreCase = true)
+        val rawSize = req.size.trim().ifBlank { "720P" }.uppercase()
+        if (isFlash && rawSize != "720P") {
+            return Result.failure(IllegalStateException("模型 $model 仅支持 720P 分辨率"))
+        }
+        if (!isFlash && rawSize !in AGNES_VIDEO_SIZES) {
+            return Result.failure(IllegalStateException("模型 $model 不支持分辨率 $rawSize，仅支持 720P/1080P/1K/2K"))
+        }
+        val size = rawSize
+        val rawRatio = req.aspectRatio.trim().ifBlank { "16:9" }
+        if (rawRatio !in VIDEO_RATIOS) {
+            return Result.failure(IllegalStateException("画幅比例 $rawRatio 不支持，请选择 16:9/9:16/1:1/4:3/3:4/21:9"))
+        }
+        // 先返回本地排队任务，后台持续轮换密钥/退避重试提交上游，避免上游队列满时请求直接失败或阻塞超时
+        val taskId = "video-${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val state = TaskState(
+            id = taskId,
+            model = model,
+            prompt = prompt,
+            mode = req.mode.trim().ifBlank { "text" },
+            providerName = providers.first().name,
+            size = size,
+            aspectRatio = rawRatio,
+            seconds = seconds.toIntOrNull() ?: 5,
+        )
+        if (!videoSlots.tryAcquire()) return Result.failure(IllegalStateException("视频队列已满，请稍后重试"))
+        tasks[taskId] = state
+        state.job = scope.launch { runVideoTask(state) }.also { job ->
+            job.invokeOnCompletion { videoSlots.release() }
+        }
+        return Result.success(taskView(state))
+    }
+
+    /** 后台提交阶段：持续从密钥池轮换尝试创建上游任务，队列满/限流/网络异常按退避等待，直到成功、取消或超时。 */
+    private suspend fun runVideoTask(state: TaskState) {
+        val submitStarted = System.currentTimeMillis()
+        var retryRound = 0
+        var accepted = false
+        while (scope.isActive && !state.canceled && !accepted) {
+            val providers = providersFor(state.model, "video")
+            if (providers.isEmpty()) {
+                failTask(state, "没有可用于 ${state.model} 的视频生成渠道，请先在网关上游配置 Agnes AI 密钥")
+                return
+            }
+            providerLoop@ for (provider in providers) {
+                val transport = transportFor(provider)
+                val keys = rotationKeys(provider, 3)
+                if (keys.isEmpty()) continue
+                for (key in keys) {
+                    if (state.canceled) return
+                    val body = buildJsonObject {
+                        put("model", state.model)
+                        put("prompt", state.prompt)
+                        put("mode", state.mode)
+                        put("seconds", state.seconds.toString())
+                        put("size", state.size)
+                        put("aspect_ratio", state.aspectRatio)
+                    }
+                    val res = try {
+                        transport.execute(
+                            HttpRequest(
+                                url = "${provider.baseUrl.trimEnd('/')}/videos",
+                                method = "POST",
+                                headers = authHeaders(key.apiKey),
+                                body = body.toString(),
+                                readTimeoutMs = 60_000,
+                            )
                         )
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    lastError = friendlyNetworkError(t)
-                    cool(provider, key, 15_000)
-                    continue
-                }
-                if (!res.isSuccessful) {
-                    val msg = parseUpstreamError(res.body)
-                    lastError = msg
-                    if (isKeyFailure(res.code)) {
-                        cool(provider, key, if (res.code == 429) 60_000 else 600_000)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        cool(provider, key, 15_000)
                         continue
                     }
-                    return Result.failure(IllegalStateException("上游视频任务创建失败（HTTP ${res.code}）：$msg"))
+                    if (!res.isSuccessful) {
+                        val msg = parseUpstreamError(res.body)
+                        val queueFull = msg.contains("queue", true) || res.body.contains("queue", true)
+                        if (queueFull) {
+                            // 队列满属于上游全局拥堵，不代表密钥失效，不冷却密钥，下一轮继续轮换
+                            continue
+                        }
+                        val quotaExhausted = res.code == 403 &&
+                            (res.body.contains("insufficient_user_quota", true) || msg.contains("quota", true))
+                        if (quotaExhausted) {
+                            cool(provider, key, 60_000)
+                            continue
+                        }
+                        if (isKeyFailure(res.code)) {
+                            cool(provider, key, if (res.code == 429) 60_000 else 600_000)
+                            continue
+                        }
+                        failTask(state, "上游视频任务创建失败（HTTP ${res.code}）：$msg")
+                        return
+                    }
+                    val root = runCatching { json.parseToJsonElement(res.body) as? JsonObject }.getOrNull()
+                    val upstreamId = root?.let { str(it, "video_id") ?: str(it, "task_id") ?: str(it, "id") }.orEmpty()
+                    if (upstreamId.isBlank()) continue
+                    state.upstreamId = upstreamId
+                    state.providerName = provider.name
+                    state.baseUrl = provider.baseUrl
+                    state.apiKey = key.apiKey
+                    state.transport = transport
+                    state.progress = maxOf(state.progress, 5)
+                    accepted = true
+                    break@providerLoop
                 }
-                val root = runCatching { json.parseToJsonElement(res.body) as? JsonObject }.getOrNull()
-                val upstreamId = root?.let { str(it, "video_id") ?: str(it, "task_id") ?: str(it, "id") }.orEmpty()
-                if (upstreamId.isBlank()) {
-                    lastError = "上游创建视频任务成功但未返回任务 ID"
-                    continue
-                }
-                val taskId = "video-${UUID.randomUUID().toString().replace("-", "").take(16)}"
-                val state = TaskState(
-                    id = taskId,
-                    upstreamId = upstreamId,
-                    model = model,
-                    prompt = prompt,
-                    providerId = provider.id,
-                    providerName = provider.name,
-                    baseUrl = provider.baseUrl,
-                    apiKey = key.apiKey,
-                    transport = transport,
-                    size = size,
-                    aspectRatio = ratio,
-                    seconds = seconds.toIntOrNull() ?: 5,
-                )
-                tasks[taskId] = state
-                state.job = scope.launch { pollVideoTask(state) }
-                return Result.success(taskView(state))
             }
+            if (accepted) break
+            if (System.currentTimeMillis() - submitStarted >= videoSubmitTimeoutMs) {
+                failTask(state, "上游视频生成队列持续繁忙，已自动排队等待 ${videoSubmitTimeoutMs / 1000} 秒仍未成功，请稍后重试")
+                return
+            }
+            retryRound++
+            val waitMs = minOf(videoRetryDelayMs * retryRound, 15_000L)
+            delay(waitMs)
         }
-        return Result.failure(IllegalStateException(lastError))
+        if (state.canceled || !accepted) return
+        state.status = "queued"
+        pollVideoTask(state)
+    }
+
+    private fun failTask(state: TaskState, message: String) {
+        state.status = "failed"
+        state.error = message
+        state.elapsedSec = (System.currentTimeMillis() - state.createdAt) / 1000.0
     }
 
     fun videoTask(taskId: String): RemoteVideoTask? = tasks[taskId]?.let(::taskView)
@@ -487,14 +550,21 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
     }
 
     private suspend fun pollVideoTask(state: TaskState) {
-        val started = System.currentTimeMillis()
-        val siteRoot = state.baseUrl.trimEnd('/').removeSuffix("/v1").trimEnd('/')
+        val transport = state.transport
+        val apiKey = state.apiKey
+        val upstreamId = state.upstreamId
+        val baseUrl = state.baseUrl
+        if (transport == null || apiKey.isBlank() || upstreamId.isBlank() || baseUrl.isBlank()) {
+            failTask(state, "视频任务缺少上游提交信息")
+            return
+        }
+        val siteRoot = baseUrl.trimEnd('/').removeSuffix("/v1").trimEnd('/')
         var useFallback = false
         var backoffMs = 2000L
         var lastError: String? = null
         while (scope.isActive && !state.canceled) {
-            val elapsed = (System.currentTimeMillis() - started) / 1000.0
-            if (elapsed > 570.0) {
+            val elapsed = (System.currentTimeMillis() - state.createdAt) / 1000.0
+            if (elapsed > 540.0) {
                 state.status = "failed"
                 state.error = "视频生成超时（已等待 9 分钟）"
                 state.elapsedSec = elapsed
@@ -502,19 +572,19 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
             }
             delay(backoffMs)
             if (state.canceled) return
-            state.elapsedSec = (System.currentTimeMillis() - started) / 1000.0
+            state.elapsedSec = (System.currentTimeMillis() - state.createdAt) / 1000.0
             val pollUrl = if (useFallback) {
-                "${state.baseUrl.trimEnd('/')}/videos/${state.upstreamId}"
+                "${baseUrl.trimEnd('/')}/videos/$upstreamId"
             } else {
-                "$siteRoot/agnesapi?video_id=${encode(state.upstreamId)}&model_name=${encode(state.model)}"
+                "$siteRoot/agnesapi?video_id=${encode(upstreamId)}&model_name=${encode(state.model)}"
             }
             val res = try {
-                state.transport.execute(
+                transport.execute(
                     HttpRequest(
                         url = pollUrl,
                         method = "GET",
                         headers = mapOf(
-                            "Authorization" to "Bearer ${state.apiKey}",
+                            "Authorization" to "Bearer $apiKey",
                             "Accept" to "application/json",
                         ),
                         readTimeoutMs = 30_000,
@@ -565,17 +635,17 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
                     }
                     state.url = url
                     state.progress = 100
-                    state.elapsedSec = (System.currentTimeMillis() - started) / 1000.0
+                    state.elapsedSec = (System.currentTimeMillis() - state.createdAt) / 1000.0
                     val bytes = try {
-                        state.transport.downloadBytes(HttpRequest(url = url, method = "GET", readTimeoutMs = 300_000))
+                        transport.downloadBytes(HttpRequest(url = url, method = "GET", readTimeoutMs = 300_000))
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
                         runCatching {
-                            state.transport.downloadBytes(
+                            transport.downloadBytes(
                                 HttpRequest(
                                     url = url,
                                     method = "GET",
-                                    headers = mapOf("Authorization" to "Bearer ${state.apiKey}"),
+                                    headers = mapOf("Authorization" to "Bearer $apiKey"),
                                     readTimeoutMs = 300_000,
                                 )
                             )
@@ -596,13 +666,13 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
                         ?: "视频生成失败"
                     state.status = "failed"
                     state.error = err
-                    state.elapsedSec = (System.currentTimeMillis() - started) / 1000.0
+                    state.elapsedSec = (System.currentTimeMillis() - state.createdAt) / 1000.0
                     return
                 }
                 else -> {
                     state.status = if (status == "queued" || status == "pending" || status == "starting") "queued" else "in_progress"
                     state.progress = progress.coerceIn(5, 95)
-                    state.elapsedSec = (System.currentTimeMillis() - started) / 1000.0
+                    state.elapsedSec = (System.currentTimeMillis() - state.createdAt) / 1000.0
                 }
             }
         }
@@ -805,17 +875,17 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
 
     private data class TaskState(
         val id: String,
-        val upstreamId: String,
         val model: String,
         val prompt: String,
-        val providerId: String,
-        val providerName: String,
-        val baseUrl: String,
-        val apiKey: String,
-        val transport: HttpTransport,
+        val mode: String,
         val size: String,
         val aspectRatio: String,
         val seconds: Int,
+        @Volatile var upstreamId: String = "",
+        @Volatile var providerName: String = "",
+        @Volatile var baseUrl: String = "",
+        @Volatile var apiKey: String = "",
+        @Volatile var transport: HttpTransport? = null,
         @Volatile var status: String = "queued",
         @Volatile var progress: Int = 0,
         @Volatile var url: String = "",
@@ -838,6 +908,8 @@ private fun pixelSizeFor(ratio: String, tier: String): String {
             "agnes-video-2.5",
         )
         val COMMON_RATIOS = listOf("1:1", "3:4", "4:3", "16:9", "9:16", "2:3", "3:2", "21:9")
+        val VIDEO_RATIOS = listOf("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+        val AGNES_VIDEO_SIZES = listOf("720P", "1080P", "1K", "2K")
         private val FILE_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,80}$")
         private val PIXEL_SIZE_REGEX = Regex("^\\s*(\\d+)\\s*[xX×]\\s*(\\d+)\\s*$")
     }

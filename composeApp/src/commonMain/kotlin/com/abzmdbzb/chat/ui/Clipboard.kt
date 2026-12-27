@@ -4,9 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.ImageBitmap
 import com.abzmdbzb.chat.model.ChatAttachment
 
-/** 复制文本到系统剪贴板。 */
-expect fun copyText(text: String)
-
 /** 读取剪贴板里的图片或文件（纯文本剪贴板返回空列表，交给输入框默认粘贴处理）。 */
 expect fun readClipboardAttachments(): List<PastedAttachment>
 
@@ -57,10 +54,18 @@ fun buildAttachmentContext(items: List<PastedAttachment>): String = items.joinTo
     }
 }
 /** 系统文件/图片选择器：桌面端用 JFileChooser，Android 用系统文档选择器（可多选图片与文件）。 */
-class AttachmentPickerHandle(val launch: () -> Unit)
+class AttachmentPickerHandle(
+    val gallery: () -> Unit = {},
+    val camera: () -> Unit = {},
+    val dictate: () -> Unit = {},
+    val launch: () -> Unit,
+)
 
 @Composable
-expect fun rememberAttachmentPicker(onPicked: (List<PastedAttachment>) -> Unit): AttachmentPickerHandle
+expect fun rememberAttachmentPicker(
+    onSpoken: (String) -> Unit = {},
+    onPicked: (List<PastedAttachment>) -> Unit,
+): AttachmentPickerHandle
 
 /** 单次附加的最大数量（输入框内会按此截断）。 */
 const val MAX_PENDING_ATTACHMENTS = 8

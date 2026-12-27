@@ -37,7 +37,7 @@ class PluginManagerTest {
                 assertEquals(FiberState.ACTIVE, info.state, "插件 ${info.row.id} 应处于 ACTIVE，实际 ${info.state} / ${info.error}")
             }
             val services = manager.serviceNames()
-            for (expected in listOf("storage", "http", "scheduler", "models", "engine", "tools", "ui.pages")) {
+            for (expected in listOf("storage", "tools", "ui.pages")) {
                 assertTrue(expected in services, "缺少服务 $expected")
             }
             val tools = manager.toolRegistry!!.list().map { it.name }
@@ -58,9 +58,14 @@ class PluginManagerTest {
     fun clientCorePluginsExcludeBuiltinGateway() {
         val (store, path) = tempStore()
         try {
-            val manager = PluginManager(builtinCorePlugins(includeGateway = false) + builtinUiPlugins(), store)
-            assertEquals(null, manager.stateOf("core.gateway"))
-            assertTrue("engine" !in manager.serviceNames())
+            val removed = setOf("core.scheduler", "core.gateway", "core.http", "core.models")
+            store.save(removed.map { PluginRow(it, it) } + PluginRow("tools.builtin", "tools.builtin", enabled = false))
+            val manager = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
+            assertTrue(removed.none { it in manager.registry })
+            assertTrue(removed.none { manager.stateOf(it) != null })
+            assertTrue(manager.serviceNames().none { it in setOf("scheduler", "engine", "http", "models") })
+            assertTrue(store.load().none { it.plugin in removed })
+            assertFalse(store.load().single { it.plugin == "tools.builtin" }.enabled)
             val pages = (manager.kernel.root.get("ui.pages") as PageRegistry).rootPages.map { it.id }
             assertEquals(listOf("chat", "settings"), pages)
             assertEquals(FiberState.ACTIVE, manager.stateOf("core.tools"))
@@ -70,21 +75,21 @@ class PluginManagerTest {
     }
 
     @Test
-    fun disableProviderCascadesToDependentsAndEnableRestores() {
+    fun disableRegistryCascadesToToolsAndEnableRestores() {
         val (store, path) = tempStore()
         try {
             val manager = PluginManager(builtinCorePlugins() + builtinUiPlugins(), store)
-            manager.setEnabled("core.models", false)
-            assertFalse(manager.rows.first { it.id == "core.models" }.enabled)
-            assertEquals(null, manager.stateOf("core.models"))
-            // core.gateway inject [http, scheduler, models] → 服务 models 消失后级联失活
-            assertEquals(FiberState.INACTIVE, manager.stateOf("core.gateway"))
-            assertTrue("engine" !in manager.serviceNames())
+            manager.setEnabled("core.tools", false)
+            assertFalse(manager.rows.first { it.id == "core.tools" }.enabled)
+            assertEquals(null, manager.stateOf("core.tools"))
+            assertEquals(FiberState.INACTIVE, manager.stateOf("tools.builtin"))
+            assertTrue("tools" !in manager.serviceNames())
 
-            manager.setEnabled("core.models", true)
-            assertEquals(FiberState.ACTIVE, manager.stateOf("core.models"))
-            assertEquals(FiberState.ACTIVE, manager.stateOf("core.gateway"))
-            assertTrue("engine" in manager.serviceNames())
+            manager.setEnabled("core.tools", true)
+            assertEquals(FiberState.ACTIVE, manager.stateOf("core.tools"))
+            assertEquals(FiberState.ACTIVE, manager.stateOf("tools.builtin"))
+            assertTrue("tools" in manager.serviceNames())
+            assertNotNull(manager.toolRegistry?.get("calculator"))
         } finally {
             deleteFile(path)
         }

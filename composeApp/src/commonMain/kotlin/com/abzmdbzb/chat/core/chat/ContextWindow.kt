@@ -2,36 +2,65 @@ package com.abzmdbzb.chat.core.chat
 
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Role
+import com.abzmdbzb.chat.model.ToolReceipt
+import com.abzmdbzb.chat.model.ToolStatus
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /** 上下文窗口裁剪：按最近消息条数截取，并保证从完整的用户轮次开始。 */
 object ContextWindow {
     fun trim(messages: List<ChatMessage>, limit: Int): List<ChatMessage> {
         if (limit <= 0 || messages.size <= limit) return messages
-        val tail = messages.takeLast(limit)
-        val firstUser = tail.indexOfFirst { it.role == Role.USER }
-        return if (firstUser >= 0) tail.drop(firstUser) else tail
+        val start = messages.indexOfLast { it.role == Role.USER && !it.guidance }
+        val first = (messages.size - limit..messages.lastIndex).firstOrNull {
+            messages[it].role == Role.USER && !messages[it].guidance
+        } ?: start
+        return messages.drop(first.coerceAtLeast(0))
     }
 
-    /** 粗略 token 估算：中英文混合按约 3 字符 / token 保守估算，附件按图片张数加上固定开销。 */
-    fun estimateTokens(messages: List<ChatMessage>): Int = messages.sumOf { estimateOne(it) }
-
-    private fun estimateOne(m: ChatMessage): Int {
-        // 最终回答的思考过程不会回传给模型；只有带工具调用的助手消息会在 OpenAI 兼容协议里携带 reasoning_content。
-        val sentReasoningChars = if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) m.reasoning.length else 0
-        val chars = m.content.length +
-            m.attachmentContext.length +
-            sentReasoningChars +
-            m.toolArgs.length +
-            m.toolName.length +
-            m.toolCalls.sumOf { it.name.length + it.arguments.length + 40 } +
-            m.attachments.sumOf { it.name.length + 40 }
-        val imageCount = m.imagesBase64.size + m.attachments.count { it.kind == "image" }
-        val textTokens = (chars + 2) / 3
-        return (textTokens + imageCount * 800 + 8).coerceAtLeast(1)
+    fun forModel(messages: List<ChatMessage>): List<ChatMessage> = buildList {
+        var index = 0
+        while (index < messages.size) {
+            val m = messages[index++]
+            if (m.role == Role.TOOL) continue
+            if (m.role != Role.ASSISTANT || m.toolCalls.isEmpty()) {
+                add(m)
+                continue
+            }
+            val following = mutableListOf<ChatMessage>()
+            while (index < messages.size && (messages[index].role == Role.TOOL || messages[index].guidance)) {
+                following += messages[index++]
+            }
+            val calls = m.toolCalls
+            val valid = calls.distinctBy { it.id }.size == calls.size && calls.all { call ->
+                call.id.isNotBlank() && call.name.isNotBlank() &&
+                    runCatching { Json.parseToJsonElement(call.arguments) is JsonObject }.getOrDefault(false)
+            }
+            if (valid) {
+                add(m)
+                for (call in calls) {
+                    val result = following.lastOrNull {
+                        it.role == Role.TOOL && it.toolCallId == call.id && (it.toolName.isBlank() || it.toolName == call.name)
+                    }
+                    val reverted = result?.fileChanges.orEmpty().filter { it.undone }.map { it.path }
+                    val content = if (reverted.isEmpty()) result?.content.orEmpty()
+                        else "已撤销 ${reverted.joinToString("、")}，原验证记录已失效。请核对当前文件，不要自动重做。"
+                    add(result?.copy(toolArgs = "", content = content) ?: ChatMessage(
+                        role = Role.TOOL, toolCallId = call.id, toolName = call.name, toolOk = false,
+                        toolReceipt = ToolReceipt(ToolStatus.UNKNOWN), content = "上次调用没有完整回执，结果未知。请先核对，勿自动重做。",
+                    ))
+                }
+            } else {
+                val evidence = following.filter { it.role == Role.TOOL }.joinToString("\n") { "${it.toolName} ${it.content.take(400)}" }
+                add(m.copy(toolCalls = emptyList(), content = "${m.content}\n旧工具记录参数不完整，请先核对状态。\n$evidence"))
+            }
+            addAll(following.filter { it.guidance })
+        }
     }
 
-    /** 按字符数估算 token，供系统提示词和工具定义占用预算时使用。 */
-    fun estimateTextTokens(chars: Int): Int = if (chars <= 0) 0 else (chars + 2) / CHARS_PER_TOKEN
+    fun estimateTokens(messages: List<ChatMessage>): Int = MessageTokens.estimateTokens(messages)
+
+    fun estimateTextTokens(chars: Int): Int = MessageTokens.estimateTextTokens(chars)
 
     /**
      * 首次裁剪历史时的输入 token 预算：从模型上下文里预留最大输出和基础开销。
@@ -58,13 +87,11 @@ object ContextWindow {
         val outputReserve = maxOutputTokens?.takeIf { it > 0 }?.coerceAtMost(contextTokens / 2) ?: 0
         val promptTokens = estimateTextTokens(systemPromptChars) + estimateTextTokens(toolSpecChars) + SAFETY_TOKENS
         val inputTokens = contextTokens - outputReserve - promptTokens
-        if (inputTokens <= 0) return MIN_AGENT_MESSAGE_CHARS
-        return (inputTokens.toLong() * CHARS_PER_TOKEN).coerceIn(MIN_AGENT_MESSAGE_CHARS.toLong(), 12_000_000L).toInt()
+        return (inputTokens.toLong() * CHARS_PER_TOKEN).coerceIn(0L, 12_000_000L).toInt()
     }
 
-    const val CHARS_PER_TOKEN = 3
+    const val CHARS_PER_TOKEN = MessageTokens.CHARS_PER_TOKEN
     private const val SAFETY_TOKENS = 1_024
-    private const val MIN_AGENT_MESSAGE_CHARS = 4_000
 
     /**
      * 按上下文 token 上限裁剪历史：maxTokens <= 0 表示不限制（直接使用模型最大上下文）；
@@ -73,14 +100,14 @@ object ContextWindow {
     fun trimToTokenBudget(messages: List<ChatMessage>, maxTokens: Int): List<ChatMessage> {
         if (maxTokens <= 0 || messages.isEmpty()) return messages
         if (estimateTokens(messages) <= maxTokens) return messages
-        val userStarts = messages.indices.filter { messages[it].role == Role.USER }
-        if (userStarts.isEmpty()) return listOf(messages.last())
+        val userStarts = messages.indices.filter { messages[it].role == Role.USER && !messages[it].guidance }
+        if (userStarts.isEmpty()) return messages
 
         var startIndex = userStarts.last()
-        var used = messages.subList(startIndex, messages.size).sumOf { estimateOne(it) }
+        var used = estimateTokens(messages.subList(startIndex, messages.size))
         for (i in userStarts.lastIndex - 1 downTo 0) {
             val candidateStart = userStarts[i]
-            val candidateTokens = messages.subList(candidateStart, startIndex).sumOf { estimateOne(it) }
+            val candidateTokens = estimateTokens(messages.subList(candidateStart, startIndex))
             if (used + candidateTokens > maxTokens) break
             used += candidateTokens
             startIndex = candidateStart

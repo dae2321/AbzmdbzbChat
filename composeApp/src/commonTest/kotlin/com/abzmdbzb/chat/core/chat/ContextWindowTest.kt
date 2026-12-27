@@ -24,6 +24,38 @@ class ContextWindowTest {
     }
 
     @Test
+    fun guidanceDoesNotReplaceTheGoalOrSplitAToolGroup() {
+        val msgs = listOf(
+            ChatMessage(role = Role.USER, content = "保留这个目标"),
+            ChatMessage(role = Role.ASSISTANT, toolCalls = listOf(ToolCallItem("c1", "read_file"))),
+            ChatMessage(role = Role.USER, content = "新的限制", guidance = true),
+            ChatMessage(role = Role.TOOL, toolCallId = "c1", toolName = "read_file", content = "完成"),
+        )
+        assertEquals(msgs, ContextWindow.trim(msgs, 2))
+        assertEquals(msgs, ContextWindow.trimToTokenBudget(msgs, 1))
+        val displayOnly = msgs.last().copy(toolArgs = "x".repeat(4000))
+        assertEquals(ContextWindow.estimateTokens(listOf(msgs.last())), ContextWindow.estimateTokens(listOf(displayOnly)))
+    }
+
+    @Test
+    fun pairsRealReceiptsAroundGuidanceInDeclarationOrderAndNeverInventsSuccess() {
+        val calls = listOf(ToolCallItem("a", "read_file"), ToolCallItem("b", "list_dir"))
+        val history = listOf(
+            ChatMessage(role = Role.USER, content = "目标"),
+            ChatMessage(role = Role.ASSISTANT, toolCalls = calls),
+            ChatMessage(role = Role.TOOL, toolCallId = "b", toolName = "list_dir", content = "B"),
+            ChatMessage(role = Role.USER, content = "补充约束", guidance = true),
+            ChatMessage(role = Role.TOOL, toolCallId = "a", toolName = "read_file", content = "A"),
+        )
+        val ordered = ContextWindow.forModel(history)
+        assertEquals(listOf("目标", "", "A", "B", "补充约束"), ordered.map { it.content })
+        assertEquals(ordered, ContextWindow.forModel(ordered))
+        val missing = ContextWindow.forModel(history.dropLast(1)).first { it.toolCallId == "a" }
+        assertTrue(!missing.toolOk && missing.content.contains("结果未知"))
+        assertEquals(listOf("a", "b"), ordered.filter { it.role == Role.TOOL }.map { it.toolCallId })
+    }
+
+    @Test
     fun zeroLimitKeepsFullHistory() {
         val msgs = listOf(ChatMessage(role = Role.USER, content = "u1"))
         assertEquals(msgs, ContextWindow.trim(msgs, 0))

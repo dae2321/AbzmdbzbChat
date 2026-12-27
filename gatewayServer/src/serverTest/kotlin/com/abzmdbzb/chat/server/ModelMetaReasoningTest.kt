@@ -93,4 +93,62 @@ class ModelMetaReasoningTest {
         assertEquals(true, meta.reasoningSpec?.supported)
         assertEquals("top_enum", meta.reasoningSpec?.style)
     }
+
+    @Test
+    fun explicitFalseWinsOverNamesAndParameterHints() {
+        val meta = ModelMetaParser.parse("""
+            {"data":[{"id":"vision-thinking","supports_vision":false,"supports_reasoning":false,
+                      "supported_parameters":["reasoning_effort"],"supports_tools":false}]}
+        """)["vision-thinking"]!!
+        assertEquals(false, meta.vision)
+        assertEquals(false, meta.tools)
+        assertEquals(false, meta.reasoning)
+        assertEquals(false, meta.reasoningSpec?.supported)
+    }
+
+    @Test
+    fun structuredReasoningDenialCannotRetainTiers() {
+        val meta = ModelMetaParser.parse("""
+            {"data":[{"id":"reasoning-x","reasoning":{"supported":false,"values":["high"]}}]}
+        """)["reasoning-x"]!!
+        assertEquals(false, meta.reasoning)
+        assertEquals(false, meta.reasoningSpec?.supported)
+        assertTrue(meta.reasoningSpec!!.tiers.isEmpty())
+    }
+
+    @Test
+    fun explicitSwitchRestrictionsWinOverInferredControls() {
+        val meta = ModelMetaParser.parse("""{"data":[{"id":"locked","reasoning":{
+            "supported":true,"style":"switch","field":"chat_template_kwargs.enable_thinking","can_disable":false
+        }}]}""").getValue("locked")
+        assertEquals(false, meta.reasoningSpec?.canDisable)
+        assertEquals("", meta.reasoningSpec?.disableMode)
+    }
+
+    @Test
+    fun controlFieldCapabilitiesReadDeclarationsWithoutTreatingOmissionsAsDenials() {
+        val records = ModelMetaParser.parse("""
+            {"data":[
+                {"id":"a","providers":[{"parallelToolCalls":false}],"json_output":true,"structured_outputs":true,
+                  "supported_parameters":["top_p","response_format","tools","tool_choice","reasoning_effort"]},
+                {"id":"b","supports_tool_choice":false,"supports_structured_output":false,"supports_tools":true,
+                 "supported_parameters":["tool_choice","response_format","parallel_tool_calls"]},
+                {"id":"c","capabilities":{"structured_outputs":{"supported":true}}}
+            ]}
+        """)
+        val a = records.getValue("a")
+        assertEquals(true, a.toolChoice)
+        assertEquals(false, a.parallelTools)
+        assertEquals(true, a.structuredOutputs)
+        assertEquals(true, a.jsonOutput)
+        assertEquals("reasoning_effort", a.reasoningSpec?.field)
+        val b = records.getValue("b")
+        assertEquals(false, b.toolChoice)
+        assertEquals(false, b.structuredOutputs)
+        assertEquals(null, b.jsonOutput)
+        assertEquals(true, b.parallelTools)
+        assertEquals(true, b.tools)
+        assertEquals(true, records.getValue("c").structuredOutputs)
+        assertEquals(null, records.getValue("c").toolChoice)
+    }
 }

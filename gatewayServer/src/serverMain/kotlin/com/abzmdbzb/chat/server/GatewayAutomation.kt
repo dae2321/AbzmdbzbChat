@@ -56,7 +56,7 @@ data class ProbeReport(
 /**
  * 网关后台自动化：
  * - 定时/手动拉取上游模型列表（发现新增、恢复已下线模型）
- * - 定时/手动探针巡检（连续 404/模型不存在达到阈值后下线并移除可用列表，恢复后自动回归）
+ * - 定时/手动探针巡检（仅在上游模型列表已不存在时连续确认达到阈值后下线并移除可用列表，恢复后自动回归）
  * - 能力/参数元数据采集（/models 扩展字段 + 旧库快照 + 规则推断）与能力拒绝自学习
  * - 事件通知（界面列表 + SMTP 邮件）
  */
@@ -81,6 +81,13 @@ class GatewayAutomation(private val controller: ServerController) {
     init {
         synchronized(lock) {
             store.loadRegistry().forEach { records[it.modelId] = it }
+            for (provider in controller.config.providers.filter { it.enabled }) {
+                for (id in provider.models) {
+                    if (id !in records && ChannelParameters.lookup(provider, id) != null) {
+                        records[id] = ModelCapabilityRecord(id, provider.id, provider.name, source = "seed", firstSeenAt = nowMillis())
+                    }
+                }
+            }
         }
         notifications = store.loadNotifications()
         refreshStatusCounts()
@@ -103,6 +110,12 @@ class GatewayAutomation(private val controller: ServerController) {
         lastProbeAttemptAt = now
         updateNextSchedule()
 
+        scope.launch {
+            while (isActive) {
+                delay(2_000)
+                runCatching { controller.engine.tickScheduler(controller.config) }
+            }
+        }
         scope.launch {
             // 先用旧库快照补齐模型能力/上下文长度（只读，不阻塞界面）
             runCatching {
@@ -157,7 +170,10 @@ class GatewayAutomation(private val controller: ServerController) {
 
     private fun refreshStatusCounts() {
         val list = synchronized(lock) { records.values.toList() }
-        val learned = list.count { r -> r.learnedCaps.any { it.value == false } }
+        val now = nowMillis()
+        val learned = list.count { r ->
+            (r.learnedAt <= 0 || now - r.learnedAt <= CapabilityLearner.LEARNED_TTL_MS) && r.learnedCaps.any { !it.value }
+        }
         status = status.copy(
             activeModels = list.count { it.active },
             removedModels = list.count { !it.active },
@@ -171,11 +187,30 @@ class GatewayAutomation(private val controller: ServerController) {
         store.saveRegistry(records.values.toList())
     }
 
-    fun modelsSnapshot(): List<ModelCapabilityRecord> = synchronized(lock) {
-        records.values.sortedWith(compareBy({ if (it.active) 0 else 1 }, { it.providerName }, { it.modelId }))
+    private fun ModelCapabilityRecord.resolved(): ModelCapabilityRecord {
+        val current = effective(controller.config.providers.firstOrNull { it.id == providerId })
+        if (current.learnedCaps.isEmpty()) return current
+        val now = nowMillis()
+        if (learnedAt > 0 && now - learnedAt > CapabilityLearner.LEARNED_TTL_MS) {
+            return current.copy(learnedCaps = emptyMap(), learnedAt = 0)
+        }
+        return current.copy(tools = current.capability("tools", now), vision = current.capability("vision", now))
     }
 
-    fun modelRecord(modelId: String): ModelCapabilityRecord? = synchronized(lock) { records[modelId] }
+    fun modelsSnapshot(): List<ModelCapabilityRecord> = synchronized(lock) {
+        records.values.map { it.resolved() }.sortedWith(compareBy({ if (it.active) 0 else 1 }, { it.providerName }, { it.modelId }))
+    }
+
+    fun modelRecord(modelId: String): ModelCapabilityRecord? = synchronized(lock) { records[modelId]?.resolved() }
+
+    internal fun aliasTarget(id: String): String? = synchronized(lock) {
+        val rec = records[id] ?: return@synchronized null
+        rec.aliasOf?.takeIf { target ->
+            val current = records[target]
+            rec.source != "manual" && current != null && current.active && current.providerId == rec.providerId &&
+                id in current.aliases && target !in confirmedDroppedIds
+        }
+    }
 
     fun statusResponse(): AutomationStatusResponse =
         AutomationStatusResponse(status = status, models = modelsSnapshot(), notifications = notifications.take(80))
@@ -229,6 +264,10 @@ class GatewayAutomation(private val controller: ServerController) {
                         source = if (legacy != null) "legacy" else "seed",
                         firstSeenAt = now,
                     )
+                    if (base.source == "manual") {
+                        if (!base.active) records[model] = base.copy(status = "active", removedAt = null, consecutiveMisses = 0)
+                        continue
+                    }
                     val wasRemoved = base.status == "removed"
                     val legacyAliases = legacyMeta?.aliases.orEmpty().map { alias ->
                         val prefix = p.upstreamModelStripPrefix.trim()
@@ -240,12 +279,12 @@ class GatewayAutomation(private val controller: ServerController) {
                         aliases = base.aliases.ifEmpty { legacyAliases },
                         status = "active",
                         contextLength = base.contextLength ?: legacy?.contextLength ?: legacyMeta?.contextLength,
-                        maxOutputTokens = base.maxOutputTokens ?: legacy?.maxOutputTokens ?: legacyMeta?.maxOutputTokens,
                         tools = base.tools ?: legacy?.tools,
                         vision = base.vision ?: legacy?.vision ?: hint.vision,
-                        reasoning = if (base.reasoning == true) true else base.reasoning ?: legacy?.reasoning ?: legacyMeta?.reasoning?.supported ?: hint.reasoning,
-                        reasoningSpec = mergeReasoningSpec(base.reasoningSpec, legacyMeta?.reasoning),
-                        streaming = base.streaming || (legacy?.streaming ?: true),
+                        reasoning = base.reasoning ?: legacy?.reasoning ?: legacyMeta?.reasoning?.supported ?: hint.reasoning,
+                        reasoningSpec = if ("reasoningSpec" in base.upstreamFields) base.reasoningSpec
+                            else mergeReasoningSpec(base.reasoningSpec, legacyMeta?.reasoning),
+                        streaming = if (existing != null) base.streaming else legacy?.streaming ?: base.streaming,
                         lastSeenAt = now,
                         removedAt = if (wasRemoved) null else base.removedAt,
                         consecutiveMisses = if (wasRemoved) 0 else base.consecutiveMisses,
@@ -325,7 +364,7 @@ class GatewayAutomation(private val controller: ServerController) {
                     rawId.startsWith(stripPrefix) -> rawId
                     else -> stripPrefix + rawId
                 }
-                val rawParsedMeta = runCatching { ModelMetaParser.parse(body) }.getOrDefault(emptyMap())
+                val rawParsedMeta = runCatching { ModelMetaParser.parse(body, provider.protocol) }.getOrDefault(emptyMap())
                 val parsedMeta = rawParsedMeta.mapKeys { (id, _) -> normalizeModelId(id) }
                 val parsedAliases = rawParsedMeta.mapKeys { (id, _) -> normalizeModelId(id) }
                     .mapValues { (id, meta) -> meta.aliases.map(::normalizeModelId).filter { it != id } }
@@ -354,102 +393,51 @@ class GatewayAutomation(private val controller: ServerController) {
                         .map { it.modelId }
                         .sorted()
 
-                    // 上游部分模型用别名继承旧条目（如 Hy4.1-flash → Hy4-flash），
-                    // 别名已有的输出上限/完整思考档位可补齐新 ID 缺失的字段。
-                    fun metaWithAliases(id: String, meta: ParsedModelMeta?): ParsedModelMeta? {
-                        val base = meta ?: return null
-                        val aliasRecords = parsedAliases[id].orEmpty()
-                            .mapNotNull { records[it] }
-                            .filter { it.providerId == provider.id && it.active }
-                        if (aliasRecords.isEmpty()) return base
-                        var out: ParsedModelMeta = base
-                        for (rec in aliasRecords) {
-                            if (out.contextLength == null) out = out.copy(contextLength = rec.contextLength)
-                            if (out.maxOutputTokens == null) out = out.copy(maxOutputTokens = rec.maxOutputTokens)
-                            if (out.tools == null) out = out.copy(tools = rec.tools)
-                            if (out.vision == null) out = out.copy(vision = rec.vision)
-                            if (out.reasoning != true && rec.reasoning != null) out = out.copy(reasoning = rec.reasoning)
-                            out = out.copy(reasoningSpec = mergeReasoningSpec(out.reasoningSpec, rec.reasoningSpec))
-                        }
-                        return out
-                    }
-
-                    for (id in newIds) {
-                        val meta = metaWithAliases(id, parsedMeta[id]) ?: ModelMetaParser.heuristicFromId(id)
-                        records[id] = ModelCapabilityRecord(
-                            modelId = id,
-                            providerId = provider.id,
-                            providerName = provider.name,
-                            status = "active",
-                            contextLength = meta.contextLength,
-                            maxOutputTokens = meta.maxOutputTokens,
-                            tools = meta.tools,
-                            vision = meta.vision,
-                            reasoning = meta.reasoning,
-                            reasoningSpec = meta.reasoningSpec,
-                            aliases = parsedAliases[id].orEmpty(),
-                            source = "discovered",
-                            firstSeenAt = now,
-                            lastSeenAt = now,
-                        )
-                        discoveredNew.add(id)
-                        added.add(id)
-                    }
-                    for (id in restoredIds) {
-                        val cur = records[id] ?: continue
-                        records[id] = cur.copy(
-                            status = "active",
-                            consecutiveMisses = 0,
-                            removedAt = null,
-                            lastSeenAt = now,
-                            lastProbeError = null,
-                            providerName = provider.name,
-                            aliases = parsedAliases[id].orEmpty().takeIf { it.isNotEmpty() } ?: cur.aliases,
-                        )
-                        recovered.add(id)
-                        added.add(id)
-                    }
-                    // 同步已有模型的元数据（只补缺，不覆盖已学习/旧库结论）并刷新 lastSeenAt（仅 chat 模型）
-                    for (id in provider.models) {
+                    for (id in (cleanedModels + upstreamChatIds).distinct()) {
                         if (!LegacyBridge.isChatModel(id)) continue
-                        val cur = records[id]
-                        val meta = metaWithAliases(id, parsedMeta[id])
-                        if (cur == null) {
-                            val fallback = meta ?: ModelMetaParser.heuristicFromId(id)
-                            records[id] = ModelCapabilityRecord(
-                                modelId = id,
-                                providerId = provider.id,
-                                providerName = provider.name,
-                                contextLength = fallback.contextLength,
-                                maxOutputTokens = fallback.maxOutputTokens,
-                                tools = fallback.tools,
-                                vision = fallback.vision,
-                                reasoning = fallback.reasoning,
-                                reasoningSpec = fallback.reasoningSpec,
-                                aliases = parsedAliases[id].orEmpty(),
-                                source = "legacy",
-                                firstSeenAt = now,
-                                lastSeenAt = now,
-                            )
-                        } else {
-                            records[id] = cur.copy(
-                                lastSeenAt = now,
-                                contextLength = cur.contextLength ?: meta?.contextLength,
-                                maxOutputTokens = cur.maxOutputTokens ?: meta?.maxOutputTokens,
-                                tools = if (meta?.tools == true) true else cur.tools ?: meta?.tools,
-                                vision = if (meta?.vision == true) true else cur.vision ?: meta?.vision,
-                                reasoning = if (meta?.reasoning == true) true else cur.reasoning ?: meta?.reasoning,
-                                reasoningSpec = mergeReasoningSpec(cur.reasoningSpec, meta?.reasoningSpec),
-                                aliases = parsedAliases[id].orEmpty().takeIf { it.isNotEmpty() } ?: cur.aliases,
-                            )
+                        val existing = records[id]
+                        if (existing != null && existing.providerId.isNotBlank() && existing.providerId != provider.id) continue
+                        val hint = ModelMetaParser.heuristicFromId(id)
+                        val base = existing ?: ModelCapabilityRecord(
+                            modelId = id, providerId = provider.id, providerName = provider.name,
+                            vision = hint.vision, reasoning = hint.reasoning,
+                            source = if (id in newIds) "discovered" else "seed", firstSeenAt = now,
+                        )
+                        val aliases = parsedAliases[id].orEmpty()
+                        var rec = base.refreshed(parsedMeta[id], aliases, now)
+                        if (rec.source != "manual") {
+                            for (alias in aliases) {
+                                val old = records[alias]?.takeIf { it.providerId == provider.id && it.active } ?: continue
+                                rec = rec.copy(
+                                    contextLength = rec.contextLength ?: old.contextLength,
+                                    tools = rec.tools ?: old.tools,
+                                    vision = rec.vision ?: old.vision,
+                                    reasoning = rec.reasoning ?: old.reasoning,
+                                    reasoningSpec = mergeReasoningSpec(rec.reasoningSpec, old.reasoningSpec),
+                                )
+                            }
                         }
+                        if (id in restoredIds) {
+                            rec = rec.copy(status = "active", consecutiveMisses = 0, removedAt = null,
+                                lastProbeError = null, providerName = provider.name)
+                            recovered.add(id)
+                            added.add(id)
+                        }
+                        if (id in newIds) {
+                            discoveredNew.add(id)
+                            added.add(id)
+                        }
+                        records[id] = rec
                     }
-                    for (id in upstreamChatIds) {
-                        val cur = records[id] ?: continue
-                        // 上游列表可见但没有元数据时也记录到一次 lastSeen；不改上下线
-                        if (cur.providerId == provider.id && cur.active && metaEmpty(parsedMeta[id])) {
-                            records[id] = cur.copy(lastSeenAt = now)
+                    val targets = upstreamChatIds.flatMap { id ->
+                        records[id]?.takeIf { it.providerId == provider.id && it.active }?.aliases.orEmpty().map { it to id }
+                    }.groupBy({ it.first }, { it.second })
+                    for (id in cleanedModels) {
+                        val rec = records[id]?.takeIf { it.providerId == provider.id && it.source != "manual" } ?: continue
+                        val target = targets[id]?.distinct()?.singleOrNull()?.takeIf {
+                            id !in upstreamChatIds && enabledProviders.none { p -> p.id != provider.id && id in p.models }
                         }
+                        if (rec.aliasOf != target) records[id] = rec.copy(aliasOf = target)
                     }
                 }
                 if (added.isNotEmpty() || newMediaIds.isNotEmpty() || cleanedModels != provider.models) {
@@ -523,9 +511,46 @@ class GatewayAutomation(private val controller: ServerController) {
         else -> current
     }
 
-    private fun metaEmpty(meta: ParsedModelMeta?): Boolean =
-        meta == null || (meta.contextLength == null && meta.maxOutputTokens == null && meta.tools == null &&
-            meta.vision == null && meta.reasoning == null && meta.reasoningSpec == null)
+    private fun ModelCapabilityRecord.refreshed(
+        meta: ParsedModelMeta?,
+        aliasesFromProvider: List<String>,
+        now: Long,
+    ): ModelCapabilityRecord {
+        if (source == "manual" || meta == null) return copy(lastSeenAt = now)
+        val detailed = meta.reasoningSpec?.takeIf {
+            !it.supported || it.tiers.isNotEmpty() || it.style == "switch" || it.style == "always" || it.budgetField.isNotBlank()
+        }
+        val fields = upstreamFields.toMutableSet()
+        if (meta.contextLength != null) fields.add("contextLength")
+        if (meta.maxOutputTokens != null) fields.add("maxOutputTokens")
+        if (meta.maxInputTokens != null) fields.add("maxInputTokens")
+        if (meta.tools != null) fields.add("tools")
+        if (meta.streaming != null) fields.add("streaming")
+        if (meta.vision != null) fields.add("vision")
+        if (meta.reasoning != null) fields.add("reasoning")
+        if (detailed != null) fields.add("reasoningSpec")
+        if (meta.reasoning == true && reasoningSpec?.supported == false && detailed == null) fields.remove("reasoningSpec")
+        val previous = reasoningSpec?.takeUnless { !it.supported && meta.reasoning == true }
+        return copy(
+            lastSeenAt = now,
+            upstreamFields = fields,
+            contextLength = meta.contextLength ?: contextLength,
+            maxOutputTokens = meta.maxOutputTokens ?: maxOutputTokens,
+            maxInputTokens = meta.maxInputTokens ?: maxInputTokens,
+            jsonOutput = meta.jsonOutput ?: jsonOutput,
+            structuredOutputs = meta.structuredOutputs ?: structuredOutputs,
+            toolChoice = meta.toolChoice ?: toolChoice,
+            parallelTools = meta.parallelTools ?: parallelTools,
+            topP = meta.topP ?: topP,
+            stopSequences = meta.stopSequences ?: stopSequences,
+            tools = meta.tools ?: tools,
+            streaming = meta.streaming ?: streaming,
+            vision = meta.vision ?: vision,
+            reasoning = meta.reasoning ?: reasoning,
+            reasoningSpec = detailed ?: previous ?: meta.reasoningSpec,
+            aliases = aliasesFromProvider.ifEmpty { aliases },
+        )
+    }
 
     // ------------------------------------------------------------------
     // 探针巡检
@@ -602,6 +627,16 @@ class GatewayAutomation(private val controller: ServerController) {
             var okCount = 0
             val now = nowMillis()
             val threshold = s.probeMissThreshold.coerceIn(1, 10)
+            // 探针只负责可用性确认：标记为缺失的模型必须先核对上游 /models，
+            // 上游列表仍存在或无法核对时不再下线，避免把上游未下架的模型误移除。
+            val missingProviderIds = results
+                .filter { it.kind == ProbeOne.Kind.MISSING }
+                .map { it.target.providerId }
+                .distinct()
+            val upstreamListedByProvider: Map<String, Set<String>?> = missingProviderIds.associateWith { pid ->
+                val provider = cfg.providers.firstOrNull { it.id == pid && it.enabled }
+                if (provider == null) null else upstreamListedIds(provider)
+            }
             synchronized(lock) {
                 for (item in results) {
                     val id = item.target.modelId
@@ -612,7 +647,16 @@ class GatewayAutomation(private val controller: ServerController) {
                         source = "probe",
                         firstSeenAt = now,
                     )
-                    when (item.kind) {
+                    val listedIds = upstreamListedByProvider[item.target.providerId]
+                    val verifiedListed = item.kind == ProbeOne.Kind.MISSING && listedIds != null && id in listedIds
+                    val unverifiedListed = item.kind == ProbeOne.Kind.MISSING && listedIds == null
+                    val kind = if (verifiedListed || unverifiedListed) ProbeOne.Kind.TRANSIENT else item.kind
+                    val message = when {
+                        verifiedListed -> "上游模型列表仍包含该模型，仅探针请求失败：${item.result.message}"
+                        unverifiedListed -> "上游模型列表获取失败，暂不判定下线：${item.result.message}"
+                        else -> item.result.message
+                    }
+                    when (kind) {
                         ProbeOne.Kind.SUCCESS -> {
                             okCount++
                             val wasRemoved = !cur.active
@@ -634,19 +678,22 @@ class GatewayAutomation(private val controller: ServerController) {
                                     status = "removed",
                                     consecutiveMisses = misses,
                                     removedAt = now,
-                                    lastProbeError = item.result.message.take(200),
+                                    lastProbeError = message.take(200),
                                 )
                                 if (cur.active) removed.add(id)
                             } else {
                                 records[id] = cur.copy(
                                     consecutiveMisses = misses,
-                                    lastProbeError = item.result.message.take(200),
+                                    lastProbeError = message.take(200),
                                 )
                             }
                         }
                         ProbeOne.Kind.TRANSIENT -> {
-                            errors.add("$id：${item.result.message.lineSequence().firstOrNull().orEmpty().take(100)}")
-                            records[id] = cur.copy(lastProbeError = item.result.message.take(200))
+                            errors.add("$id：${message.lineSequence().firstOrNull().orEmpty().take(100)}")
+                            records[id] = cur.copy(
+                                consecutiveMisses = if (verifiedListed) 0 else cur.consecutiveMisses,
+                                lastProbeError = message.take(200),
+                            )
                         }
                     }
                 }
@@ -722,7 +769,9 @@ class GatewayAutomation(private val controller: ServerController) {
         }
         val startIdx = (target.modelId.hashCode() and Int.MAX_VALUE) % keys.size
         var res = controller.engine.probeModel(provider, keys[startIdx], target.modelId, timeoutMs)
-        if (!res.success && res.statusCode in listOf(401, 403, 429) && keys.size > 1) {
+        val retryOtherKey = res.statusCode in listOf(401, 403, 429) ||
+            (res.statusCode == 404 && !isMissingError(res.statusCode, res.message))
+        if (!res.success && retryOtherKey && keys.size > 1) {
             val alt = keys[(startIdx + 1) % keys.size]
             res = controller.engine.probeModel(provider, alt, target.modelId, timeoutMs)
         }
@@ -734,13 +783,44 @@ class GatewayAutomation(private val controller: ServerController) {
         return ProbeOne(target, res, kind)
     }
 
+    /** 拉取并规范化某一渠道上游 /models 的模型 ID 集合；失败或无有效列表时返回 null。 */
+    private suspend fun upstreamListedIds(provider: ProviderConfig): Set<String>? {
+        val keys = provider.keys.filter { it.enabled && it.apiKey.isNotBlank() }
+        if (keys.isEmpty()) return null
+        for (key in keys.take(3)) {
+            val res = controller.engine.fetchUpstreamModelsBody(provider, key, timeoutMs = 15_000L)
+            val body = res.getOrNull()
+            if (body == null) {
+                val err = res.exceptionOrNull()?.message.orEmpty()
+                val retryable = err.contains("HTTP 401") || err.contains("HTTP 403") || err.contains("HTTP 429")
+                if (!retryable) return null
+                continue
+            }
+            val ids = runCatching { ModelMetaParser.parseIds(provider.protocol, body) }.getOrNull()
+            if (ids.isNullOrEmpty()) return null
+            val stripPrefix = provider.upstreamModelStripPrefix.trim()
+            return ids.map { raw ->
+                when {
+                    stripPrefix.isEmpty() -> raw
+                    raw.startsWith(stripPrefix) -> raw
+                    else -> stripPrefix + raw
+                }
+            }.toSet()
+        }
+        return null
+    }
+
     private fun isMissingError(statusCode: Int, message: String): Boolean {
-        if (statusCode == 404 || statusCode == 410) return true
+        if (statusCode == 410) return true
         val m = message.lowercase()
+        // 不能把任意 404 都当成模型下架：上游网关/账户级 404（如 NVIDIA 的
+        // "Function '...': Not found for account '...'" 或路由 404）不代表模型已从列表移除。
         return listOf(
-            "model not found", "model_not_found", "does not exist", "unknown model",
-            "invalid model", "no such model", "unsupported model", "model is not available",
+            "model not found", "model_not_found", "unknown model", "invalid model",
+            "no such model", "unsupported model", "model is not available",
             "not a valid model", "model has been deprecated", "model is not found",
+            "model does not exist", "model no longer exists", "model has been removed",
+            "模型不存在", "模型未找到", "模型已下线", "不支持的模型",
         ).any { m.contains(it) }
     }
 
@@ -749,13 +829,14 @@ class GatewayAutomation(private val controller: ServerController) {
     // ------------------------------------------------------------------
 
     fun onUpstreamError(model: String, errorText: String, statusCode: Int) {
-        if (model.isBlank()) return
+        if (model.isBlank() || (statusCode != 400 && statusCode != 422)) return
         val kind = CapabilityLearner.detectDenialKind(errorText) ?: return
         var learnedTitle: String? = null
         var learnedMessage = ""
         synchronized(lock) {
             val now = nowMillis()
             val raw = records[model] ?: ModelCapabilityRecord(modelId = model, firstSeenAt = now, lastSeenAt = now)
+            if (raw.source == "manual" && raw.capability(kind, now) != null) return
             // 自学习结论 7 天过期：过期后清空历史计数重新学习
             val expired = raw.learnedAt > 0 && now - raw.learnedAt > CapabilityLearner.LEARNED_TTL_MS
             val cur0 = if (expired) raw.copy(learnedCaps = emptyMap(), denialCounts = emptyMap(), learnedAt = 0L, denialLastAt = 0L) else raw
@@ -776,8 +857,6 @@ class GatewayAutomation(private val controller: ServerController) {
                 denialLastAt = now,
                 learnedCaps = learned,
                 learnedAt = if (changed) now else cur.learnedAt,
-                vision = if (changed && kind == "vision") false else cur.vision,
-                tools = if (changed && kind == "tools") false else cur.tools,
                 lastSeenAt = now,
             )
             if (changed || windowExpired || expired) persistLocked()
@@ -822,10 +901,10 @@ class GatewayAutomation(private val controller: ServerController) {
             val learnedExpired = cur.learnedAt > 0 && now - cur.learnedAt > CapabilityLearner.LEARNED_TTL_MS
             records[model] = cur.copy(
                 denialCounts = counts,
-                learnedCaps = learned,
+                learnedCaps = if (learnedExpired) emptyMap() else learned,
                 learnedAt = if (learnedExpired || learned.isEmpty()) 0L else cur.learnedAt,
-                vision = if ("vision" in reset) true else cur.vision,
-                tools = if ("tools" in reset) true else cur.tools,
+                vision = cur.vision ?: true.takeIf { "vision" in reset },
+                tools = cur.tools ?: true.takeIf { "tools" in reset },
                 lastSeenAt = now,
             )
             persistLocked()
@@ -862,7 +941,7 @@ class GatewayAutomation(private val controller: ServerController) {
             scope.launch {
                 val res = SmtpNotifier().send(
                     cfg = cfg,
-                    subject = "[Abzmdbzb Gateway] $title",
+                    subject = "[YunRuan Gateway] $title",
                     body = buildString {
                         appendLine(message)
                         appendLine()
@@ -895,8 +974,8 @@ class GatewayAutomation(private val controller: ServerController) {
         if (!cfg.configured) return Result.failure(IllegalStateException("请先填写 SMTP 服务器和收件邮箱并保存"))
         val res = SmtpNotifier().send(
             cfg = cfg,
-            subject = "[Abzmdbzb Gateway] 测试邮件",
-            body = "这是一封来自 Abzmdbzb Gateway（${controller.serverSettings.host}:${controller.serverSettings.port}）的测试邮件。\n如果收到本邮件，说明 SMTP 通知配置可用。\n\n时间：${formatTime(nowMillis())}",
+            subject = "[YunRuan Gateway] 测试邮件",
+            body = "这是一封来自 YunRuan Gateway（${controller.serverSettings.host}:${controller.serverSettings.port}）的测试邮件。\n如果收到本邮件，说明 SMTP 通知配置可用。\n\n时间：${formatTime(nowMillis())}",
         )
         if (res.isSuccess) {
             notifyEvent("INFO", "测试邮件已发送", "已向 ${cfg.recipient} 发送测试邮件", emailEnabled = false)

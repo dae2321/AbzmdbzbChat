@@ -1,28 +1,12 @@
 package com.abzmdbzb.chat.core.store
 
-import androidx.compose.ui.text.font.FontFamily
-
-/** 按系统已安装字体族名加载字体（仅桌面端支持，Android 回退到 fallback）。 */
-expect fun systemNamedFont(name: String, fallback: FontFamily): FontFamily
-
-/** 是否为桌面端（Windows / Linux / macOS），用于启用桌面布局与窗口尺寸。 */
-expect val isDesktopPlatform: Boolean
-
-/** 应用私有数据目录（Android: filesDir；Desktop: ~/.abzmdbzb-chat）。 */
-expect fun platformDataDir(): String
-
 /** Agent 默认工作目录（Desktop: 用户主目录；Android: 应用数据目录下 workspace）。 */
 expect fun defaultWorkspaceDir(): String
-
-/** 当前墙钟毫秒时间戳。 */
-expect fun nowMillis(): Long
 
 /** 当前本地日期时间（含星期、时区），用于纯对话注入“当前时间”，避免模型靠命令查日期。 */
 expect fun currentDateTimeText(): String
 
-expect fun readTextFile(path: String): String?
-
-expect fun writeTextFile(path: String, content: String)
+expect fun withSnapshotLock(path: String, write: () -> Unit)
 
 expect fun fileExists(path: String): Boolean
 

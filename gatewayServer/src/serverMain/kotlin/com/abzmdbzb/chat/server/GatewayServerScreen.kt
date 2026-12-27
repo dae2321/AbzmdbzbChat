@@ -59,6 +59,10 @@ import com.abzmdbzb.chat.core.scheduler.asScore
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.ui.AppIcons
 import com.abzmdbzb.chat.ui.BrandLogo
+import com.abzmdbzb.chat.ui.AutoRouteEditor
+import com.abzmdbzb.chat.core.remote.RemoteAutoRouteInfo
+import com.abzmdbzb.chat.core.remote.RemoteHealth
+import com.abzmdbzb.chat.core.remote.RemoteModelInfo
 import com.abzmdbzb.chat.ui.ProviderEditorDialog
 import com.abzmdbzb.chat.ui.StatusDot
 import com.abzmdbzb.chat.ui.StudioBadge
@@ -82,6 +86,91 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
+internal fun GatewayManagerScreen(manager: GatewayManager) {
+    val colors = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    var health by remember { mutableStateOf<RemoteHealth?>(null) }
+    var info by remember { mutableStateOf<RemoteAutoRouteInfo?>(null) }
+    var models by remember { mutableStateOf<List<RemoteModelInfo>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var saved by remember { mutableStateOf(false) }
+    var checked by remember { mutableStateOf(false) }
+    fun refresh() {
+        if (loading || saving) return
+        loading = true
+        scope.launch {
+            try {
+                message = null
+                health = manager.health().getOrNull()
+                checked = true
+                if (health?.ok != true) return@launch
+                models = manager.models().getOrNull()?.models.orEmpty()
+                info = manager.autoRoute().getOrNull()
+            } finally {
+                loading = false
+            }
+        }
+    }
+    LaunchedEffect(manager) {
+        refresh()
+        while (true) {
+            delay(5_000)
+            if (!loading && !saving) {
+                if (health?.ok != true) refresh()
+                else health = manager.health().getOrNull()
+            }
+        }
+    }
+    Box(Modifier.fillMaxSize().background(colors.background), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 1060.dp).fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp)) {
+            StudioPageHeader("本机网关", "后台服务独立运行。关闭窗口不会停止正在进行的对话。") {
+                StudioButton("刷新", ::refresh, enabled = !loading && !saving, leadingIcon = AppIcons.Refresh, compact = true)
+            }
+            val state = health
+            if (state?.ok != true) {
+                if (checked) StudioNotice("未连接到本机服务。请检查进程、数据目录和访问令牌。", ok = false)
+                else Text("正在连接…", color = colors.onSurfaceVariant)
+                return@Column
+            }
+            val modelState = when (state.modelStatus) {
+                "ok" -> "成功"
+                "degraded" -> "失败"
+                else -> "暂无样本"
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                MetricCell("服务进程", "运行中", "版本 ${state.version} · ${state.uptimeSec} 秒", AppColors.Emerald, Modifier.weight(1f))
+                MetricCell("接收请求", if (state.ready) "可用" else "繁忙", "对话占用 ${state.activeChats} / ${state.chatLimit}",
+                    if (state.ready) AppColors.Emerald else AppColors.Amber, Modifier.weight(1f))
+                MetricCell("最近模型调用", modelState, "${state.providers} 个渠道 · ${state.models} 个模型",
+                    when (state.modelStatus) { "ok" -> AppColors.Emerald; "degraded" -> AppColors.Rose; else -> colors.outline },
+                    Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(18.dp))
+            Text("近 5 分钟    已结束 ${state.recentRequests}    失败 ${state.recentFailures}    取消 ${state.recentCancellations}    首片 P95 ${state.firstDeltaP95Ms?.let { "$it ms" } ?: "暂无样本"}",
+                fontSize = 13.sp, color = colors.onSurfaceVariant)
+            Spacer(Modifier.height(22.dp))
+            StudioDivider()
+            Spacer(Modifier.height(22.dp))
+            AutoRouteEditor(info, models, saving, loading, message, saved, { message = null }, ::refresh) { request ->
+                saving = true
+                scope.launch {
+                    try {
+                        val result = manager.save(request)
+                        saved = result.isSuccess
+                        result.getOrNull()?.let { info = it }
+                        message = if (saved) "路由配置已保存" else "路由保存失败，请检查服务状态和目录权限。"
+                    } finally {
+                        saving = false
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun GatewayServerScreen(
     controller: ServerController,
     darkTheme: Boolean = true,
@@ -97,7 +186,6 @@ fun GatewayServerScreen(
     LaunchedEffect(Unit) {
         while (true) {
             delay(2000)
-            runCatching { controller.engine.scheduler.tick(controller.engine.allKeyRefs(controller.config)) }
             controller.tick()
         }
     }
@@ -171,7 +259,7 @@ private fun ServerNav(controller: ServerController, tab: String, onSelect: (Stri
             BrandLogo(size = 30.dp)
             Spacer(Modifier.width(10.dp))
             Column {
-                Text("Abzmdbzb", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp)
+                Text("YunRuan", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp)
                 Text("GATEWAY · ARM64", fontSize = 9.5.sp, letterSpacing = 1.4.sp, color = colors.onSurfaceVariant.copy(alpha = 0.75f))
             }
         }
@@ -686,7 +774,7 @@ private fun ServerKeysTab(controller: ServerController) {
             ) {
                 items(refs, key = { it.providerId + "|" + it.keyId }) { ref ->
                     val bucket = buckets.filter { it.providerId == ref.providerId && it.keyId == ref.keyId }.maxByOrNull { it.totalRequests }
-                    val deactivated = controller.engine.scheduler.autoDeactivatedReason(ref.keyId)
+                    val deactivated = controller.engine.scheduler.autoDeactivatedReason(ref.keyId, ref.providerId)
                     val dotColor = when {
                         deactivated != null -> AppColors.Amber
                         bucket == null -> AppColors.Emerald
@@ -729,7 +817,7 @@ private fun ServerKeysTab(controller: ServerController) {
                                 Text("已自动停用：$deactivated", fontSize = 11.sp, color = AppColors.Amber)
                                 Spacer(Modifier.width(8.dp))
                                 StudioButton("重新启用", {
-                                    controller.engine.scheduler.activateKey(ref.keyId)
+                                    controller.engine.scheduler.activateKey(ref.keyId, ref.providerId)
                                     controller.tick()
                                 }, compact = true)
                             } else if (bucket != null && (bucket.isolationRemainingMs > 0 || bucket.cooldownRemainingMs > 0)) {
@@ -1136,9 +1224,9 @@ private fun ServerServiceTab(controller: ServerController) {
                         "保存并重启服务",
                         onClick = {
                             val p = port.toIntOrNull() ?: 8787
-                            controller.updateServerSettings(host, p, token)
-                            serverMsgOk = controller.serverRunning
-                            serverMsg = if (controller.serverRunning) {
+                            val saved = controller.updateServerSettings(host, p, token)
+                            serverMsgOk = saved && controller.serverRunning
+                            serverMsg = if (!saved) null else if (controller.serverRunning) {
                                 "服务已重启：${controller.serverSettings.host}:${controller.serverSettings.port}"
                             } else {
                                 "启动失败：${controller.serverError ?: "未知错误"}"
@@ -1194,8 +1282,8 @@ private fun ServerServiceTab(controller: ServerController) {
                         modifier = Modifier.width(180.dp),
                     )
                     StudioToggleRow(
-                        title = "流式断线自动续传",
-                        subtitle = "上游中途断开时从已生成位置继续请求，减少重复 token 消耗",
+                        title = "缓存已交付的对话事件",
+                        subtitle = "客户端断线后可在 60 秒内补取完整响应的剩余事件，过期或缺帧时从任务检查点继续",
                         checked = streamResume,
                         onCheckedChange = { streamResume = it },
                         modifier = Modifier.weight(1f),
@@ -1231,7 +1319,7 @@ private fun ServerServiceTab(controller: ServerController) {
                         "重置调度状态",
                         onClick = {
                             controller.engine.scheduler.resetAllState()
-                            controller.engine.resumeRegistry.clear()
+                            synchronized(controller.engine.resumeRegistry) { controller.engine.resumeRegistry.clear() }
                             controller.tick()
                             paramMsg = "已重置全部调度状态与续传缓存"
                         },
@@ -1280,7 +1368,7 @@ private fun ServerAutomationPanel(controller: ServerController) {
     val notifications = controller.automation.notifications
 
     fun save() {
-        controller.updateServerSettings(
+        val saved = controller.updateServerSettings(
             controller.serverSettings.copy(
                 discoveryEnabled = discoveryEnabled,
                 discoveryIntervalSec = discoveryIntervalSec.toIntOrNull() ?: settings.discoveryIntervalSec,
@@ -1294,7 +1382,7 @@ private fun ServerAutomationPanel(controller: ServerController) {
                 autoRaceTimeoutSec = autoRaceTimeoutSec.toIntOrNull() ?: settings.autoRaceTimeoutSec,
             )
         )
-        saveMsg = "已保存自动巡检与 Auto 路由设置"
+        saveMsg = if (saved) "已保存自动巡检与 Auto 路由设置" else null
     }
 
     fun runTask(task: String, label: String) {
@@ -1627,8 +1715,7 @@ private fun ServerSmtpPanel(controller: ServerController) {
             StudioButton(
                 "保存邮件设置",
                 onClick = {
-                    controller.updateServerSettings(buildNext())
-                    saveMsg = "已保存邮件通知设置"
+                    saveMsg = if (controller.updateServerSettings(buildNext())) "已保存邮件通知设置" else null
                     testMsg = null
                 },
                 primary = true,
@@ -1636,10 +1723,9 @@ private fun ServerSmtpPanel(controller: ServerController) {
             StudioButton(
                 "发送测试邮件",
                 onClick = {
-                    if (!testing) {
+                    if (!testing && controller.updateServerSettings(buildNext())) {
                         testing = true
                         testMsg = null
-                        controller.updateServerSettings(buildNext())
                         scope.launch {
                             val res = runCatching {
                                 withContext(Dispatchers.IO) { controller.automation.sendTestEmail() }

@@ -1,8 +1,21 @@
 package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -91,11 +104,11 @@ private val mobileNavEntries = settingsNavEntries.filter { it.id in setOf("conne
 @Composable
 fun SettingsScreen(controller: AppController) {
     val colors = MaterialTheme.colorScheme
-    val visibleEntries = if (isDesktopPlatformUi()) settingsNavEntries else mobileNavEntries
+    val visibleEntries = if (controller.workspaceMode) settingsNavEntries else mobileNavEntries
     val active = visibleEntries.firstOrNull { it.id == controller.settingsTab }?.id ?: "connection"
     PlatformBackHandler(enabled = true) { controller.settingsOpen = false }
 
-    if (!isDesktopPlatformUi()) {
+    if (!controller.workspaceMode) {
         Column(
             Modifier.fillMaxSize().background(colors.background)
                 .navigationBarsPadding().imePadding()
@@ -140,107 +153,108 @@ fun SettingsScreen(controller: AppController) {
         return
     }
 
-    Row(Modifier.fillMaxSize().background(colors.background)) {
-        // 左侧设置导航
-        var navFilter by remember { mutableStateOf("") }
-        Column(
-            Modifier.width(246.dp).fillMaxHeight()
-                .background(colors.surfaceContainerLowest),
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StudioIconButton(AppIcons.Back, "返回对话", onClick = { controller.settingsOpen = false }, size = 32.dp)
-                Spacer(Modifier.width(8.dp))
-                Text("设置", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp)
+    var navFilter by remember { mutableStateOf("") }
+    val back = { controller.settingsOpen = false }
+    val entry = visibleEntries.first { it.id == active }
+    val filtered = remember(navFilter) {
+        val query = navFilter.trim()
+        settingsNavEntries.filter { item ->
+            val topics = when (item.id) {
+                "connection" -> "服务器 状态 健康 首段 失败 耗时 网关"
+                "autoroute" -> "自动路由 候选 强模型 竞速"
+                "models" -> "第三方 服务商 API Key 直连 上下文 长度 能力 工具 图片 思考 内置"
+                "general" -> "主题 深色 浅色 外观 工作区 模型参数 推理 温度 上限 记忆 搜索 系统提示词 工具 权限"
+                "agents" -> "Agent 模板"
+                "instructions" -> "AGENTS.md CLAUDE.md 项目规则"
+                "mcp" -> "协议 外部工具"
+                "skills" -> "技能"
+                else -> "扩展 市场"
             }
-            SettingsSearchBox(
-                value = navFilter,
-                onValueChange = { navFilter = it },
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-            )
-            Spacer(Modifier.height(8.dp))
-
-            val filtered = settingsNavEntries.filter { it.label.contains(navFilter.trim(), ignoreCase = true) || it.id.contains(navFilter.trim(), ignoreCase = true) }
-            Column(
-                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp),
-            ) {
-                if (navFilter.isNotBlank()) {
-                    filtered.forEach { item -> SettingsNavRow(item, active == item.id) { controller.settingsTab = item.id } }
-                    if (filtered.isEmpty()) {
-                        Text("未找到相关设置", fontSize = 12.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(10.dp))
-                    }
-                } else {
-                    settingsNavEntries.map { it.group }.distinct().forEach { group ->
-                        Text(
-                            group,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.85f),
-                            modifier = Modifier.padding(start = 10.dp, top = 14.dp, bottom = 6.dp),
-                        )
-                        settingsNavEntries.filter { it.group == group }.forEach { item ->
-                            SettingsNavRow(item, active == item.id) { controller.settingsTab = item.id }
-                        }
-                    }
-                }
-            }
-
-            StudioDivider()
-            // 底部：主题切换 + 网关状态
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(colors.surfaceContainerLow)
-                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    listOf("light" to AppIcons.Sun, "dark" to AppIcons.Moon, "system" to AppIcons.Auto).forEach { (mode, icon) ->
-                        val selected = controller.config.settings.themeMode.equals(mode, ignoreCase = true)
-                        Box(
-                            Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) studioCardSurface() else Color.Transparent)
-                                .clickable { controller.updateSettings(controller.config.settings.copy(themeMode = mode)) }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(icon, mode, Modifier.size(15.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant)
-                        }
-                    }
-                }
-                val online = controller.gatewayState == GatewayConnectionState.ONLINE
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
-                        .clickable { controller.settingsTab = "connection" }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatusDot(if (online) AppColors.Emerald else colors.onSurfaceVariant.copy(alpha = 0.5f), size = 6.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (online) "网关在线" else "网关未连接",
-                        fontSize = 11.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f),
-                    )
-                    Icon(AppIcons.ChevronRight, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant.copy(alpha = 0.6f))
-                }
-            }
+            "${item.id} ${item.label} ${item.group} $topics".contains(query, ignoreCase = true)
         }
-        Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
-        Box(Modifier.weight(1f).fillMaxHeight().background(colors.background), contentAlignment = Alignment.TopCenter) {
-            Crossfade(targetState = active, animationSpec = tween(200), label = "settingsTab") { tabId ->
-                Box(
-                    Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.TopCenter,
-                ) {
-                    Column(
-                        Modifier.widthIn(max = 820.dp).fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 40.dp, vertical = 30.dp),
-                    ) {
-                        SettingsTabContent(controller, tabId)
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(colors.background).onPreviewKeyEvent {
+        when {
+            it.type != KeyEventType.KeyDown -> false
+            it.key == Key.Escape && navFilter.isNotBlank() -> { navFilter = ""; true }
+            it.key == Key.Escape || (it.isCtrlPressed && it.key == Key.Comma) -> { back(); true }
+            else -> false
+        }
+    }) {
+        val compact = maxWidth < 1100.dp
+        val focus = remember { FocusRequester() }
+        val scroll = remember(active) { androidx.compose.foundation.ScrollState(0) }
+        LaunchedEffect(Unit) { focus.requestFocus() }
+        Row(Modifier.fillMaxSize().focusRequester(focus).focusable()) {
+            Column(Modifier.width(if (compact) 219.dp else 247.dp).fillMaxHeight()
+                .background(colors.surfaceContainerLowest).padding(horizontal = 12.dp)) {
+                Row(Modifier.padding(vertical = 12.dp).fillMaxWidth().clip(RoundedCornerShape(7.dp))
+                    .clickable(onClick = back).padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(AppIcons.Back, null, Modifier.size(17.dp), tint = colors.onSurface)
+                    Text("返回工作区", fontSize = 13.sp, color = colors.onSurface, fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f).padding(start = 10.dp))
+                    Kbd("Esc")
+                }
+                SettingsSearchBox(navFilter, { navFilter = it }, Modifier.onPreviewKeyEvent {
+                    if (it.type != KeyEventType.KeyDown || it.key != Key.Enter || filtered.isEmpty()) false
+                    else { controller.settingsTab = filtered.first().id; true }
+                })
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 5.dp)) {
+                    if (filtered.isEmpty()) {
+                        Text("没有匹配的设置", Modifier.padding(12.dp), fontSize = 12.sp, color = colors.onSurfaceVariant)
+                    }
+                    filtered.groupBy { it.group }.forEach { (group, items) ->
+                        Text(group, modifier = Modifier.padding(start = 10.dp, top = 16.dp, bottom = 6.dp),
+                            fontSize = 11.5.sp, color = colors.onSurfaceVariant, fontWeight = FontWeight.Medium)
+                        items.forEach { item ->
+                            SettingsNavRow(item, item.id == active) { controller.settingsTab = item.id }
+                        }
+                    }
+                }
+                StudioDivider()
+                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BrandLogo(size = 25.dp)
+                    Column(Modifier.weight(1f).padding(start = 9.dp)) {
+                        Text("YunRuan", color = colors.onSurface, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(com.abzmdbzb.chat.APP_VERSION_NAME, color = colors.onSurfaceVariant, fontSize = 11.sp, fontFamily = appMonoFont())
+                    }
+                    val theme = controller.config.settings.themeMode
+                    listOf("light" to AppIcons.Sun, "dark" to AppIcons.Moon, "system" to AppIcons.Auto).forEach { (mode, icon) ->
+                        val label = when (mode) { "light" -> "浅色"; "dark" -> "深色"; else -> "跟随系统" }
+                        Box(Modifier.clip(RoundedCornerShape(7.dp))
+                            .background(if (theme.equals(mode, true)) colors.primaryContainer else Color.Transparent)) {
+                            StudioIconButton(icon, label, size = 28.dp, onClick = {
+                                controller.updateSettings(controller.config.settings.copy(themeMode = mode))
+                            })
+                        }
+                    }
+                }
+            }
+            Box(Modifier.fillMaxHeight().width(1.dp).background(colors.outlineVariant))
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                Row(Modifier.height(51.dp).fillMaxWidth().padding(horizontal = 22.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("设置", fontSize = 13.sp, color = colors.onSurfaceVariant)
+                    Icon(AppIcons.ChevronRight, null, Modifier.size(13.dp), tint = colors.outline)
+                    Text(entry.group, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                    Spacer(Modifier.weight(1f))
+                    Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable { controller.settingsTab = "connection" }
+                        .padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val checking = controller.gatewayRefreshing
+                        val connected = controller.gatewayState == GatewayConnectionState.ONLINE
+                        StatusDot(if (checking) colors.tertiary else if (connected) colors.primary else colors.error, size = 6.dp)
+                        Text(when { checking -> "连接中"; connected -> "网关在线"; else -> "网关离线" },
+                            Modifier.padding(start = 8.dp), color = colors.onSurfaceVariant, fontSize = 12.sp)
+                    }
+                }
+                StudioDivider()
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    key(active) {
+                        Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().verticalScroll(scroll)
+                            .padding(horizontal = if (compact) 26.dp else 46.dp, vertical = 31.dp)) {
+                            SettingsTabContent(controller, active)
+                        }
                     }
                 }
             }
@@ -248,10 +262,8 @@ fun SettingsScreen(controller: AppController) {
     }
 }
 
-private fun isDesktopPlatformUi(): Boolean = com.abzmdbzb.chat.core.store.isDesktopPlatform
-
 @Composable
-private fun SettingsSearchBox(value: String, onValueChange: (String) -> Unit, modifier: Modifier = Modifier) {
+internal fun SettingsSearchBox(value: String, onValueChange: (String) -> Unit, modifier: Modifier = Modifier, hint: String = "搜索设置") {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = modifier.fillMaxWidth().height(35.dp)
@@ -270,7 +282,7 @@ private fun SettingsSearchBox(value: String, onValueChange: (String) -> Unit, mo
             singleLine = true,
             textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, color = colors.onSurface, fontFamily = com.abzmdbzb.chat.ui.theme.appSansFont()),
             decorationBox = { inner ->
-                if (value.isEmpty()) Text("筛选设置…", fontSize = 12.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f))
+                if (value.isEmpty()) Text(hint, fontSize = 12.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f))
                 inner()
             },
         )
@@ -286,16 +298,20 @@ private fun SettingsSearchBox(value: String, onValueChange: (String) -> Unit, mo
 @Composable
 private fun SettingsNavRow(item: SettingsNavEntry, selected: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val bg by animateColorAsState(
-        if (selected) studioElevatedHover() else Color.Transparent,
-        tween(150), label = "settingsNavBg",
-    )
+    val source = remember { MutableInteractionSource() }
+    val hover by source.collectIsHoveredAsState()
+    val bg = when {
+        selected -> colors.primaryContainer
+        hover -> colors.surfaceContainerHigh
+        else -> Color.Transparent
+    }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 1.5.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(bg)
+            .hoverable(source)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -311,9 +327,6 @@ private fun SettingsNavRow(item: SettingsNavEntry, selected: Boolean, onClick: (
             modifier = Modifier.weight(1f),
             maxLines = 1,
         )
-        if (selected) {
-            Box(Modifier.width(4.dp).height(4.dp).clip(CircleShape).background(colors.primary))
-        }
     }
 }
 
@@ -351,7 +364,8 @@ private fun ConnectionTab(controller: AppController) {
 
     StudioPageHeader(
         title = "网关状态",
-        subtitle = "内置网关自动连接，模型列表由网关统一下发；文件、终端、浏览器与 MCP 均在本机执行。",
+        subtitle = if (controller.workspaceMode) "内置模型由服务端调度。文件、终端、浏览器与 MCP 工具在这台电脑上执行。"
+            else "内置模型和看图能力由服务端提供。照片和文档由你选择并发送。",
     )
 
     val online = controller.gatewayState == GatewayConnectionState.ONLINE
@@ -361,6 +375,68 @@ private fun ConnectionTab(controller: AppController) {
         online -> AppColors.Emerald
         else -> AppColors.Rose
     }
+    if (controller.workspaceMode) {
+        val health = controller.gatewayHealth
+        val selection = if (controller.config.defaultModel.isBlank()) "跟随服务端" else "本机指定"
+        val effective = controller.activeChatModel
+        val cols = listOf(
+            "服务状态" to when {
+                checking -> "检查中"
+                !online -> "离线"
+                health?.ready == false -> "未就绪"
+                health?.modelStatus == "degraded" -> "近期有失败"
+                health?.modelStatus == "ok" -> "最近请求成功"
+                else -> "已连接"
+            },
+            "对话模型" to if (online) controller.remoteModels.size.toString() else "—",
+            "运行中" to if (online && health != null && health.chatLimit > 0) "${health.activeChats} / ${health.chatLimit}" else "—",
+        )
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 22.dp), verticalAlignment = Alignment.CenterVertically) {
+            cols.forEachIndexed { index, (label, value) ->
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text(label, fontSize = 12.sp, color = colors.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (index == 0) {
+                            StatusDot(if (health?.ready == false || health?.modelStatus == "degraded") colors.tertiary else statusColor)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(value, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = colors.onSurface)
+                    }
+                }
+            }
+            StudioButton("刷新连接", enabled = !checking, onClick = controller::refreshGateway, leadingIcon = AppIcons.Refresh)
+        }
+        if (online && health != null) {
+            val stats = listOf(
+                "服务版本" to (health.version.ifBlank { "未提供" }),
+                "上游渠道" to health.providers.toString(),
+                "近期请求" to "${health.recentRequests} 次",
+                "失败 / 取消或断连" to "${health.recentFailures} / ${health.recentCancellations}",
+                "首段耗时 P95" to (health.firstDeltaP95Ms?.let { if (it == 0L) "< 1ms" else com.abzmdbzb.chat.model.formatDurationMs(it) } ?: "暂无样本"),
+            )
+            stats.forEach { (key, value) ->
+                StudioDivider()
+                Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(key, Modifier.weight(1f), fontSize = 13.sp, color = colors.onSurfaceVariant)
+                    Text(value, fontSize = 13.sp, color = colors.onSurface, fontWeight = FontWeight.Medium)
+                }
+            }
+        } else if (!checking) {
+            Text(controller.gatewayError ?: "网关尚未连接，第三方直连仍可使用。", color = colors.error,
+                fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.padding(bottom = 18.dp))
+        }
+        StudioDivider()
+        Row(Modifier.fillMaxWidth().padding(vertical = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("当前对话模型", fontSize = 13.sp, color = colors.onSurfaceVariant)
+                Text(controller.modelLabel(effective), fontSize = 15.sp, color = colors.onSurface, fontWeight = FontWeight.Medium)
+                Text(if (controller.selectedModel != effective) "由智能体指定" else selection, fontSize = 12.sp, color = colors.onSurfaceVariant)
+            }
+            StudioButton("管理模型", onClick = { controller.settingsTab = "models" }, leadingIcon = AppIcons.Model)
+        }
+        return
+    }
+
     SettingsCard("服务状态") {
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp))
@@ -375,7 +451,7 @@ private fun ConnectionTab(controller: AppController) {
                 Text(
                     when {
                         checking -> "正在连接远程网关…"
-                        online -> controller.gatewayHealth?.let { "已连接 ${it.name} · v${it.version}" } ?: "网关在线"
+                        online -> controller.gatewayHealth?.let { "已连接 YunRuan 网关 · v${it.version}" } ?: "网关在线"
                         else -> "网关未连接"
                     },
                     fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface,
@@ -385,7 +461,7 @@ private fun ConnectionTab(controller: AppController) {
                     when {
                         checking -> "正在检查健康状态与模型列表"
                         online -> "可用模型 ${controller.remoteModels.size} 个 · 渠道 ${controller.gatewayHealth?.providers ?: 0} 个 · 运行 ${controller.gatewayHealth?.uptimeSec ?: 0}s"
-                        else -> controller.gatewayError ?: "内置网关暂不可用，请稍后刷新重试"
+                        else -> controller.gatewayError ?: "远程网关暂不可用，请稍后刷新重试"
                     },
                     fontSize = 11.5.sp, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
@@ -394,10 +470,10 @@ private fun ConnectionTab(controller: AppController) {
         }
     }
 
-    SettingsCard("远程模型", "模型列表由内置网关实时下发，切换模型只影响客户端当前选择") {
+    SettingsCard("内置模型", "这里的选择只影响本机。可在模型服务中恢复跟随服务端。") {
         if (controller.remoteModels.isEmpty()) {
             Text(
-                if (online) "服务端尚未配置可用模型，请到 Ubuntu 网关界面的「上游渠道」添加渠道与密钥。"
+                if (online) "服务端暂时没有可用的对话模型。"
                 else "连接网关后会自动拉取可用模型列表。",
                 fontSize = 12.5.sp, color = colors.onSurfaceVariant, lineHeight = 20.sp,
             )
@@ -443,7 +519,7 @@ private fun ConnectionTab(controller: AppController) {
 private fun GeneralSettingsTab(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
-    val desktopUi = isDesktopPlatformUi()
+    val desktopUi = controller.workspaceMode
     var workspaceDir by remember(settings.workspaceDir) { mutableStateOf(controller.effectiveWorkspaceDir()) }
     var prompt by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
     var savedHint by remember { mutableStateOf<String?>(null) }
@@ -496,7 +572,7 @@ private fun GeneralSettingsTab(controller: AppController) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             StudioToggleRow(
                 title = "跨对话记忆",
-                subtitle = "新提问会自动参考其他对话里的相关片段；关闭后仍可用语义搜索历史对话",
+                subtitle = "开启后会自动索引历史并参考其他对话。关闭后仍可手动搜索。",
                 checked = settings.semanticMemoryEnabled,
                 onCheckedChange = { controller.updateSettings(settings.copy(semanticMemoryEnabled = it)) },
             )
@@ -507,7 +583,7 @@ private fun GeneralSettingsTab(controller: AppController) {
                         if (controller.memoryIndexing) "正在后台索引…" else "本地索引：${controller.memoryIndexCount} 条片段",
                         fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
                     )
-                    Text("索引保存在本机，不随对话内容上传；仅嵌入请求经网关发往上游模型", fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
+                    Text("索引保存在本机。生成索引和语义搜索时，相关文本会经网关发给嵌入模型。", fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
                 }
                 StudioButton(
                     "搜索对话",
@@ -629,7 +705,7 @@ private fun GeneralSettingsTab(controller: AppController) {
 private fun ModelGenerationCard(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
-    val modelKey = controller.selectedModel.trim()
+    val modelKey = controller.activeChatModel
     val info = controller.modelInfo(modelKey)
     val spec = info?.reasoning
     val gen = settings.generationFor(modelKey)
@@ -923,14 +999,17 @@ private fun ThemePreviewCard(label: String, mode: String, icon: ImageVector, sel
 
 @Composable
 private fun MiniWindow(isDark: Boolean, compact: Boolean = false) {
-    val bg = if (isDark) Color(0xFF10141D) else Color(0xFFF7F8FB)
-    val rail = if (isDark) Color(0xFF181E2A) else Color(0xFFE9ECF3)
-    val line = if (isDark) Color(0xFF2A3446) else Color(0xFFD8DDE8)
+    val palette = if (!com.abzmdbzb.chat.ui.theme.LocalDesktopClient.current) null
+        else if (isDark) com.abzmdbzb.chat.ui.theme.DesktopDark else com.abzmdbzb.chat.ui.theme.DesktopLight
+    val bg = palette?.background ?: if (isDark) AppColors.BgDark else AppColors.BgLight
+    val rail = palette?.surfaceContainerLowest ?: if (isDark) AppColors.RailDark else AppColors.RailLight
+    val line = palette?.outlineVariant ?: if (isDark) AppColors.OutlineSoftDark else AppColors.OutlineSoftLight
+    val accent = palette?.primary ?: if (isDark) Color(0xFF90B0CC) else AppColors.Accent
     Row(Modifier.fillMaxSize().background(bg)) {
         if (!compact) {
             Box(Modifier.width(26.dp).fillMaxHeight().background(rail).padding(5.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(2.dp)).background(AppColors.Accent))
+                    Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(2.dp)).background(accent))
                     Box(Modifier.fillMaxWidth(0.8f).height(3.dp).background(line))
                     Box(Modifier.fillMaxWidth(0.6f).height(3.dp).background(line))
                 }
@@ -938,13 +1017,17 @@ private fun MiniWindow(isDark: Boolean, compact: Boolean = false) {
         }
         Box(Modifier.weight(1f).fillMaxHeight().padding(8.dp)) {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
-                Box(Modifier.fillMaxWidth(0.55f).height(5.dp).clip(RoundedCornerShape(2.dp)).background(if (isDark) Color(0xFFCBD5E1) else Color(0xFF1E293B)))
+                Box(Modifier.fillMaxWidth(0.55f).height(5.dp).clip(RoundedCornerShape(2.dp)).background(
+                    palette?.onSurface ?: if (isDark) AppColors.TextDark else AppColors.TextLight
+                ))
                 Spacer(Modifier.height(5.dp))
                 Box(Modifier.fillMaxWidth(0.85f).height(3.dp).background(line))
                 Spacer(Modifier.height(3.dp))
                 Box(Modifier.fillMaxWidth(0.7f).height(3.dp).background(line))
                 Spacer(Modifier.height(7.dp))
-                Box(Modifier.fillMaxWidth().height(11.dp).clip(RoundedCornerShape(3.dp)).background(if (isDark) Color(0xFF1D2534) else Color.White).border(1.dp, line, RoundedCornerShape(3.dp)))
+                Box(Modifier.fillMaxWidth().height(11.dp).clip(RoundedCornerShape(3.dp)).background(
+                    palette?.surface ?: if (isDark) AppColors.SurfaceDark else AppColors.SurfaceLight
+                ).border(1.dp, line, RoundedCornerShape(3.dp)))
             }
         }
     }

@@ -56,6 +56,20 @@ class DirectApiBackendTest {
     private fun config(p: DirectProviderConfig) = GatewayConfig(directProviders = listOf(p))
 
     @Test
+    fun directChatRejectsMissingEndAndTruncatedTools() = runTest {
+        val partial = """data: {"choices":[{"delta":{"content":"partial"}}]}"""
+        val call = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"write","arguments":"{}"}}]},"finish_reason":"length"}]}"""
+        for (lines in listOf(listOf(partial), listOf(partial, call, "data: [DONE]"))) {
+            val result = DirectApiBackend(RecordingTransport(lines)).chat(
+                config(provider()), directModelKey("api_wb", "wb-chat"), listOf(ChatMessage(role = Role.USER, content = "hi"))
+            )
+            assertFalse(result.success)
+            assertEquals("partial", result.content)
+            assertTrue(result.toolCalls.isEmpty())
+        }
+    }
+
+    @Test
     fun directChatStreamsAndSendsActualModelId() = runTest {
         val transport = RecordingTransport(
             lines = listOf(

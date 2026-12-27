@@ -13,10 +13,12 @@ actual fun systemNamedFont(name: String, fallback: FontFamily): FontFamily = fal
 
 actual val isDesktopPlatform: Boolean = false
 
-actual fun platformDataDir(): String = AndroidPlatform.filesDir()
+actual fun platformDataDir(): String =
+    System.getProperty("abzmdbzb.dataDir")?.takeIf { it.isNotBlank() }?.let { File(it).absolutePath }
+        ?: AndroidPlatform.filesDir()
 
 actual fun defaultWorkspaceDir(): String {
-    val dir = File(AndroidPlatform.filesDir(), "workspace")
+    val dir = File(platformDataDir(), "workspace")
     dir.mkdirs()
     return dir.absolutePath
 }
@@ -39,6 +41,34 @@ actual fun writeTextFile(path: String, content: String) {
     val f = File(path)
     f.parentFile?.mkdirs()
     f.writeText(content, Charsets.UTF_8)
+}
+
+actual fun withSnapshotLock(path: String, write: () -> Unit) {
+    val lockFile = File(path)
+    lockFile.parentFile?.mkdirs()
+    java.io.RandomAccessFile(lockFile, "rw").use { file ->
+        checkNotNull(file.channel.tryLock()) { "另一窗口正在保存会话，请稍后重试。" }
+        write()
+    }
+}
+
+actual fun writeAtomicTextFile(path: String, content: String) {
+    val target = File(path).absoluteFile
+    val dir = requireNotNull(target.parentFile)
+    dir.mkdirs()
+    val temp = File.createTempFile(target.name, ".tmp", dir)
+    try {
+        temp.outputStream().use { stream ->
+            stream.write(content.toByteArray(Charsets.UTF_8))
+            stream.fd.sync()
+        }
+        java.nio.file.Files.move(
+            temp.toPath(), target.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+    } finally {
+        temp.delete()
+    }
 }
 
 actual fun fileExists(path: String): Boolean = File(path).exists()

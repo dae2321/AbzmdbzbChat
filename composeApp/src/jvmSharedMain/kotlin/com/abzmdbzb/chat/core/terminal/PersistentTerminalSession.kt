@@ -1,5 +1,8 @@
 package com.abzmdbzb.chat.core.terminal
 
+import com.abzmdbzb.chat.core.tools.ToolOutput
+import com.abzmdbzb.chat.model.ToolReceipt
+import com.abzmdbzb.chat.model.ToolStatus
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -12,52 +15,60 @@ class PersistentTerminalSession {
     private var terminal: LocalTerminal? = null
     private var currentDir: String = ""
     private val output = StringBuilder()
-    private var seq = 0
+    private var shellExit: Int? = null
+    private var truncated = false
     private val isWindows: Boolean = System.getProperty("os.name").lowercase().contains("win")
 
-    fun run(command: String, workingDir: String, timeoutSec: Int): String {
+    fun run(command: String, workingDir: String, timeoutSec: Int): String =
+        runOutput(command, workingDir, timeoutSec).text
+
+    @Synchronized
+    fun runOutput(command: String, workingDir: String, timeoutSec: Int): ToolOutput {
         synchronized(lock) {
             val dir = workingDir.trim().ifBlank { System.getProperty("user.dir") }
-            if (terminal == null || currentDir != dir) startLocked(dir)
-            val id = ++seq
-            val marker = "__ABZ_DONE_${id}__"
-            val markerRegex = Regex(Regex.escape(marker) + "(-?\\d+)")
-            output.setLength(0)
-            val t = terminal ?: throw IllegalStateException("终端未能启动")
-            t.write(command)
-            if (isWindows) {
-                t.write("echo $marker%ERRORLEVEL%")
-            } else {
-                t.write("printf '$marker%s\\n' \"\$?\"")
-            }
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec.toLong())
-            var match: MatchResult? = null
-            while (true) {
-                val text = output.toString()
-                match = markerRegex.find(text)
-                if (match != null) break
-                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-                if (remainingMs <= 0) break
-                try {
+            try {
+                if (terminal == null || currentDir != dir) startLocked(dir)
+                val marker = "__ABZ_DONE_${java.util.UUID.randomUUID()}__"
+                val markerRegex = Regex(Regex.escape(marker) + "(-?\\d+)\\r?\\n")
+                output.setLength(0)
+                truncated = false
+                val t = terminal ?: throw IllegalStateException("终端未能启动")
+                t.write(command)
+                t.write(if (isWindows) "echo $marker%ERRORLEVEL%" else "printf '$marker%s\\n' \"\$?\"")
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec.toLong())
+                var match: MatchResult?
+                while (true) {
+                    match = markerRegex.find(output)
+                    if (match != null || terminal !== t) break
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                    if (remainingMs <= 0) break
                     lock.wait(minOf(remainingMs, 200L))
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
                 }
-                if (terminal == null) break
-            }
-            val found = match
-            if (found == null) {
+                val markerExit = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val exit = markerExit ?: shellExit
+                val status = when {
+                    markerExit == 0 -> ToolStatus.SUCCESS
+                    exit != null && exit != 0 -> ToolStatus.FAILED
+                    terminal !== t -> ToolStatus.UNKNOWN
+                    else -> ToolStatus.TIMED_OUT
+                }
+                if (match == null) stopLocked()
+                val raw = output.substring(0, match?.range?.first ?: output.length)
+                val cleaned = cleanOutput(raw, command)
+                return ToolOutput(
+                    text = buildString {
+                        if (exit != null) append("退出码: $exit")
+                        if (status == ToolStatus.TIMED_OUT) append("命令超过 ${timeoutSec}s 超时，已重置终端会话")
+                        else if (match == null) append(" 终端已退出，未收到命令结束标记")
+                        append("\n工作目录: ").append(dir)
+                        if (truncated) append("\n输出过长，中间已截断")
+                        append("\n").append(cleaned.ifBlank { "(无输出)" })
+                    },
+                    receipt = ToolReceipt(status, exit, truncated),
+                )
+            } catch (e: InterruptedException) {
                 stopLocked()
-                return "退出码: -1\n命令超过 ${timeoutSec}s 超时或终端已退出，已终止并重置终端会话"
-            }
-            val raw = output.substring(0, found.range.first)
-            val exit = found.groupValues.getOrNull(1)?.toIntOrNull() ?: -1
-            val cleaned = cleanOutput(raw, command)
-            return buildString {
-                append("退出码: ").append(exit)
-                append("\n工作目录: ").append(dir)
-                append("\n").append(cleaned.ifBlank { "(无输出)" })
+                throw e
             }
         }
     }
@@ -71,29 +82,34 @@ class PersistentTerminalSession {
         val session = createLocalTerminal()
         val f = File(dir)
         if (!f.isDirectory) throw IllegalArgumentException("工作目录不存在：${dir}")
+        shellExit = null
+        terminal = session
         session.start(
             workingDir = dir,
             onOutput = { chunk ->
                 synchronized(lock) {
-                    if (output.length < 500_000) output.append(chunk)
+                    if (terminal !== session) return@synchronized
+                    output.append(chunk)
+                    if (output.length > 48_000) {
+                        output.delete(16_000, output.length - 16_000)
+                        truncated = true
+                    }
                     lock.notifyAll()
                 }
             },
             onExit = {
                 synchronized(lock) {
-                    if (terminal === session) terminal = null
+                    if (terminal === session) {
+                        terminal = null
+                        shellExit = it
+                    }
                     lock.notifyAll()
                 }
             },
         )
-        terminal = session
         currentDir = dir
         // 等待 shell 初始化并清掉 banner / 首个提示符
-        try {
-            lock.wait(if (isWindows) 350L else 500L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+        if (terminal === session) lock.wait(if (isWindows) 350L else 500L)
         output.setLength(0)
     }
 
@@ -101,6 +117,7 @@ class PersistentTerminalSession {
         runCatching { terminal?.stop() }
         terminal = null
         currentDir = ""
+        lock.notifyAll()
     }
 
     private fun cleanOutput(raw: String, command: String): String {

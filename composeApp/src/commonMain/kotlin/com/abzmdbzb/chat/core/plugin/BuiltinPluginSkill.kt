@@ -9,12 +9,12 @@ object BuiltinPluginSkill {
     const val DIR_NAME = "abzmdbzb-plugin-creator"
     const val CONTENT: String = """---
 name: abzmdbzb-plugin-creator
-description: 为 Abzmdbzb AI 客户端制作、打包、发布 Cordis 风格 JS 插件（.abzplugin），可调用完整宿主 API 修改设置、主题、对话提示词、文件、网络与命令。
+description: 为 YunRuan 客户端制作、打包、发布 Cordis 风格 JS 插件（.abzplugin），可调用完整宿主 API 修改设置、主题、对话提示词、文件、网络与命令。
 ---
 
-# Abzmdbzb 插件制作
+# YunRuan 插件制作
 
-Abzmdbzb AI 的插件是**完全信任**的运行时扩展：同一个 `.abzplugin` 包在 Android 与桌面端（Windows / Linux / macOS）通用，脚本使用 Rhino 解释执行的 JavaScript（ES5/ES6 常用语法）。
+YunRuan 的插件是**完全信任**的运行时扩展：同一个 `.abzplugin` 包在 Android 与桌面端（Windows / Linux / macOS）通用，脚本使用 Rhino 解释执行的 JavaScript（ES5/ES6 常用语法）。
 
 ## 1. 包格式：`.abzplugin`
 

@@ -165,6 +165,5 @@ class PluginManager(
 
     // 常用服务的类型化读取（软依赖：未启用时为 null）
     val storage: StorageService? get() = kernel.root.get("storage") as? StorageService
-    val engineService: EngineService? get() = kernel.root.get("engine") as? EngineService
     val toolRegistry: ToolRegistry? get() = kernel.root.get("tools") as? ToolRegistry
 }
