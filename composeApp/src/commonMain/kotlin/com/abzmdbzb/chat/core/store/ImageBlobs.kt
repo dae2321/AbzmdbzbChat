@@ -16,7 +16,7 @@ object ImageBlobs {
 
     private val lock = Any()
     private val byteCache = LinkedHashMap<String, ByteArray>()
-    private val dir: String get() = platformDataDir() + "/media_blobs"
+    private fun blobsDir(baseDir: String) = baseDir + "/media_blobs"
 
     fun isRef(value: String): Boolean = value.startsWith(BLOB_PREFIX)
 
@@ -26,7 +26,8 @@ object ImageBlobs {
         else -> "png"
     }
 
-    private fun putBytes(raw: ByteArray, mime: String): String? = runCatching {
+    private fun putBytes(raw: ByteArray, mime: String, baseDir: String): String? = runCatching {
+        val dir = blobsDir(baseDir)
         val hex = sha256Hex(raw).take(32)
         val fileName = "$hex.${extFor(mime)}"
         val p = "$dir/$fileName"
@@ -38,31 +39,31 @@ object ImageBlobs {
         BLOB_PREFIX + fileName
     }.getOrNull()
 
-    fun externalize(messages: List<ChatMessage>): List<ChatMessage> = messages.map { m ->
+    fun externalize(messages: List<ChatMessage>, baseDir: String = platformDataDir()): List<ChatMessage> = messages.map { m ->
         val na = m.attachments.map { a ->
             if (a.imageBase64.length >= MIN_EXTERNALIZE_CHARS && !isRef(a.imageBase64)) {
                 val raw = runCatching { Base64.decode(a.imageBase64) }.getOrNull()
-                val ref = raw?.let { putBytes(it, a.mime) }
+                val ref = raw?.let { putBytes(it, a.mime, baseDir) }
                 if (ref != null) a.copy(imageBase64 = ref) else a
             } else a
         }
         val nm = m.media.map { md ->
             if (md.base64.length >= MIN_EXTERNALIZE_CHARS && !isRef(md.base64)) {
                 val raw = runCatching { Base64.decode(md.base64) }.getOrNull()
-                val ref = raw?.let { putBytes(it, md.mime) }
+                val ref = raw?.let { putBytes(it, md.mime, baseDir) }
                 if (ref != null) md.copy(base64 = ref) else md
             } else md
         }
         if (na != m.attachments || nm != m.media) m.copy(attachments = na, media = nm) else m
     }
 
-    fun resolveBytes(value: String): ByteArray? {
+    fun resolveBytes(value: String, baseDir: String = platformDataDir()): ByteArray? {
         if (value.isBlank()) return null
         if (!isRef(value)) return runCatching { Base64.decode(value) }.getOrNull()
         val fileName = value.removePrefix(BLOB_PREFIX)
         if (!fileName.matches(Regex("[a-f0-9]{32}\\.[a-z]{2,4}"))) return null
         synchronized(lock) { byteCache[fileName]?.let { return it } }
-        val bytes = readBinaryFile("$dir/$fileName")
+        val bytes = readBinaryFile(blobsDir(baseDir) + "/" + fileName)
         if (bytes != null) {
             synchronized(lock) {
                 byteCache[fileName] = bytes

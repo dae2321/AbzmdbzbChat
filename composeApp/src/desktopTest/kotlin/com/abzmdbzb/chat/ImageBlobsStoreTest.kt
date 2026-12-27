@@ -23,13 +23,12 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalEncodingApi::class)
 class ImageBlobsStoreTest {
-    private val dir = platformDataDir()
+    private val dir: String = Files.createTempDirectory("img-blobs-test").toAbsolutePath().toString()
 
     @AfterTest
     fun cleanup() {
-        // Only delete files created for this test dir if isolated dir is used by gradle test task
-        File(dir, "conversations.v2.json").delete()
-        File(dir, "conversations.v2.json.bak").delete()
+        check(dir.contains("img-blobs-test")) { "refuse to clean non-temp dir: $dir" }
+        File(dir).deleteRecursively()
     }
 
     @Test
@@ -60,6 +59,13 @@ class ImageBlobsStoreTest {
         val hydrated = ImageBlobs.hydrate(reloaded.conversations.single().messages).single()
         assertEquals(b64, hydrated.media.single().base64)
         assertEquals(b64, hydrated.attachments.single().imageBase64)
+    }
+
+    @Test
+    fun testDataDirectoryIsNotUserHomeDirectory() {
+        val homeData = File(System.getProperty("user.home"), ".abzmdbzb-chat").absolutePath
+        check(dir != homeData) { "test dir must not be user home data dir" }
+        assertTrue(System.getProperty("abzmdbzb.dataDir").orEmpty().contains("app-data"), "abzmdbzb.dataDir must be isolated")
     }
 
     @Test

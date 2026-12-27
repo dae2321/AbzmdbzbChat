@@ -14,7 +14,7 @@ class ConversationStore(private val dir: String = platformDataDir()) {
         private set
 
     private fun externalizeData(data: ConversationStoreData): ConversationStoreData =
-        data.copy(conversations = data.conversations.map { it.copy(messages = ImageBlobs.externalize(it.messages)) })
+        data.copy(conversations = data.conversations.map { it.copy(messages = ImageBlobs.externalize(it.messages, dir)) })
 
     fun load(): ConversationStoreData {
         checked = true

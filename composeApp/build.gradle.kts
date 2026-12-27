@@ -89,9 +89,9 @@ android {
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    if (name.endsWith("UnitTest")) {
-        systemProperty("abzmdbzb.dataDir", "build/tmp/$name/app-data")
-    }
+    val isolatedDir = layout.buildDirectory.dir("tmp/$name/app-data").get().asFile.absolutePath
+    systemProperty("abzmdbzb.dataDir", isolatedDir)
+    systemProperty("abzmdbzb.dataDir.isolated", "true")
 }
 
 compose.desktop {
