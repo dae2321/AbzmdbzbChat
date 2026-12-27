@@ -83,3 +83,25 @@ actual fun openLocalMedia(path: String, mime: String): Boolean = runCatching {
     ctx.startActivity(Intent.createChooser(intent, "打开").apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
     true
 }.getOrDefault(false)
+actual fun decodeImageThumb(bytes: ByteArray, maxDimPx: Int): ImageBitmap? = runCatching {
+    if (bytes.isEmpty()) return@runCatching null
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    while (longest / (sample * 2) >= maxDimPx.coerceAtLeast(32)) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565.takeIf { maxDimPx <= 600 } ?: android.graphics.Bitmap.Config.ARGB_8888
+    }
+    val decoded = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@runCatching null
+    val longestDecoded = maxOf(decoded.width, decoded.height)
+    val scaled = if (longestDecoded > maxDimPx && longestDecoded > maxDimPx * 1.2) {
+        val ratio = maxDimPx.toFloat() / longestDecoded
+        val w = (decoded.width * ratio).toInt().coerceAtLeast(1)
+        val h = (decoded.height * ratio).toInt().coerceAtLeast(1)
+        android.graphics.Bitmap.createScaledBitmap(decoded, w, h, true).also { if (it !== decoded) decoded.recycle() }
+    } else decoded
+    scaled.asImageBitmap()
+}.getOrNull()

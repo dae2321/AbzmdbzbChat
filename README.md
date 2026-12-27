@@ -104,5 +104,5 @@ cd AbzmdbzbGateway
 在 [Releases](../../releases) 页面获取最新版本（以下链接始终指向最新 Release）：
 
 - `AbzmdbzbGateway-1.2.1-linux-arm64.tar.gz`（[下载](../../releases/latest/download/AbzmdbzbGateway-1.2.1-linux-arm64.tar.gz)）：Ubuntu arm64 网关服务端（含内置 JRE），解压后运行 `AbzmdbzbGateway/bin/AbzmdbzbGateway`
-- `YunRuan-1.6.1-windows-x64-setup.exe`（[安装包](../../releases/latest/download/YunRuan-1.6.1-windows-x64-setup.exe)）或 `YunRuan-1.6.1-windows-x64.zip`（[免安装](../../releases/latest/download/YunRuan-1.6.1-windows-x64.zip)）：Windows 客户端，免安装版解压后运行 `YunRuan/YunRuan.exe`
-- `YunRuan-1.6.1-android-debug.apk`（[下载](../../releases/latest/download/YunRuan-1.6.1-android-debug.apk)）：Android 客户端调试安装包
+- `YunRuan-1.6.2-windows-x64-setup.exe`（[安装包](../../releases/latest/download/YunRuan-1.6.2-windows-x64-setup.exe)）或 `YunRuan-1.6.2-windows-x64.zip`（[免安装](../../releases/latest/download/YunRuan-1.6.2-windows-x64.zip)）：Windows 客户端，免安装版解压后运行 `YunRuan/YunRuan.exe`
+- `YunRuan-1.6.2-android-debug.apk`（[下载](../../releases/latest/download/YunRuan-1.6.2-android-debug.apk)）：Android 客户端调试安装包

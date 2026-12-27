@@ -18,3 +18,5 @@ expect fun readTextFile(path: String): String?
 
 expect fun writeTextFile(path: String, content: String)
 expect fun writeAtomicTextFile(path: String, content: String)
+expect fun writeAtomicBytesFile(path: String, bytes: ByteArray)
+expect fun readBinaryFile(path: String): ByteArray?

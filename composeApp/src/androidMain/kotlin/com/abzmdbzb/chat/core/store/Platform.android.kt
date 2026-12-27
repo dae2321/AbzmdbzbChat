@@ -184,3 +184,25 @@ actual fun openDownloadedUpdate(path: String): Result<Unit> = runCatching {
     }
     ctx.startActivity(intent)
 }
+actual fun writeAtomicBytesFile(path: String, bytes: ByteArray) {
+    val target = File(path).absoluteFile
+    target.parentFile?.mkdirs()
+    val temp = File.createTempFile(target.name, ".tmp", target.parentFile)
+    try {
+        temp.outputStream().use { out ->
+            out.write(bytes)
+            out.fd.sync()
+        }
+        java.nio.file.Files.move(
+            temp.toPath(), target.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+    } finally {
+        temp.delete()
+    }
+}
+
+actual fun readBinaryFile(path: String): ByteArray? {
+    val f = File(path)
+    return if (f.isFile) runCatching { f.readBytes() }.getOrNull() else null
+}

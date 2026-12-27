@@ -131,6 +131,41 @@ class RemoteGatewayClient(
     // 图片 / 视频生成
     // ------------------------------------------------------------------
 
+    private fun capHistoryImagesForWire(messages: List<ChatMessage>): List<ChatMessage> {
+        // 网关请求体上限 8MiB；为历史图片预留总量上限（约 6M base64 字符 ≈ 4.5MB 二进制）。
+        // 优先保留最新用户消息的图片，超预算的旧图替换为文字说明，避免追问触发 HTTP 413。
+        val budget = 6_000_000
+        var remaining = budget
+        val out = arrayOfNulls<ChatMessage>(messages.size)
+        for (i in messages.indices.reversed()) {
+            val m = messages[i]
+            if (m.attachments.none { it.imageBase64.isNotBlank() }) {
+                out[i] = m
+                continue
+            }
+            val kept = mutableListOf<com.abzmdbzb.chat.model.ChatAttachment>()
+            var dropped = 0
+            // 同一条消息里也从后往前保留
+            for (att in m.attachments.asReversed()) {
+                val len = att.imageBase64.length
+                if (len > 0 && len <= remaining) {
+                    kept.add(att)
+                    remaining -= len
+                } else if (len > 0) {
+                    dropped++
+                    kept.add(att.copy(imageBase64 = ""))
+                } else kept.add(att)
+            }
+            if (dropped > 0) {
+                val newContent = (m.content + "\n[为控制请求体积，已省略本条较早的 ${dropped} 张图片附件，当前内容以最新图片为准]").trim()
+                out[i] = m.copy(content = newContent, attachments = kept.asReversed().filter { it.imageBase64.isNotBlank() || it.kind != "image" })
+            } else {
+                out[i] = m.copy(attachments = kept.asReversed())
+            }
+        }
+        return out.filterNotNull()
+    }
+
     private fun normalizeBase(baseUrl: String): String =
         baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
 
@@ -388,6 +423,7 @@ class RemoteGatewayClient(
         val id = request?.requestId ?: newId("req")
         @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
         var resumeKey = if (settings.streamResumeEnabled) kotlin.uuid.Uuid.random().toString() else ""
+        val budgetedMessages = capHistoryImagesForWire(messages)
         val body = json.encodeToString(
             RemoteChatRequest(
                 model = model, requestId = id, runId = request?.runId.orEmpty(), stepId = request?.stepId.orEmpty(),
@@ -400,7 +436,7 @@ class RemoteGatewayClient(
                         }
                     }
                 },
-                messages = messages.map { it.copy(
+                messages = budgetedMessages.map { it.copy(
                     attachments = it.attachments.map { item -> item.copy(path = "") },
                     media = emptyList(), error = null, attemptId = "", attempts = 0, firstDeltaMs = null,
                     reasoning = if (it.toolCalls.isEmpty()) "" else it.reasoning,

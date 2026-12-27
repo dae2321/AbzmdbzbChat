@@ -54,3 +54,22 @@ actual fun openLocalMedia(path: String, mime: String): Boolean = runCatching {
     desktop.open(file)
     true
 }.getOrDefault(false)
+actual fun decodeImageThumb(bytes: ByteArray, maxDimPx: Int): ImageBitmap? = runCatching {
+    if (bytes.isEmpty()) return@runCatching null
+    val sk = Image.makeFromEncoded(bytes)
+    val ratio = minOf(1.0, maxDimPx.toDouble() / maxOf(sk.width, sk.height))
+    val w = (sk.width * ratio).toInt().coerceAtLeast(1)
+    val h = (sk.height * ratio).toInt().coerceAtLeast(1)
+    if (w == sk.width && h == sk.height) return@runCatching sk.toComposeImageBitmap()
+    val surf = org.jetbrains.skia.Surface.makeRasterN32Premul(w, h)
+    val paint = org.jetbrains.skia.Paint().apply { isAntiAlias = true; isDither = true }
+    surf.canvas.drawImageRect(
+        sk,
+        org.jetbrains.skia.Rect(0f, 0f, sk.width.toFloat(), sk.height.toFloat()),
+        org.jetbrains.skia.Rect(0f, 0f, w.toFloat(), h.toFloat()),
+        paint,
+        true,
+    )
+    paint.close()
+    surf.makeImageSnapshot().toComposeImageBitmap()
+}.getOrNull()

@@ -5,6 +5,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 /** 把图片字节解码为 Compose 图片（生成结果展示）。 */
 expect fun decodeImageBytes(bytes: ByteArray): ImageBitmap?
 
+/** 按目标最大边长采样解码缩略图，避免大图全尺寸解码撑爆内存（4096x4096 原图可达 64MB）。 */
+expect fun decodeImageThumb(bytes: ByteArray, maxDimPx: Int): ImageBitmap?
+
 /** 本地媒体缓存目录（视频播放前下载到这里）。 */
 expect fun mediaCacheDir(): String
 

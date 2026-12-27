@@ -13,6 +13,9 @@ class ConversationStore(private val dir: String = platformDataDir()) {
     var loadError: String? = null
         private set
 
+    private fun externalizeData(data: ConversationStoreData): ConversationStoreData =
+        data.copy(conversations = data.conversations.map { it.copy(messages = ImageBlobs.externalize(it.messages)) })
+
     fun load(): ConversationStoreData {
         checked = true
         lastSnapshot = null
@@ -33,7 +36,9 @@ class ConversationStore(private val dir: String = platformDataDir()) {
         }.getOrElse {
             loadError = "会话读取失败，原文件已保留。请检查数据目录，恢复前暂停写入。"
             if (source == path && fileExists(backup)) runCatching {
-                json.decodeFromString<ConversationStoreData>(requireNotNull(readTextFile(backup))).also { require(it.version == 2) }
+                val fb = json.decodeFromString<ConversationStoreData>(requireNotNull(readTextFile(backup)))
+                require(fb.version == 2)
+                fb
             }.getOrNull() ?: ConversationStoreData() else ConversationStoreData()
         }
     }
@@ -41,7 +46,8 @@ class ConversationStore(private val dir: String = platformDataDir()) {
     fun save(data: ConversationStoreData): Result<Unit> = runCatching {
         if (!checked) load()
         check(loadError == null) { loadError.orEmpty() }
-        val snapshot = json.encodeToString(data.copy(version = 2))
+        val externalized = externalizeData(data)
+        val snapshot = json.encodeToString(externalized.copy(version = 2))
         withSnapshotLock("$path.lock") {
             val previous = if (fileExists(path)) requireNotNull(readTextFile(path)) else null
             if (previous != lastSnapshot) {
@@ -54,5 +60,10 @@ class ConversationStore(private val dir: String = platformDataDir()) {
                 lastSnapshot = snapshot
             }
         }
+    }
+
+    companion object {
+        const val BLOB_PREFIX = ImageBlobs.BLOB_PREFIX
+        const val MIN_EXTERNALIZE_CHARS = ImageBlobs.MIN_EXTERNALIZE_CHARS
     }
 }

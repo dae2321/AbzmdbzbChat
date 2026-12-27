@@ -1913,7 +1913,7 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
 private fun UserAttachmentImage(image: ChatAttachment) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
-    val bitmap = remember(image.imageBase64) { decodeImageBase64(image.imageBase64) }
+    val bitmap = rememberThumbBitmap(image.imageBase64, maxDimPx = 600)
     if (bitmap != null) {
         Image(
             bitmap = bitmap,
@@ -2182,7 +2182,7 @@ private fun GeneratedMediaCard(
         }
         return
     }
-    val bitmap = remember(media.base64) { if (media.base64.isNotBlank()) decodeImageBase64(media.base64) else null }
+    val bitmap = rememberThumbBitmap(media.base64, maxDimPx = 1280)
     Column(
         Modifier.widthIn(max = 420.dp).fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2754,7 +2754,7 @@ private fun PendingAttachmentChip(item: PastedAttachment, onRemove: () -> Unit) 
     val shape = RoundedCornerShape(10.dp)
     if (item.kind == "image") {
         Box(Modifier.size(58.dp).clip(shape).background(colors.surfaceContainerHigh).border(1.dp, colors.outlineVariant, shape)) {
-            val bitmap = remember(item.imageBase64) { decodeImageBase64(item.imageBase64) }
+            val bitmap = rememberThumbBitmap(item.imageBase64, maxDimPx = 256)
             if (bitmap != null) {
                 Image(
                     bitmap = bitmap, contentDescription = item.name,

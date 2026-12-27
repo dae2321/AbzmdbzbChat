@@ -366,6 +366,7 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     private var activeAgentSession: ChatAgentSession? = null
     private var chatJob: Job? = null
     private var activeVideoTaskId: String? = null
+    private val checkedFirstAdmitForRun = java.util.Collections.synchronizedSet(HashSet<String>())
 
     fun queuedMessagesFor(conversationId: String): List<QueuedOutgoingMessage> =
         queuedMessages.filter { it.conversationId == conversationId }
@@ -450,6 +451,12 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
                 }
             })
             if (recovered != loaded) conversationStore.save(recovered)
+            else if (loaded.conversations.any { c -> c.messages.any { m ->
+                m.media.any { it.base64.length > com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS } || m.attachments.any { it.imageBase64.length > com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS }
+            } }) {
+                // 首次加载到旧版内嵌大图的会话：立即做一次外置迁移落盘（内存本轮保持原引用兼容调用方，重启后即变轻）
+                conversationStore.save(recovered)
+            }
             return recovered
         }
         val c = emptyConversation(activeWorkspaceId(), config.defaultModel)
@@ -1714,6 +1721,13 @@ fun archivedConversations(): List<Conversation> =
         }
     }
 
+    private suspend fun hydrateHistoryImages(messages: List<ChatMessage>): List<ChatMessage> {
+        if (messages.none { m -> m.attachments.any { it.imageBase64.startsWith(com.abzmdbzb.chat.core.store.ImageBlobs.BLOB_PREFIX) } }) {
+            return messages
+        }
+        return withContext(Dispatchers.IO) { com.abzmdbzb.chat.core.store.ImageBlobs.hydrate(messages) }
+    }
+
     private fun appendSystemPrompt(cfg: GatewayConfig, extra: String): GatewayConfig {
         if (extra.isBlank()) return cfg
         val merged = listOf(cfg.settings.systemPrompt.trim(), extra.trim())
@@ -1928,7 +1942,7 @@ fun archivedConversations(): List<Conversation> =
             return SendResult.REJECTED
         }
         if (useAgent) {
-            val history = sanitizeHistoryForModel(modelHistory.filterNot {
+            val historyRaw = sanitizeHistoryForModel(modelHistory.filterNot {
                 it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
             })
             val runWorkspaceDir = workspaceFor(conv).path.trim().ifBlank { effectiveWorkspaceDir() }
@@ -1982,6 +1996,7 @@ fun archivedConversations(): List<Conversation> =
                     val skills = withContext(Dispatchers.Default) {
                         SkillCatalog.discover(runWorkspaceDir, cfg.settings.skillsDir)
                     }
+                    val history = hydrateHistoryImages(historyRaw)
                     val run = runtime.run(
                         runCfg, model, history, agentTools, session, skills, accessMode, displayModel,
                         maxOutputTokens = modelMetaMaxOutput,
@@ -2023,12 +2038,14 @@ fun archivedConversations(): List<Conversation> =
             generationStartedAtMs = startedAt, runId = runId,
         )
         val plainHistory = if (desktopUi) sanitizeHistoryForModel(modelHistory) else MobileChatPolicy.cleanHistory(modelHistory)
-        val placeholderHistory = ContextWindow.trimToTokenBudget(
+        val trimmedHistory = ContextWindow.trimToTokenBudget(
             plainHistory.filterNot {
                 it.role == Role.ASSISTANT && it.content.isBlank() && it.reasoning.isBlank() && it.toolCalls.isEmpty()
             },
             initialInputTokens,
         )
+        // 模型请求需要真实 base64：在后台 IO 线程把水合外置 blob 还原出来
+        val trimmedForModel = trimmedHistory
         val updated = conv.copy(
             title = title,
             messages = inputMessages + assistantMsg, plan = emptyList(),
@@ -2075,7 +2092,7 @@ fun archivedConversations(): List<Conversation> =
                     backend.chat(
                         config = runCfg,
                         model = model,
-                        messages = placeholderHistory,
+                        messages = hydrateHistoryImages(trimmedForModel),
                         systemPrompt = runCfg.settings.systemPrompt,
                         maxOutputTokens = modelMetaMaxOutput,
                         onDelta = { updates.accept(it) },
@@ -2414,7 +2431,7 @@ fun archivedConversations(): List<Conversation> =
 
     private suspend fun mediaBytes(media: ChatMedia): Result<ByteArray> {
         if (media.base64.isNotBlank()) {
-            val decoded = runCatching { Base64.Default.decode(media.base64) }.getOrNull()
+            val decoded = withContext(Dispatchers.IO) { com.abzmdbzb.chat.core.store.ImageBlobs.resolveBytes(media.base64) }
             if (decoded != null && decoded.isNotEmpty()) return Result.success(decoded)
         }
         val url = config.settings.gatewayUrl
