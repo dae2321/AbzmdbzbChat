@@ -58,7 +58,13 @@ fun UpdateBanner(controller: AppController) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (downloaded != null) {
-                StudioButton("打开安装包", compact = true, primary = true, onClick = { controller.openDownloadedUpdateNow() })
+                StudioButton(
+                    if (controller.updateRestarting) "正在重启更新…" else "重启更新软件",
+                    compact = true, primary = true,
+                    enabled = !controller.updateRestarting,
+                    onClick = { controller.restartToApplyUpdate() },
+                )
+                StudioButton("打开安装包", compact = true, onClick = { controller.openDownloadedUpdateNow() })
             } else {
                 StudioButton(
                     if (controller.updateDownloading) "下载中…" else "下载更新",
@@ -70,6 +76,9 @@ fun UpdateBanner(controller: AppController) {
             controller.updateMessage?.takeIf { downloaded == null }?.let {
                 Text(it, fontSize = 10.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
             }
+        }
+        controller.updateMessage?.takeIf { downloaded != null }?.let {
+            Text(it, fontSize = 10.5.sp, color = colors.onSurfaceVariant, lineHeight = 16.sp)
         }
         controller.updateError?.let {
             Text(it, fontSize = 11.sp, color = AppColors.Rose, lineHeight = 16.sp)
@@ -123,7 +132,13 @@ fun ClientUpdateCard(controller: AppController) {
                     onClick = { controller.checkForUpdates() },
                 )
                 if (controller.updateDownloadedPath != null) {
-                    StudioButton("打开安装包", compact = true, primary = true, onClick = { controller.openDownloadedUpdateNow() })
+                    StudioButton(
+                        if (controller.updateRestarting) "正在重启更新…" else "重启更新软件",
+                        compact = true, primary = true,
+                        enabled = !controller.updateRestarting,
+                        onClick = { controller.restartToApplyUpdate() },
+                    )
+                    StudioButton("打开安装包", compact = true, onClick = { controller.openDownloadedUpdateNow() })
                 } else if (info != null) {
                     StudioButton(
                         if (controller.updateDownloading) "下载中…" else "下载更新",
@@ -134,7 +149,7 @@ fun ClientUpdateCard(controller: AppController) {
                 StudioButton("GitHub 发布页", compact = true, onClick = { controller.openUpdatePage() })
             }
             Text(
-                "更新源：github.com/$APP_GITHUB_REPO · Android 下载 APK 后直接拉起安装器；桌面端下载 ZIP 并在文件管理器中定位",
+                "更新源：github.com/$APP_GITHUB_REPO · Windows 安装版下载安装包、免安装版下载 ZIP 便捷版，下载后点「重启更新软件」自动安装并重启；Android 下载 APK 后拉起安装器",
                 fontSize = 10.5.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant,
             )
         }

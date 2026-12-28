@@ -605,6 +605,7 @@ class LegacyBridge(legacyDirOverride: String? = null) {
             "image", "video", "embed", "rerank", "reward", "safety", "guard", "pii",
             "calibration", "translate", "parse", "tts", "whisper", "asr", "diffusion", "flux",
             "paligemma", "bge-", "clip", "clef", "decision", "decider", "sys1", "omnivoice", "mineru",
+            "starcoder", "detector",
         )
 
         /** 旧网关已明确判定为非 chat 的模型（上游 /v1/systemone、/v1/ocr 等，网关不代理）。 */

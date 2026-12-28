@@ -59,10 +59,7 @@ import com.abzmdbzb.chat.core.scheduler.asScore
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.ui.AppIcons
 import com.abzmdbzb.chat.ui.BrandLogo
-import com.abzmdbzb.chat.ui.AutoRouteEditor
-import com.abzmdbzb.chat.core.remote.RemoteAutoRouteInfo
 import com.abzmdbzb.chat.core.remote.RemoteHealth
-import com.abzmdbzb.chat.core.remote.RemoteModelInfo
 import com.abzmdbzb.chat.ui.ProviderEditorDialog
 import com.abzmdbzb.chat.ui.StatusDot
 import com.abzmdbzb.chat.ui.StudioBadge
@@ -90,24 +87,19 @@ internal fun GatewayManagerScreen(manager: GatewayManager) {
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     var health by remember { mutableStateOf<RemoteHealth?>(null) }
-    var info by remember { mutableStateOf<RemoteAutoRouteInfo?>(null) }
-    var models by remember { mutableStateOf<List<RemoteModelInfo>>(emptyList()) }
+    var amdUsage by remember { mutableStateOf<com.abzmdbzb.chat.core.remote.RemoteAmdUsage?>(null) }
+    var amdRefreshing by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
-    var saved by remember { mutableStateOf(false) }
     var checked by remember { mutableStateOf(false) }
     fun refresh() {
-        if (loading || saving) return
+        if (loading) return
         loading = true
         scope.launch {
             try {
-                message = null
                 health = manager.health().getOrNull()
                 checked = true
                 if (health?.ok != true) return@launch
-                models = manager.models().getOrNull()?.models.orEmpty()
-                info = manager.autoRoute().getOrNull()
+                amdUsage = manager.amdUsage().getOrNull()
             } finally {
                 loading = false
             }
@@ -117,16 +109,19 @@ internal fun GatewayManagerScreen(manager: GatewayManager) {
         refresh()
         while (true) {
             delay(5_000)
-            if (!loading && !saving) {
+            if (!loading) {
                 if (health?.ok != true) refresh()
-                else health = manager.health().getOrNull()
+                else {
+                    health = manager.health().getOrNull()
+                    amdUsage = manager.amdUsage().getOrNull() ?: amdUsage
+                }
             }
         }
     }
     Box(Modifier.fillMaxSize().background(colors.background), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 1060.dp).fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp)) {
             StudioPageHeader("本机网关", "后台服务独立运行。关闭窗口不会停止正在进行的对话。") {
-                StudioButton("刷新", ::refresh, enabled = !loading && !saving, leadingIcon = AppIcons.Refresh, compact = true)
+                StudioButton("刷新", ::refresh, enabled = !loading, leadingIcon = AppIcons.Refresh, compact = true)
             }
             val state = health
             if (state?.ok != true) {
@@ -150,22 +145,32 @@ internal fun GatewayManagerScreen(manager: GatewayManager) {
             Spacer(Modifier.height(18.dp))
             Text("近 5 分钟    已结束 ${state.recentRequests}    失败 ${state.recentFailures}    取消 ${state.recentCancellations}    首片 P95 ${state.firstDeltaP95Ms?.let { "$it ms" } ?: "暂无样本"}",
                 fontSize = 13.sp, color = colors.onSurfaceVariant)
-            Spacer(Modifier.height(22.dp))
-            StudioDivider()
-            Spacer(Modifier.height(22.dp))
-            AutoRouteEditor(info, models, saving, loading, message, saved, { message = null }, ::refresh) { request ->
-                saving = true
-                scope.launch {
-                    try {
-                        val result = manager.save(request)
-                        saved = result.isSuccess
-                        result.getOrNull()?.let { info = it }
-                        message = if (saved) "路由配置已保存" else "路由保存失败，请检查服务状态和目录权限。"
-                    } finally {
-                        saving = false
+            Spacer(Modifier.height(20.dp))
+            AmdUsagePanel(
+                usage = amdUsage,
+                refreshing = amdRefreshing,
+                onRefresh = {
+                    if (!amdRefreshing) {
+                        amdRefreshing = true
+                        scope.launch {
+                            try {
+                                amdUsage = manager.amdUsage(refresh = true).getOrNull() ?: amdUsage
+                            } finally {
+                                amdRefreshing = false
+                            }
+                        }
                     }
-                }
-            }
+                },
+                showKeys = true,
+            )
+            Spacer(Modifier.height(24.dp))
+            StudioDivider()
+            Spacer(Modifier.height(18.dp))
+            GatewayProxyPanel(
+                loadStatus = { manager.proxyStatus() },
+                saveConfig = { manager.saveProxyConfig(it) },
+                runAction = { manager.proxyAction(it) },
+            )
         }
     }
 }
@@ -177,7 +182,7 @@ fun GatewayServerScreen(
     onToggleTheme: (() -> Unit)? = null,
 ) {
     val initialTab = remember {
-        val allowed = setOf("overview", "providers", "keys", "models", "algorithms", "logs", "service")
+        val allowed = setOf("overview", "providers", "keys", "models", "proxy", "algorithms", "logs", "service")
         System.getenv("ABZ_START_TAB")?.trim()?.lowercase()?.takeIf { it in allowed } ?: "overview"
     }
     var tab by remember { mutableStateOf(initialTab) }
@@ -212,6 +217,16 @@ fun GatewayServerScreen(
                         "providers" -> ServerProvidersTab(controller)
                         "keys" -> ServerKeysTab(controller)
                         "models" -> ServerModelStatusTab(controller)
+                        "proxy" -> {
+                            val localMgr = remember { GatewayManager(controller.dataDir) }
+                            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp)) {
+                                GatewayProxyPanel(
+                                    loadStatus = { localMgr.proxyStatus() },
+                                    saveConfig = { localMgr.saveProxyConfig(it) },
+                                    runAction = { localMgr.proxyAction(it) },
+                                )
+                            }
+                        }
                         "algorithms" -> ServerAlgorithmsTab(controller)
                         "logs" -> ServerLogsTab(controller)
                         "service" -> ServerServiceTab(controller)
@@ -237,6 +252,7 @@ private val NAV_GROUPS: List<Pair<String?, List<NavEntry>>> = listOf(
     ),
     "模型" to listOf(
         NavEntry("models", "模型状态", AppIcons.Model),
+        NavEntry("proxy", "代理与节点", AppIcons.Bolt),
     ),
     "调度与系统" to listOf(
         NavEntry("algorithms", "调度算法", AppIcons.Tune),
@@ -366,6 +382,7 @@ private fun ServerHeader(controller: ServerController, tab: String, darkTheme: B
         "providers" to ("上游渠道" to "管理 OpenAI 兼容 / Anthropic / Gemini / Ollama 上游与密钥"),
         "keys" to ("密钥池" to "查看每个密钥的健康分、RPM、冷却与隔离状态"),
         "models" to ("模型状态" to "来自旧网关数据库的模型快照、能力标注与历史请求统计"),
+        "proxy" to ("代理与节点" to "内置 mihomo 订阅内核、按模型自动选节点与直连优先"),
         "algorithms" to ("调度算法" to "16 种密钥选择算法参与综合权重评分"),
         "logs" to ("运行日志" to "最近的调度、重试、续传与自愈记录"),
         "service" to ("服务设置" to "监听地址、访问令牌与网关默认参数"),
@@ -525,6 +542,15 @@ private fun ServerOverviewTab(controller: ServerController) {
                     InlineStat("隔离触发", "${overview.totalIsolationsTriggered}")
                 }
             }
+        }
+        item {
+            val amd = remember(tick) { controller.amdUsage.snapshot().toRemoteAmdUsage() }
+            AmdUsagePanel(
+                usage = amd,
+                refreshing = amd.refreshing,
+                onRefresh = { controller.amdUsage.requestRefresh(); controller.tick() },
+                showKeys = true,
+            )
         }
         item {
             StudioPanel(
@@ -754,6 +780,16 @@ private fun ServerKeysTab(controller: ServerController) {
                 color = colors.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
+        }
+        Column(Modifier.padding(horizontal = 28.dp)) {
+            val amd = remember(tick) { controller.amdUsage.snapshot().toRemoteAmdUsage() }
+            AmdUsagePanel(
+                usage = amd,
+                refreshing = amd.refreshing,
+                onRefresh = { controller.amdUsage.requestRefresh(); controller.tick() },
+                showKeys = true,
+            )
+            Spacer(Modifier.height(12.dp))
         }
         if (refs.isEmpty()) {
             Box(Modifier.padding(horizontal = 28.dp)) {
@@ -1363,7 +1399,6 @@ private fun ServerAutomationPanel(controller: ServerController) {
     var taskRunning by remember { mutableStateOf(false) }
 
     val st = controller.automation.status
-    val plan = remember(tick, controller.config, settings) { controller.autoRouter.loadPlan(controller.config) }
     val capability = remember(tick, controller.config, settings) { controller.automation.modelsSnapshot() }
     val removedNames = capability.filter { !it.active }.map { it.modelId }
     val notifications = controller.automation.notifications
@@ -1496,24 +1531,13 @@ private fun ServerAutomationPanel(controller: ServerController) {
                 mono = true,
                 modifier = Modifier.width(130.dp),
             )
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "当前主路由：${plan.main.joinToString("  →  ").ifEmpty { "无可用模型" }}",
-                    fontSize = 12.sp,
-                    color = colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    "兜底顺序：${plan.fallback.joinToString(" → ").ifEmpty { "无" }} · 配置来源：${plan.source} · 指定模型兜底：${if (plan.specifiedFallback) "开" else "关"} · AMD 并发槽位：${if (plan.amdMainSlots <= 0) "关闭" else plan.amdMainSlots.toString()} · 强度让赛：${plan.raceTuning.strengthGraceSec}s（上限 ${plan.raceTuning.strengthGraceMaxSec}s） · 质量宽限：${if (plan.raceTuning.qualityGrace) "开" else "关"}" + (if (plan.bottomSeconds > 0) " · 兜底期限：${plan.bottomSeconds.toInt()}s" else ""),
-                    fontSize = 11.sp,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Auto 路由的模型列表请到客户端「设置 → Auto 路由」中手动配置。",
+            fontSize = 11.5.sp,
+            color = colors.onSurfaceVariant,
+        )
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             StudioButton(

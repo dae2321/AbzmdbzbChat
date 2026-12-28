@@ -258,3 +258,107 @@ data class RemoteAutoRouteSaveRequest(
     val raceValues: Map<String, String> = emptyMap(),
     val raceBools: Map<String, Boolean> = emptyMap(),
 )
+
+@Serializable
+data class RemoteProxyModelRoute(
+    val modelId: String,
+    val mode: String = "auto",
+    val isDirect: Boolean = true,
+    val nodeName: String = "",
+    val latencyMs: Long = -1,
+    val healthy: Boolean = true,
+    val note: String = "",
+    val updatedAt: Long = 0,
+)
+
+@Serializable
+data class RemoteProxyStatus(
+    val enabled: Boolean = false,
+    val running: Boolean = false,
+    val policyMode: String = "per_model",
+    val subscriptionMasked: String = "",
+    val hasSubscription: Boolean = false,
+    val subscriptionIntervalSec: Int = 21600,
+    val optimizeIntervalSec: Int = 1800,
+    val directMaxLatencyMs: Long = 8000,
+    val binaryPath: String = "",
+    val nodeCount: Int = 0,
+    val balancedNode: String = "",
+    val balancedNodeLatencyMs: Long = -1,
+    val runningTask: String = "",
+    val lastOptimizeAt: Long = 0,
+    val lastSubscriptionRefreshAt: Long = 0,
+    val lastError: String = "",
+    val overrides: Map<String, String> = emptyMap(),
+    val manualNodes: Map<String, String> = emptyMap(),
+    val nodes: List<String> = emptyList(),
+    val assignments: List<RemoteProxyModelRoute> = emptyList(),
+)
+
+@Serializable
+data class RemoteProxyConfigRequest(
+    val enabled: Boolean? = null,
+    val subscriptionUrl: String? = null,
+    val policyMode: String? = null,
+    val subscriptionIntervalSec: Int? = null,
+    val optimizeIntervalSec: Int? = null,
+    val directMaxLatencyMs: Long? = null,
+)
+
+@Serializable
+data class RemoteProxyActionRequest(
+    val action: String,
+    val model: String = "",
+    val mode: String = "",
+    val node: String = "",
+)
+
+@Serializable
+data class RemoteProxyActionResponse(
+    val ok: Boolean = true,
+    val message: String = "",
+    val status: RemoteProxyStatus? = null,
+)
+
+@Serializable
+data class RemoteAmdKeyUsage(
+    val keyId: String = "",
+    val label: String = "",
+    val maskedKey: String = "",
+    val enabled: Boolean = true,
+    val ok: Boolean = false,
+    val error: String = "",
+    val rpmLimit: Int = 0,
+    val dailyLimitUsd: Double = 0.0,
+    val dailyUsedUsd: Double = 0.0,
+    val dailyRemainingUsd: Double = 0.0,
+    val resetAt: String = "",
+    val resetEpoch: Long = 0,
+    val resetTimezone: String = "",
+    val todayRequests: Int = 0,
+    val todayCostUsd: Double = 0.0,
+    val creditsTier: String = "",
+    val paidToday: Boolean = false,
+)
+
+/** AMD Radeon 每日额度汇总（来源：官方 /usage 接口）。 */
+@Serializable
+data class RemoteAmdUsage(
+    val enabled: Boolean = false,
+    val providerName: String = "",
+    val keyCount: Int = 0,
+    val okCount: Int = 0,
+    val failedCount: Int = 0,
+    val totalDailyLimitUsd: Double = 0.0,
+    val totalDailyUsedUsd: Double = 0.0,
+    val totalDailyRemainingUsd: Double = 0.0,
+    val exhaustedCount: Int = 0,
+    val nextResetAt: String = "",
+    val nextResetEpoch: Long = 0,
+    val lastResetAt: String = "",
+    val resetTimezone: String = "",
+    val lastUpdatedAt: Long = 0,
+    val refreshing: Boolean = false,
+    val error: String = "",
+    val keys: List<RemoteAmdKeyUsage> = emptyList(),
+)

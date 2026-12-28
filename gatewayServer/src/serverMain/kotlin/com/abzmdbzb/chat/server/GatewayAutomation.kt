@@ -66,6 +66,13 @@ class GatewayAutomation(private val controller: ServerController) {
     private val lock = Any()
     private val runMutex = Mutex()
     private val records = LinkedHashMap<String, ModelCapabilityRecord>()
+    private val docSync = OfficialDocSync(
+        controller.dataDir,
+        fallbackProxyUrl = controller.config.providers.firstOrNull { it.proxyUrl.isNotBlank() }?.proxyUrl.orEmpty(),
+    )
+    @Volatile private var docSpecs: Map<String, OfficialDocSpec> = docSync.snapshot()
+    @Volatile private var lastDocSyncAt: Long = docSpecs.values.maxOfOrNull { it.syncedAt } ?: 0L
+    private val docSyncMutex = Mutex()
 
     private var started = false
     @Volatile private var lastDiscoveryAttemptAt: Long = 0L
@@ -114,6 +121,20 @@ class GatewayAutomation(private val controller: ServerController) {
             while (isActive) {
                 delay(2_000)
                 runCatching { controller.engine.tickScheduler(controller.config) }
+            }
+        }
+        scope.launch {
+            // 官方模型文档参数同步：启动后约 25 秒首次执行（避开启动高峰），之后按 docSyncIntervalSec 周期同步
+            delay(25_000)
+            runCatching { runDocSyncNow() }
+            while (isActive) {
+                delay(10_000)
+                val s = controller.serverSettings
+                val intervalMs = s.docSyncIntervalSec.coerceAtLeast(600) * 1000L
+                if (s.docSyncEnabled && nowMillis() - lastDocSyncAt >= intervalMs) {
+                    runCatching { runDocSyncNow() }
+                        .onFailure { setLastError("官方文档参数同步失败：${it.message ?: it::class.simpleName}") }
+                }
             }
         }
         scope.launch {
@@ -189,12 +210,83 @@ class GatewayAutomation(private val controller: ServerController) {
 
     private fun ModelCapabilityRecord.resolved(): ModelCapabilityRecord {
         val current = effective(controller.config.providers.firstOrNull { it.id == providerId })
-        if (current.learnedCaps.isEmpty()) return current
         val now = nowMillis()
-        if (learnedAt > 0 && now - learnedAt > CapabilityLearner.LEARNED_TTL_MS) {
-            return current.copy(learnedCaps = emptyMap(), learnedAt = 0)
+        val base = when {
+            learnedCaps.isEmpty() -> current
+            learnedAt > 0 && now - learnedAt > CapabilityLearner.LEARNED_TTL_MS ->
+                current.copy(learnedCaps = emptyMap(), learnedAt = 0)
+            else -> current.copy(tools = current.capability("tools", now), vision = current.capability("vision", now))
         }
-        return current.copy(tools = current.capability("tools", now), vision = current.capability("vision", now))
+        val doc = docSpecs[modelId] ?: return base
+        if (source == "manual") return base
+        val mergedReasoning = when {
+            doc.reasoningSpec != null -> doc.reasoningSpec
+            doc.budgetField != null -> (base.reasoningSpec ?: switchDefaultReasoning()).copy(
+                budgetField = doc.budgetField,
+                budgetMax = doc.budgetMax ?: base.reasoningSpec?.budgetMax ?: 0,
+            )
+            else -> base.reasoningSpec
+        }
+        val mergedVision = if (base.learnedCaps["vision"] == false) false else (doc.vision ?: base.vision)
+        return base.copy(
+            contextLength = doc.contextLength ?: base.contextLength,
+            maxOutputTokens = doc.maxOutputTokens ?: base.maxOutputTokens,
+            vision = mergedVision,
+            reasoningSpec = mergedReasoning,
+            reasoning = mergedReasoning?.supported ?: base.reasoning,
+        )
+    }
+
+    private fun switchDefaultReasoning() = com.abzmdbzb.chat.core.remote.RemoteModelReasoning(
+        supported = true, style = "switch", field = "chat_template_kwargs.enable_thinking",
+        switchField = "chat_template_kwargs.enable_thinking", canDisable = true, disableMode = "switch",
+    )
+
+    /** 立即抓取 NIM / AMD / Agnes 官方模型文档参数并写入缓存覆盖层（不覆盖 manual 记录，不改动 Key）。 */
+    suspend fun runDocSyncNow(): String {
+        if (!docSyncMutex.tryLock()) return "官方文档同步正在进行中"
+        try {
+            val now = nowMillis()
+            val providers = controller.config.providers.filter {
+                it.enabled && LegacyBridge.officialChannel(it) != null
+            }
+            if (providers.isEmpty()) {
+                lastDocSyncAt = now
+                return "无官方上游渠道（NIM / AMD / Agnes）需要同步文档"
+            }
+            val allOut = java.util.concurrent.ConcurrentHashMap<String, OfficialDocSpec>()
+            val channelStats = java.util.concurrent.ConcurrentHashMap<String, String>()
+            kotlinx.coroutines.coroutineScope {
+                providers.map { p ->
+                    async(kotlinx.coroutines.Dispatchers.IO) {
+                        val ids = (p.models + synchronized(lock) {
+                            records.values.filter { it.providerId == p.id && it.active }.map { it.modelId }
+                        }).filter { LegacyBridge.isChatModel(it) }.distinct()
+                        val res = runCatching { docSync.syncProvider(p, ids) }.getOrElse { emptyMap() }
+                        allOut.putAll(res)
+                        val unmatched = ids.filter { it !in res.keys }
+                        val label = when (LegacyBridge.officialChannel(p)) {
+                            "nvidia" -> "NIM"
+                            "amd" -> "AMD"
+                            else -> "Agnes"
+                        }
+                        channelStats[label] = "$label ${res.size}/${ids.size}" +
+                            (if (unmatched.isNotEmpty()) "（未匹配:${unmatched.take(4).joinToString("、")}）" else "")
+                    }
+                }.map { it.await() }
+            }
+            synchronized(lock) {
+                docSpecs = docSync.snapshot()
+            }
+            lastDocSyncAt = nowMillis()
+            val statOrder = listOf("NIM", "AMD", "Agnes").mapNotNull { channelStats[it] }
+            val msg = "官方文档参数已对齐 ${allOut.size} 个模型（${statOrder.joinToString("；")}）"
+            runCatching { controller.engine.scheduler.addLog(nowMillis(), "INFO", "automation", "文档同步", msg) }
+            runCatching { controller.tick() }
+            return msg
+        } finally {
+            docSyncMutex.unlock()
+        }
     }
 
     fun modelsSnapshot(): List<ModelCapabilityRecord> = synchronized(lock) {
@@ -371,7 +463,9 @@ class GatewayAutomation(private val controller: ServerController) {
                 val upstreamSupportedIds = ids.map { normalizeModelId(it) }
                     .filter { LegacyBridge.isSupportedModel(it) && it !in droppedIds }
                     .toSet()
-                val upstreamChatIds = upstreamSupportedIds.filter { LegacyBridge.isChatModel(it) }.toSet()
+                val nonChatEndpointRaw = runCatching { OfficialDocParsers.nonChatEndpointModelIds(body) }.getOrDefault(emptySet())
+                val nonChatEndpointIds = nonChatEndpointRaw.map(::normalizeModelId).toSet()
+                val upstreamChatIds = upstreamSupportedIds.filter { LegacyBridge.isChatModel(it) && it !in nonChatEndpointIds }.toSet()
                 val now = nowMillis()
                 val added = LinkedHashSet<String>()
                 var newMediaIds: List<String> = emptyList()
@@ -383,14 +477,15 @@ class GatewayAutomation(private val controller: ServerController) {
                             LegacyBridge.isChatModel(it.modelId) && it.modelId !in droppedIds }
                         .map { it.modelId }
                         .toSet()
-                    val known = cleanedModels.toSet() + activeKnown
+                    // 已被探针下线的 removed 模型仅因静态 /models 仍列出，不算新模型、不在发现任务里直接恢复；
+                    // 恢复统一交给探针对真实推理端点请求成功后执行，避免反复「下线->恢复」抖动。
+                    val removedIds = records.values
+                        .filter { it.providerId == provider.id && !it.active }
+                        .map { it.modelId }.toSet()
+                    val known = cleanedModels.toSet() + activeKnown + removedIds
                     val newIds = upstreamChatIds.filter { it !in known }.sorted()
                     newMediaIds = upstreamSupportedIds
                         .filter { LegacyBridge.isMediaModel(it) && it !in known }
-                        .sorted()
-                    val restoredIds = records.values
-                        .filter { it.providerId == provider.id && !it.active && it.modelId in upstreamChatIds }
-                        .map { it.modelId }
                         .sorted()
 
                     for (id in (cleanedModels + upstreamChatIds).distinct()) {
@@ -416,12 +511,6 @@ class GatewayAutomation(private val controller: ServerController) {
                                     reasoningSpec = mergeReasoningSpec(rec.reasoningSpec, old.reasoningSpec),
                                 )
                             }
-                        }
-                        if (id in restoredIds) {
-                            rec = rec.copy(status = "active", consecutiveMisses = 0, removedAt = null,
-                                lastProbeError = null, providerName = provider.name)
-                            recovered.add(id)
-                            added.add(id)
                         }
                         if (id in newIds) {
                             discoveredNew.add(id)

@@ -67,6 +67,8 @@ object AgentPrompt {
                     "只使用只读工具读取、浏览、截屏或计算；不要尝试写文件、执行命令、点击输入或提交表单，若任务必须修改则说明需要切换权限模式。"
                 AgentAccessMode.AUTO ->
                     "工具会直接执行，不再弹窗确认；只做用户明确要求且有把握的操作，避免不可逆或破坏性命令。"
+                AgentAccessMode.REVIEW ->
+                    "低风险操作由审查模型自动批准；高风险操作、工作区外写入或破坏性命令仍会弹窗请求确认；被拒绝时不要重复尝试。"
                 AgentAccessMode.ASK ->
                     "写文件、改文件、执行命令、操控电脑或提交网页表单前会弹窗请求确认；被拒绝时不要重复尝试，先说明原因或换一种不需要该操作的方式。"
             }
@@ -121,6 +123,42 @@ object AgentPrompt {
         }
         return agent.trimEnd()
     }
+
+    /**
+     * 基于实际系统提示词组装结果拆分各类字符数，供上下文用量面板展示。
+     * 不用另行维护一套文案，避免展示值与真正发送给模型的提示词不一致。
+     */
+    fun breakdown(
+        config: GatewayConfig,
+        tools: List<ToolDef>,
+        skills: List<SkillInfo>,
+        accessMode: AgentAccessMode,
+        maxSteps: Int,
+        referenceContext: String,
+    ): PromptBreakdown {
+        val full = build(config, tools, skills, accessMode, maxSteps, referenceContext)
+        val system = build(config, emptyList(), emptyList(), accessMode, maxSteps, "")
+        val skillsChars = SkillCatalog.indexPrompt(skills).length
+        val referenceChars = referenceContext.trim().let { minOf(it.length, MAX_REFERENCE_CONTEXT_CHARS) }
+        val toolsChars = (full.length - system.length - skillsChars - referenceChars).coerceAtLeast(0)
+        val connectorsChars = tools.filter { it.name.startsWith("mcp__") }
+            .sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
+        return PromptBreakdown(
+            systemChars = system.length,
+            toolsChars = (toolsChars - connectorsChars).coerceAtLeast(0),
+            connectorsChars = connectorsChars,
+            skillsChars = skillsChars,
+            referenceChars = referenceChars,
+        )
+    }
+
+    data class PromptBreakdown(
+        val systemChars: Int,
+        val toolsChars: Int,
+        val connectorsChars: Int,
+        val skillsChars: Int,
+        val referenceChars: Int,
+    )
 
     private fun truncateReference(text: String): String =
         if (text.length <= MAX_REFERENCE_CONTEXT_CHARS) text

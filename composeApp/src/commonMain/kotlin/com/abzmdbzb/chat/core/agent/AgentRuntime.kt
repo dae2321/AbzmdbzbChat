@@ -23,6 +23,7 @@ import com.abzmdbzb.chat.model.isVerificationCommand
 import com.abzmdbzb.chat.model.ToolStatus
 import com.abzmdbzb.chat.model.ApprovalDecision
 import com.abzmdbzb.chat.model.ChatMessage
+import com.abzmdbzb.chat.model.ContextUsageSnapshot
 import com.abzmdbzb.chat.model.FileChange
 import com.abzmdbzb.chat.model.PlanStep
 import com.abzmdbzb.chat.model.PlanStepStatus
@@ -230,12 +231,26 @@ class AgentRuntime(
         displayModel: String = model,
         maxOutputTokens: Int? = null,
         referenceContext: String = "",
+        onContextUsage: (ContextUsageSnapshot) -> Unit = {},
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val advertised = tools.associateBy { it.name }
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
         val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps, referenceContext)
         val toolSchemaChars = specs.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
+        val promptBreakdown = AgentPrompt.breakdown(config, tools, skills, accessMode, maxSteps, referenceContext)
+        onContextUsage(
+            ContextUsageSnapshot.fromChars(
+                systemPromptChars = promptBreakdown.systemChars,
+                toolsChars = promptBreakdown.toolsChars + toolSchemaChars,
+                messagesChars = history.sumOf { it.content.length + it.reasoning.length + it.attachmentContext.length } +
+                    promptBreakdown.referenceChars,
+                connectorsChars = promptBreakdown.connectorsChars,
+                skillsChars = promptBreakdown.skillsChars,
+                limitTokens = contextTokens,
+                model = displayModel,
+            )
+        )
         val effectiveBudgetChars = if (contextBudgetChars > 0) {
             contextBudgetChars
         } else {

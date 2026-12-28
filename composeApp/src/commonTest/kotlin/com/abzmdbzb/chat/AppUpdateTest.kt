@@ -49,6 +49,20 @@ class AppUpdateTest {
     }
 
     @Test
+    fun windowsInstalledAndPortablePickMatchingPackage() {
+        val assets = listOf(
+            UpdateAsset("YunRuan-1.7.0-windows-x64.zip", "https://example.com/a.zip", 300),
+            UpdateAsset("YunRuan-1.7.0-windows-x64-setup.exe", "https://example.com/a-setup.exe", 400),
+            UpdateAsset("YunRuan-1.7.0-windows-x64.msi", "https://example.com/a.msi", 350),
+        )
+        // 安装版必须继续下载安装包，不能下载成 ZIP 便捷版
+        assertEquals("https://example.com/a-setup.exe", AppUpdateManager.pickAsset(assets, "windows", installed = true)?.downloadUrl)
+        assertEquals("https://example.com/a.msi", AppUpdateManager.pickAsset(assets.filter { !it.name.endsWith(".exe") }, "windows", installed = true)?.downloadUrl)
+        // 免安装版优先下载 ZIP 便捷版
+        assertEquals("https://example.com/a.zip", AppUpdateManager.pickAsset(assets, "windows", installed = false)?.downloadUrl)
+    }
+
+    @Test
     fun ignoresCurrentAndPrerelease() {
         val current = """{"tag_name":"v1.3.0","draft":false,"prerelease":false,"assets":[]}"""
         assertNull(AppUpdateManager.parseLatestRelease(current, "1.3.0"))

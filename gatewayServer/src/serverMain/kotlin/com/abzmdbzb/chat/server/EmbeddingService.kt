@@ -50,6 +50,27 @@ class EmbeddingService(private val engine: GatewayEngine) {
     private var autoAliases: Map<String, List<String>> = emptyMap()
     private var autoDiscoveredAt: Long = 0L
 
+    /** 供客户端展示的嵌入模型目录：合并渠道显式声明与上游自动发现结果。 */
+    suspend fun discoveredModels(config: GatewayConfig): List<String> {
+        val declared = providers(config).flatMap { p ->
+            p.models.filter { isEmbeddingModelName(it) }.map { model ->
+                val prefix = p.upstreamModelStripPrefix.trim()
+                if (prefix.isNotEmpty() && !model.startsWith(prefix)) prefix + model else model
+            }
+        }
+        val cached = cacheMutex.withLock {
+            if (autoRoutes.isNotEmpty() && nowMillis() - autoDiscoveredAt < 600_000L) autoRoutes else emptyList()
+        }
+        val discovered = if (cached.isNotEmpty()) cached else discover(config).also { pair ->
+            if (pair.first.isNotEmpty()) cacheMutex.withLock {
+                autoRoutes = pair.first
+                autoAliases = pair.second
+                autoDiscoveredAt = nowMillis()
+            }
+        }.first
+        return (declared + discovered.map { it.modelId }).distinct()
+    }
+
     suspend fun embed(
         config: GatewayConfig,
         requestedModel: String,

@@ -22,9 +22,12 @@ data class ModelOption(
 )
 
 internal class ClientModelCatalog(response: RemoteModelsResponse = RemoteModelsResponse()) {
-    val models = response.models.filter { it.id.isNotBlank() && !it.id.startsWith(DIRECT_MODEL_PREFIX) }.distinctBy { it.id }
-    val defaultModel = response.defaultModel.takeIf { key -> models.any { it.id == key } }
-        ?: models.firstOrNull { it.id == "auto" }?.id ?: models.firstOrNull()?.id.orEmpty()
+    // 客户端不提供 auto 虚拟模型：模型由用户手动选择，避免默认落到自动路由。
+    val models = response.models
+        .filter { it.id.isNotBlank() && !it.id.startsWith(DIRECT_MODEL_PREFIX) && it.id != "auto" }
+        .distinctBy { it.id }
+    val defaultModel = response.defaultModel.takeIf { key -> key != "auto" && models.any { it.id == key } }
+        ?: models.firstOrNull()?.id.orEmpty()
     val serviceDefaults = response.serviceDefaults
 
     fun selection(config: GatewayConfig): String {

@@ -37,6 +37,8 @@ data class ProviderConfig(
     val upstreamModelStripPrefix: String = "",
     /** 可选：仅该渠道使用的 HTTP 代理（如 http://127.0.0.1:7897），用于直连被阻断的上游。 */
     val proxyUrl: String = "",
+    /** 开启后额度/余额不足只按模型维度跳过该 Key（不影响免费模型可用），并换其它 Key 继续尝试。 */
+    val quotaSkipPerModel: Boolean = false,
 )
 
 /**
@@ -60,6 +62,7 @@ data class DirectProviderConfig(
 enum class AgentAccessMode(val label: String, val description: String) {
     READ_ONLY("只读", "只向模型提供只读工具，写文件、改文件、执行命令与浏览器点击输入等不可用"),
     ASK("询问", "只读工具自动执行；写文件、改文件、执行命令、浏览器点击输入等每次弹窗确认"),
+    REVIEW("代我审批", "由审查模型判断低风险操作自动放行，高风险操作仍逐次向你确认"),
     AUTO("自动", "所有工具自动执行，不再弹窗确认，请确认工作目录与 MCP Server 可信"),
 }
 
@@ -88,6 +91,20 @@ data class AgentConfig(
 /** 客户端内置的远程网关地址；设置页不暴露网关地址编辑。 */
 const val DEFAULT_REMOTE_GATEWAY_URL = "https://abzmdbzb.cc.cd"
 
+const val CUSTOM_EMBEDDING_PREFIX = "custom:"
+
+/** 用户自行添加的第三方 OpenAI 兼容索引 / 嵌入模型服务。 */
+@Serializable
+data class EmbeddingProviderConfig(
+    val id: String = newId("embed"),
+    val name: String = "",
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val model: String = "",
+    val dimensions: Int = 1024,
+    val enabled: Boolean = true,
+)
+
 @Serializable
 data class AppSettings(
     val themeMode: String = "system", // dark / light / system
@@ -114,10 +131,14 @@ data class AppSettings(
     val gatewayUrl: String = DEFAULT_REMOTE_GATEWAY_URL,
     /** 远程网关访问令牌（服务端未设置令牌时留空） */
     val gatewayToken: String = "",
-    /** 联网搜索：通过免费 Bing RSS 检索实时信息，并把结果作为上下文交给模型 */
+    /** 联网搜索：通过免费 Bing 网页搜索检索实时信息，并把结果作为上下文交给模型 */
     val webSearchEnabled: Boolean = false,
-    /** 跨对话记忆：用网关嵌入模型在本地索引历史对话，新提问时自动参考其他对话中的相关片段 */
+    /** 跨对话记忆：用嵌入模型在本地索引历史对话与长附件，新提问时自动参考相关片段 */
     val semanticMemoryEnabled: Boolean = true,
+    /** 内置索引模型：留空或 auto 交由网关自动选择；也可指定网关上游嵌入模型 ID 或 custom:<id> */
+    val indexModel: String = "",
+    /** 用户自行添加的第三方索引 / 嵌入模型服务（OpenAI 兼容 /embeddings） */
+    val embeddingProviders: List<EmbeddingProviderConfig> = emptyList(),
     /** 全局兜底思考程度：auto / off / none / minimal / low / medium / high / xhigh / max */
     val reasoningEffort: String = "auto",
     /** 采样温度；null 表示使用推荐默认值 [DEFAULT_TEMPERATURE] */

@@ -59,8 +59,8 @@ class AppUpdateManager(private val transport: HttpTransport) {
         parseLatestRelease(res.body, APP_VERSION_NAME)
     }
 
-    suspend fun download(info: AppUpdateInfo, destDir: String, platform: String): Result<String> = runCatching {
-        val asset = pickAsset(info.assets, platform) ?: error("该版本没有适用于当前平台的安装包")
+    suspend fun download(info: AppUpdateInfo, destDir: String, platform: String, installed: Boolean = false): Result<String> = runCatching {
+        val asset = pickAsset(info.assets, platform, installed) ?: error("该版本没有适用于当前平台的安装包")
         val safeName = asset.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "update.bin" }
         val path = destDir.trimEnd('/', '\\') + "/" + safeName
         transport.download(
@@ -91,11 +91,15 @@ class AppUpdateManager(private val transport: HttpTransport) {
             )
         }
 
-        fun pickAsset(assets: List<UpdateAsset>, platform: String): UpdateAsset? {
+        /**
+         * 选择下载资产：Windows 安装版（安装包安装）优先下载安装包，免安装版优先下载 ZIP 便捷版，
+         * 避免安装版用户被更新成免安装版。
+         */
+        fun pickAsset(assets: List<UpdateAsset>, platform: String, installed: Boolean = false): UpdateAsset? {
             val p = platform.lowercase()
             val ordered = when {
                 p == "android" -> listOf(".apk")
-                p == "windows" -> listOf(".zip", ".msi", ".exe")
+                p == "windows" -> if (installed) listOf(".exe", ".msi", ".zip") else listOf(".zip", ".exe", ".msi")
                 p == "macos" -> listOf(".dmg", ".zip")
                 else -> listOf(".tar.gz", ".zip")
             }

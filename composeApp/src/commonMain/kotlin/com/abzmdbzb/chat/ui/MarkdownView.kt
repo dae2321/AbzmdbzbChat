@@ -213,38 +213,42 @@ private fun MarkdownTableView(
     val colors = MaterialTheme.colorScheme
     val cols = table.headers.size.coerceAtLeast(1)
     val minTableWidth = (cols * 132).dp
-    BoxWithConstraints(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+    // BoxWithConstraints 必须放在 horizontalScroll 外层：横向滚动会给子项无限宽约束，
+    // 若在其内部读取 maxWidth 会得到 Dp.Infinity，导致 tableWidth 无穷大、表格被量成巨大空白区域。
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
         val tableWidth = minTableWidth.coerceAtLeast(maxWidth)
-        Column(
-            Modifier.width(tableWidth).clip(RoundedCornerShape(8.dp))
-                .background(colors.surface)
-                .border(1.dp, colors.outlineVariant, RoundedCornerShape(8.dp)),
-        ) {
-            Row(Modifier.fillMaxWidth().background(colors.surfaceContainerLow)) {
-                table.headers.forEachIndexed { idx, h ->
-                    Text(
-                        text = buildInlineMarkdown(h, inlineCodeBg, inlineCodeFg, linkColor),
-                        fontSize = 13.5.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = table.alignments.getOrElse(idx) { TextAlign.Start },
-                        color = colors.onSurface,
-                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 9.dp),
-                    )
-                }
-            }
-            table.rows.forEachIndexed { rIdx, row ->
-                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.75f)))
-                Row(Modifier.fillMaxWidth()) {
-                    row.forEachIndexed { idx, cell ->
+        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            Column(
+                Modifier.width(tableWidth).clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.outlineVariant, RoundedCornerShape(8.dp)),
+            ) {
+                Row(Modifier.fillMaxWidth().background(colors.surfaceContainerLow)) {
+                    table.headers.forEachIndexed { idx, h ->
                         Text(
-                            text = buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg, linkColor),
+                            text = buildInlineMarkdown(h, inlineCodeBg, inlineCodeFg, linkColor),
                             fontSize = 13.5.sp,
                             lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
                             textAlign = table.alignments.getOrElse(idx) { TextAlign.Start },
                             color = colors.onSurface,
-                            modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 9.dp),
                         )
+                    }
+                }
+                table.rows.forEachIndexed { rIdx, row ->
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.75f)))
+                    Row(Modifier.fillMaxWidth()) {
+                        row.forEachIndexed { idx, cell ->
+                            Text(
+                                text = buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg, linkColor),
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp,
+                                textAlign = table.alignments.getOrElse(idx) { TextAlign.Start },
+                                color = colors.onSurface,
+                                modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 }
             }

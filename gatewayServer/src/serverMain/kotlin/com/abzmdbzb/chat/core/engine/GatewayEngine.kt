@@ -83,10 +83,13 @@ data class EmbeddingAttempt(
 
 private val embeddingJson = Json { ignoreUnknownKeys = true }
 
+private const val MAX_QUOTA_SKIPS_PER_REQUEST = 120
+
 internal class UpstreamAttempts(
     val firstOutputTimeoutMs: Long,
     val remainingAttempts: (() -> Int)? = null,
     val concurrency: Int? = null,
+    val refundAttempt: (() -> Unit)? = null,
     val claimAttempt: (() -> Int)? = null,
 ) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<UpstreamAttempts>
@@ -185,6 +188,8 @@ class GatewayEngine(
     private val protocols: ProtocolAdapter = DefaultProtocolAdapter,
     /** 按渠道 proxyUrl 创建代理传输；默认走各平台 OkHttp 实现，测试可注入。 */
     private val transportForProxy: (String) -> HttpTransport = { createHttpTransport(it) },
+    /** 可选的模型级代理传输解析（如内置按模型选节点）；返回 null 时回退渠道 proxyUrl 或默认直连。 */
+    private val modelTransportResolver: (ProviderConfig, String) -> HttpTransport? = { _, _ -> null },
 ) : ChatBackend {
     private val signedTurns = SignedToolTurns()
     internal val availability = ModelAvailability()
@@ -195,7 +200,11 @@ class GatewayEngine(
     private val proxyTransports = HashMap<String, HttpTransport>()
 
     /** 渠道配置了 proxyUrl 时走独立代理传输，否则复用默认直连传输。 */
-    private suspend fun transportFor(provider: ProviderConfig): HttpTransport {
+    private suspend fun transportFor(provider: ProviderConfig, model: String? = null): HttpTransport {
+        if (!model.isNullOrBlank()) {
+            val custom = runCatching { modelTransportResolver(provider, model) }.getOrNull()
+            if (custom != null) return custom
+        }
         val proxy = provider.proxyUrl.trim()
         if (proxy.isEmpty()) return transport
         return proxyMutex.withLock {
@@ -242,6 +251,7 @@ class GatewayEngine(
                     weight = k.weight,
                     switchThreshold = k.switchThreshold,
                     modelType = k.modelType,
+                    quotaSkipPerModel = p.quotaSkipPerModel,
                 )
             }
         }
@@ -327,8 +337,9 @@ class GatewayEngine(
                 systemPrompt = "",
                 temperature = null,
                 tools = emptyList(),
+                maxTokens = 512,
             )
-            val res = transportFor(provider).execute(
+            val res = transportFor(provider, model).execute(
                 HttpRequest(url = built.url, method = "POST", headers = built.headers, body = built.body, readTimeoutMs = timeoutMs)
             )
             val elapsed = nowMillis() - started
@@ -336,7 +347,7 @@ class GatewayEngine(
                 val stream = ChatStream(provider.protocol)
                 for (delta in protocols.parseStreamLine(provider.protocol, res.body, stream.state)) stream.append(delta) {}
                 val calls = stream.complete {}
-                if (stream.content.isBlank() || calls.isNotEmpty()) {
+                if ((stream.content.isBlank() && stream.reasoning.isBlank()) || calls.isNotEmpty()) {
                     ModelProbeResult(false, res.code, "上游未返回有效探针回复", elapsed)
                 } else {
                     availability.recovered(WireTarget(provider.id, provider.baseUrl, provider.protocol, model))
@@ -561,6 +572,7 @@ class GatewayEngine(
         val firstOutputTimeoutMs = if (cancelNeutral && batch?.hasFallback != true) 0L else budget?.firstOutputTimeoutMs ?: 0L
         var attemptId = ""
         var wireAttempts = 0
+        var quotaSkips = 0
 
         var attempts = 0
         val tried = LinkedHashSet<BucketKey>()
@@ -574,6 +586,9 @@ class GatewayEngine(
         val sys = systemPrompt.ifBlank { settings.systemPrompt }
 
         candidates@ while (attempts < maxAttempts) {
+            if (quotaSkips >= MAX_QUOTA_SKIPS_PER_REQUEST) {
+                break
+            }
             if (budget?.remainingAttempts?.invoke() == 0) {
                 if (lastError == null) lastError = "已达到本次请求的上游尝试上限"
                 break
@@ -596,7 +611,7 @@ class GatewayEngine(
                 attempts++
                 lastProvider = provider.name
                 lastKeyLabel = selected.label
-                val attemptTransport = transportFor(provider)
+                val attemptTransport = transportFor(provider, model)
                 val target = allowed.getValue(provider.id)
                 val known = locked {
                     learnedRepairs[target]?.takeIf { it.expiresAt > attemptStart }?.fields.orEmpty()
@@ -794,7 +809,15 @@ class GatewayEngine(
                     cd
                 }
                 runCatching { onAttemptFailure?.invoke(model, fail.message, fail.statusCode) }
-                if (response?.delivered == true || fail.statusCode in setOf(400, 413, 422)) break
+                val isModelQuotaSkip = fail.failureType == "insufficient_quota" &&
+                    config.providers.firstOrNull { it.id == selected.providerId }?.quotaSkipPerModel == true &&
+                    response?.delivered != true
+                if (isModelQuotaSkip) {
+                    attempts = (attempts - 1).coerceAtLeast(0)
+                    quotaSkips++
+                    budget?.refundAttempt?.invoke()
+                }
+                if (!isModelQuotaSkip && (response?.delivered == true || fail.statusCode in setOf(400, 413, 422))) break
                 if (batch?.hasFallback == true && (fail.statusCode >= 500 || fail.failureType == "timeout")) break
             } finally {
                 withContext(NonCancellable) {

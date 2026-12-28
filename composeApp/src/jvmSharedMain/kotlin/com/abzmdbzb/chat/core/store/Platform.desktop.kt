@@ -137,3 +137,93 @@ actual fun openDownloadedUpdate(path: String): Result<Unit> = runCatching {
         }
     }
 }
+
+/** 当前运行程序所在目录（jpackage 启动器优先，其次当前进程可执行文件所在目录）。 */
+private fun desktopAppDir(): File? {
+    val appPath = System.getProperty("jpackage.app-path")?.takeIf { it.isNotBlank() }
+    if (appPath != null) return File(appPath).absoluteFile.parentFile
+    val command = runCatching { ProcessHandle.current().info().command().orElse("") }.getOrDefault("")
+    if (command.isNotBlank()) return File(command).absoluteFile.parentFile
+    return null
+}
+
+actual fun isInstalledDesktopApp(): Boolean {
+    if (platformName() != "windows") return false
+    val dir = desktopAppDir() ?: return false
+    // NSIS 安装包会把 uninstall.exe 写入安装目录；免安装 ZIP 解压目录没有该文件
+    return File(dir, "uninstall.exe").isFile
+}
+
+actual fun installDownloadedUpdate(path: String): Result<Unit> = runCatching {
+    val f = File(path)
+    if (!f.isFile) error("更新文件不存在")
+    when (platformName()) {
+        "windows" -> {
+            val appDir = desktopAppDir() ?: error("无法定位当前程序目录")
+            val exeName = appDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".exe", ignoreCase = true) && it.name != "uninstall.exe" }?.name
+                ?: "YunRuan.exe"
+            val lower = f.name.lowercase()
+            val mode = when {
+                lower.endsWith(".zip") -> "zip"
+                lower.endsWith(".msi") -> "msi"
+                lower.endsWith(".exe") -> "exe"
+                else -> error("不支持的更新包类型：${f.name}")
+            }
+            val tmpDir = File(System.getProperty("java.io.tmpdir"), "yunruan-update-${System.currentTimeMillis()}").apply { mkdirs() }
+            val script = File(tmpDir, "apply-update.cmd")
+            script.writeText(
+                windowsUpdateScript(
+                    pid = ProcessHandle.current().pid().toString(),
+                    target = f.absolutePath,
+                    appDir = appDir.absolutePath,
+                    workDir = tmpDir.absolutePath,
+                    exeName = exeName,
+                    mode = mode,
+                ),
+                Charsets.US_ASCII,
+            )
+            val pb = ProcessBuilder("cmd.exe", "/c", script.absolutePath)
+            pb.directory(tmpDir)
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD)
+            pb.start()
+        }
+        "macos" -> ProcessBuilder("open", f.absolutePath).start()
+        else -> ProcessBuilder("xdg-open", f.absolutePath).start()
+    }
+}
+
+/** 更新辅助脚本：等当前进程退出后静默安装/解压覆盖，再重新启动客户端。路径直接写入脚本避免命令行引号问题。 */
+private fun windowsUpdateScript(pid: String, target: String, appDir: String, workDir: String, exeName: String, mode: String): String = listOf(
+    "@echo off",
+    "setlocal",
+    "set \"APPPID=$pid\"",
+    "set \"TARGET=$target\"",
+    "set \"APPDIR=$appDir\"",
+    "set \"WORKDIR=$workDir\"",
+    "set \"EXE=$exeName\"",
+    "set \"MODE=$mode\"",
+    ":wait",
+    "tasklist /FI \"PID eq %APPPID%\" 2>nul | find /I \"%APPPID%\" >nul",
+    "if not errorlevel 1 (",
+    "  ping -n 2 127.0.0.1 >nul",
+    "  goto wait",
+    ")",
+    "if \"%MODE%\"==\"zip\" goto run_zip",
+    "if \"%MODE%\"==\"msi\" goto run_msi",
+    "start \"\" /wait \"%TARGET%\" /S",
+    "goto launch",
+    ":run_msi",
+    "msiexec.exe /i \"%TARGET%\" /qn",
+    "goto launch",
+    ":run_zip",
+    "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '%TARGET%' -DestinationPath '%WORKDIR%' -Force\"",
+    "if exist \"%WORKDIR%\\YunRuan\" xcopy /E /I /Y /Q \"%WORKDIR%\\YunRuan\\*\" \"%APPDIR%\\\" >nul",
+    ":launch",
+    "start \"\" \"%APPDIR%\\%EXE%\"",
+    "exit /b 0",
+).joinToString("\r\n") + "\r\n"
+
+actual fun exitAppNow() {
+    kotlin.system.exitProcess(0)
+}

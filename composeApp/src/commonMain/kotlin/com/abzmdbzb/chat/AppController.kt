@@ -69,6 +69,9 @@ import com.abzmdbzb.chat.core.plugin.builtinCorePlugins
 import com.abzmdbzb.chat.core.net.HttpRequest
 import com.abzmdbzb.chat.core.update.AppUpdateInfo
 import com.abzmdbzb.chat.core.update.AppUpdateManager
+import com.abzmdbzb.chat.core.store.exitAppNow
+import com.abzmdbzb.chat.core.store.installDownloadedUpdate
+import com.abzmdbzb.chat.core.store.isInstalledDesktopApp
 import com.abzmdbzb.chat.core.store.openDownloadedUpdate
 import com.abzmdbzb.chat.core.store.openExternalUrl
 import com.abzmdbzb.chat.core.store.platformDataDir
@@ -90,6 +93,7 @@ import com.abzmdbzb.chat.model.ChatMedia
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.ConversationStoreData
+import com.abzmdbzb.chat.model.ContextUsageSnapshot
 import com.abzmdbzb.chat.model.FileChange
 import com.abzmdbzb.chat.model.PlanStep
 import com.abzmdbzb.chat.model.Role
@@ -134,9 +138,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.io.encoding.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
@@ -282,6 +290,8 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     var updateMessage by mutableStateOf<String?>(null)
     var updateDownloadedPath by mutableStateOf<String?>(null)
         private set
+    var updateRestarting by mutableStateOf(false)
+        private set
     private var updateJob: Job? = null
 
     private val configStore get() = pluginManager.storage?.configStore ?: fallbackConfigStore
@@ -294,6 +304,9 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     var gatewayError by mutableStateOf<String?>(null)
         private set
     private var catalog by mutableStateOf(ClientModelCatalog())
+    /** 网关上游实际可用的嵌入模型（由网关 /api/embedding-models 提供，旧网关为空）。 */
+    var embeddingModels by mutableStateOf<List<String>>(emptyList())
+        private set
     val remoteModels get() = catalog.models
     val serviceDefaultModel get() = catalog.defaultModel
     var mediaModels by mutableStateOf<List<RemoteMediaModel>>(emptyList())
@@ -328,6 +341,9 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     var settingsOpen by mutableStateOf(false)
     var settingsTab by mutableStateOf("connection")
     internal var generationStatus by mutableStateOf("")
+        private set
+    /** 最近一次模型请求的上下文构成（用于桌面端上下文用量面板）。 */
+    var contextUsage by mutableStateOf<ContextUsageSnapshot?>(null)
         private set
     internal var stopping by mutableStateOf(false)
         private set
@@ -1054,14 +1070,16 @@ fun archivedConversations(): List<Conversation> =
         gatewayError = null
         gatewayRefreshJob = scope.launch {
             try {
-                val (health, models) = coroutineScope {
+                val (health, models, embeddings) = coroutineScope {
                     val catalogRequest = async { remoteGateway.listModels(url, token) }
+                    val embeddingRequest = async { remoteGateway.fetchEmbeddingModels(url, token).getOrDefault(emptyList()) }
                     val status = remoteGateway.health(url, token).getOrThrow()
                     check(status.ok) { status.error ?: "服务端健康检查失败" }
-                    status to catalogRequest.await().getOrThrow()
+                    Triple(status, catalogRequest.await().getOrThrow(), embeddingRequest.await())
                 }
                 if (url != config.settings.gatewayUrl || token != config.settings.gatewayToken) return@launch
                 catalog = ClientModelCatalog(models)
+                embeddingModels = embeddings
                 selectedModel = catalog.selection(config)
                 gatewayHealth = health
                 gatewayError = null
@@ -1281,15 +1299,64 @@ fun archivedConversations(): List<Conversation> =
             return Result.failure(IllegalStateException("网关未连接"))
         }
         val settings = config.settings
+        val customId = settings.indexModel.removePrefix(com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX)
+            .takeIf { settings.indexModel.startsWith(com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX) }
+        val custom = customId?.let { id -> settings.embeddingProviders.firstOrNull { it.enabled && it.id == id } }
+        if (custom != null) {
+            return embedWithCustomProvider(custom, inputs)
+        }
         val res = withContext(Dispatchers.Default) {
             remoteGateway.embed(
                 baseUrl = settings.gatewayUrl,
                 token = settings.gatewayToken,
                 inputs = inputs,
                 dimensions = SemanticIndex.DEFAULT_DIMENSIONS,
+                model = settings.indexModel.ifBlank { "auto" },
             )
         }
         return res.mapCatching { result -> result.vectors.map { it.toFloatArray() } }
+    }
+
+    /** 用户自行添加的第三方 OpenAI 兼容 /embeddings 服务。 */
+    private suspend fun embedWithCustomProvider(
+        provider: com.abzmdbzb.chat.core.model.EmbeddingProviderConfig,
+        inputs: List<String>,
+    ): Result<List<FloatArray>> = withContext(Dispatchers.Default) {
+        val base = provider.baseUrl.trim().trimEnd('/')
+        if (base.isEmpty() || provider.model.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("第三方索引模型地址或模型 ID 未填写"))
+        }
+        val body = buildJsonObject {
+            put("model", provider.model.trim())
+            putJsonArray("input") { inputs.forEach { add(it) } }
+            if (provider.dimensions > 0) put("dimensions", provider.dimensions)
+        }.toString()
+        try {
+            val headers = mutableMapOf("Content-Type" to "application/json")
+            if (provider.apiKey.isNotBlank()) headers["Authorization"] = "Bearer ${provider.apiKey.trim()}"
+            val res = gatewayHttp.execute(
+                HttpRequest(
+                    url = if (base.endsWith("/embeddings")) base else "$base/embeddings",
+                    method = "POST", headers = headers, body = body, readTimeoutMs = 30_000,
+                )
+            )
+            if (!res.isSuccessful) throw IllegalStateException("第三方索引模型返回 HTTP ${res.code}")
+            val parser = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            val root = parser.parseToJsonElement(res.body).jsonObject
+            val data = root["data"]?.jsonArray ?: error("第三方索引模型响应缺少 data")
+            val vectors = data.mapIndexedNotNull { idx, el ->
+                val obj = el as? kotlinx.serialization.json.JsonObject ?: return@mapIndexedNotNull null
+                val vector = obj["embedding"]?.jsonArray?.mapNotNull { it.jsonPrimitive.floatOrNull } ?: return@mapIndexedNotNull null
+                if (vector.isEmpty()) return@mapIndexedNotNull null
+                (obj["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: idx) to vector
+            }.sortedBy { it.first }.map { it.second.toFloatArray() }
+            if (vectors.size != inputs.size) error("第三方索引模型返回的向量数量与输入不一致")
+            Result.success(vectors)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException("第三方索引模型调用失败：${t.message.orEmpty()}"))
+        }
     }
 
     /** 查询向量短期缓存：跨对话记忆与长附件检索共用同一次嵌入请求。 */
@@ -1706,7 +1773,7 @@ fun archivedConversations(): List<Conversation> =
         Triple(memory, extra, search.await())
     }
 
-    /** 使用免费 Bing RSS 检索，返回可注入系统提示词的上下文；失败时提示但不阻断对话。 */
+    /** 使用免费 Bing 网页搜索（HTML 解析，RSS 兜底），返回可注入系统提示词的上下文；失败时提示但不阻断对话。 */
     private suspend fun buildWebSearchContext(query: String): String {
         val q = MobileChatPolicy.extractSearchQuery(query)
         if (q.isEmpty()) return ""
@@ -1733,6 +1800,21 @@ fun archivedConversations(): List<Conversation> =
         val merged = listOf(cfg.settings.systemPrompt.trim(), extra.trim())
             .filter { it.isNotEmpty() }.joinToString("\n\n")
         return cfg.copy(settings = cfg.settings.copy(systemPrompt = merged))
+    }
+
+    /** 上游返回真实 promptTokens 时，按已采集的分类占比校准上下文用量。 */
+    private fun recordUsage(usage: UsageInfo?) {
+        val promptTokens = usage?.promptTokens?.takeIf { it > 0 } ?: return
+        val current = contextUsage
+        contextUsage = if (current != null) {
+            current.withReported(promptTokens)
+        } else {
+            ContextUsageSnapshot(
+                reportedPromptTokens = promptTokens,
+                limitTokens = modelInfo(activeChatModel)?.contextLength ?: 0,
+                model = activeChatModel,
+            )
+        }
     }
 
     private fun admitConversation(updated: Conversation, activate: Boolean): Boolean {
@@ -1970,7 +2052,7 @@ fun archivedConversations(): List<Conversation> =
                 // 任务启动时绑定所属工作区：用户切到其他工作区浏览时，后台任务仍读写原工作区。
                 val previousRunRoot = AgentWorkspace.runRoot
                 AgentWorkspace.runRoot = runWorkspaceDir
-                val session = ChatAgentSession(updated.id, task)
+                val session = ChatAgentSession(updated.id, task, backend)
                 activeAgentSession = session
                 guidanceAvailable = true
                 try {
@@ -2001,6 +2083,12 @@ fun archivedConversations(): List<Conversation> =
                         runCfg, model, history, agentTools, session, skills, accessMode, displayModel,
                         maxOutputTokens = modelMetaMaxOutput,
                         referenceContext = referenceContext,
+                        onContextUsage = { snapshot ->
+                            contextUsage = snapshot.copy(
+                                limitTokens = effectiveContextTokens,
+                                model = displayModel,
+                            )
+                        },
                     )
                     if (run.success) session.finish()
                     else finalizeStopped(updated.id, TaskStage.FAILED, run.error ?: "任务未完成")
@@ -2068,9 +2156,17 @@ fun archivedConversations(): List<Conversation> =
                     cfg,
                     listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
                 )
+                contextUsage = ContextUsageSnapshot.fromChars(
+                    systemPromptChars = runCfg.settings.systemPrompt.length,
+                    messagesChars = trimmedForModel.sumOf { it.content.length + it.reasoning.length + it.attachmentContext.length } +
+                        listOf(memoryContext, attachmentExtra, searchContext).sumOf { it.length },
+                    limitTokens = effectiveContextTokens,
+                    model = displayModel,
+                )
                 generationStatus = "等待模型首段"
                 val updates = StreamingReply(
                     publish = { content, reasoning, usage ->
+                        recordUsage(usage)
                         updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
                             val elapsed = (nowMillis() - startedAt).coerceAtLeast(0L)
                             m.copy(
@@ -2601,7 +2697,11 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** Agent 会话回调：把每一步助手输出、工具调用、工具结果、计划与改动记录落到当前会话里并驱动 UI。 */
-    private inner class ChatAgentSession(val convId: String, val task: TaskRun) : AgentSession {
+    private inner class ChatAgentSession(
+        val convId: String,
+        val task: TaskRun,
+        private val reviewBackend: com.abzmdbzb.chat.core.engine.ChatBackend,
+    ) : AgentSession {
         private val guidanceQueue = ArrayDeque<ChatMessage>()
         private val consumed = mutableSetOf<String>()
         private var stepId = ""
@@ -2679,6 +2779,7 @@ fun archivedConversations(): List<Conversation> =
         }
 
         override suspend fun onAssistantDelta(messageId: String, content: String, reasoning: String, usage: UsageInfo?) {
+            recordUsage(usage)
             updateMessage(convId, messageId, persist = false) { m ->
                 val elapsed = m.generationStartedAtMs.takeIf { it > 0L }?.let { (nowMillis() - it).coerceAtLeast(0L) }
                 m.copy(
@@ -2700,6 +2801,7 @@ fun archivedConversations(): List<Conversation> =
             usage: UsageInfo?,
             error: String?,
         ) {
+            recordUsage(usage)
             updateMessage(convId, messageId, persist = false) { m ->
                 val elapsed = m.generationStartedAtMs.takeIf { it > 0L }?.let { (nowMillis() - it).coerceAtLeast(1L) }
                 m.copy(
@@ -2798,6 +2900,38 @@ fun archivedConversations(): List<Conversation> =
         override suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean =
             requestApprovalDecision(tool, args) != ApprovalDecision.REJECT
 
+        /** 「代我审批」：仅对工作区内低风险操作交由审查模型判断，任何不确定或失败都回退到用户确认。 */
+        private suspend fun reviewToolCall(tool: ToolDef, args: JsonObject, workspaceDir: String): ApprovalDecision? {
+            if (com.abzmdbzb.chat.core.agent.ToolRiskPolicy.requiresUserConfirmation(tool.name, args, workspaceDir)) {
+                return null
+            }
+            val prompt = buildString {
+                append("你是本地 Agent 的操作审查员。只根据以下事实判断这次工具调用是否属于低风险、且符合用户目标。\n")
+                append("工作目录：$workspaceDir\n")
+                append("任务目标：").append(conversation().messages.firstOrNull { it.id == task.goalId }?.content?.take(300).orEmpty()).append('\n')
+                append("工具：${tool.name}\n")
+                append("说明：${tool.description.take(300)}\n")
+                append("参数：${args.toString().take(1200)}\n")
+                append("规则：工作区外写入、删除、破坏性命令、联网下载执行、提交表单或操控鼠标键盘一律不允许。")
+                append("只输出严格 JSON：{\"allow\":true} 或 {\"allow\":false}，不要解释。")
+            }
+            val result = withTimeoutOrNull(12_000L) {
+                reviewBackend.chat(
+                    config = config,
+                    model = task.model,
+                    messages = listOf(ChatMessage(role = Role.USER, content = prompt)),
+                    systemPrompt = "你是谨慎的本地操作审查员，只输出 JSON。",
+                    temperature = 0f,
+                    maxTokens = 40,
+                )
+            } ?: return null
+            if (!result.success) return null
+            val answer = result.content
+            val allow = Regex("\"allow\"\\s*:\\s*true", RegexOption.IGNORE_CASE).containsMatchIn(answer) &&
+                !Regex("\"allow\"\\s*:\\s*false", RegexOption.IGNORE_CASE).containsMatchIn(answer)
+            return if (allow) ApprovalDecision.ALLOW_ONCE else null
+        }
+
         override suspend fun requestApprovalDecision(tool: ToolDef, args: JsonObject): ApprovalDecision {
             if (executionBlock() != null) return ApprovalDecision.REJECT
             val currentConv = conversation()
@@ -2805,6 +2939,12 @@ fun archivedConversations(): List<Conversation> =
             if (tool.name in config.settings.alwaysAllowTools || tool.name in currentConv.approvedTools) {
                 approvedTool = tool.name
                 return if (tool.name in config.settings.alwaysAllowTools) ApprovalDecision.ALLOW_ALWAYS else ApprovalDecision.ALLOW_CONVERSATION
+            }
+            if (config.settings.agentAccessMode == AgentAccessMode.REVIEW &&
+                reviewToolCall(tool, args, task.workspaceDir) == ApprovalDecision.ALLOW_ONCE
+            ) {
+                approvedTool = tool.name
+                return ApprovalDecision.ALLOW_ONCE
             }
             checkpoint(TaskStage.APPROVAL, activeTools.lastOrNull()?.callId.orEmpty())
             val approval = PendingToolApproval(
@@ -3235,13 +3375,15 @@ fun archivedConversations(): List<Conversation> =
         updateJob = scope.launch {
             val destDir = platformDataDir().trimEnd('/', '\\') + "/updates"
             val result = withContext(Dispatchers.Default) {
-                appUpdateManager.download(info, destDir, platformName())
+                appUpdateManager.download(info, destDir, platformName(), installed = isInstalledDesktopApp())
             }
             result.onSuccess { path ->
                 updateDownloadedPath = path
                 updateMessage = "已下载 v${info.version}：$path"
-                openDownloadedUpdate(path).onFailure { t ->
-                    updateError = "已下载，但无法打开安装器：${t.message ?: "请手动安装"}"
+                if (platformName() != "windows") {
+                    openDownloadedUpdate(path).onFailure { t ->
+                        updateError = "已下载，但无法打开安装器：${t.message ?: "请手动安装"}"
+                    }
                 }
             }.onFailure { t ->
                 updateError = t.message ?: "下载更新失败"
@@ -3257,6 +3399,25 @@ fun archivedConversations(): List<Conversation> =
             notice = "已打开更新安装包"
         }.onFailure {
             updateError = "无法打开更新包：${it.message ?: "请手动打开"}"
+        }
+    }
+
+    /** 下载完成后一键重启更新：拉起安装/覆盖脚本，退出当前进程，脚本完成替换后自动重启客户端。 */
+    fun restartToApplyUpdate() {
+        val path = updateDownloadedPath ?: return
+        if (updateRestarting) return
+        updateError = null
+        updateRestarting = true
+        updateMessage = "正在启动更新，客户端即将重启…"
+        installDownloadedUpdate(path).onSuccess {
+            scope.launch {
+                delay(600)
+                runCatching { shutdown() }
+                exitAppNow()
+            }
+        }.onFailure { t ->
+            updateRestarting = false
+            updateError = "无法启动更新：${t.message ?: "请手动运行安装包"}"
         }
     }
 

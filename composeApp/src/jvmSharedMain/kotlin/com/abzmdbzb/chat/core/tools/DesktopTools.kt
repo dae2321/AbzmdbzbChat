@@ -1,8 +1,11 @@
 package com.abzmdbzb.chat.core.tools
 
+import com.abzmdbzb.chat.core.net.createHttpTransport
+import com.abzmdbzb.chat.core.search.BingWebSearchClient
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.terminal.PersistentTerminalSession
 import com.abzmdbzb.chat.core.terminal.terminateTree
+import kotlinx.coroutines.runBlocking
 import com.abzmdbzb.chat.model.ToolReceipt
 import com.abzmdbzb.chat.model.ToolStatus
 import kotlinx.serialization.json.JsonObject
@@ -37,6 +40,7 @@ object DesktopTools {
             replaceInFile(workspaceDir),
             runCommand(workspaceDir),
             terminalRun(workspaceDir, terminalSession),
+            webSearch(),
             webFetch(),
             SkillTools.loadSkillDef(workspaceDir),
         ) + MediaTools.build(workspaceDir) + ArchiveTools.build(workspaceDir) + BrowserTools.defs() + ComputerTools.defs()
@@ -379,6 +383,43 @@ object DesktopTools {
             if (!cwd.isDirectory) throw IllegalArgumentException("工作目录不存在：${cwd.absolutePath}")
             val timeoutSec = (argInt(args, "timeout_sec") ?: 60).coerceIn(1, 300)
             session.runOutput(command, cwd.absolutePath, timeoutSec)
+        },
+    )
+
+    private fun webSearch() = ToolDef(
+        name = "web_search",
+        description = "联网搜索实时信息：返回标题、链接和摘要。遇到最新新闻、版本、价格、赛事、天气、文档更新等不确定或时效性信息时先调用本工具；可换关键词多次搜索，需要细节时再用 web_fetch 打开具体网页。",
+        parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("query") {
+                    put("type", "string")
+                    put("description", "搜索关键词，尽量简短具体（例如「DeepSeek V4 发布」「Kotlin 最新版本」）")
+                }
+                putJsonObject("max_results") {
+                    put("type", "integer")
+                    put("description", "返回结果数量，默认 5，范围 1-10")
+                }
+            }
+            putJsonArray("required") { add(JsonPrimitive("query")) }
+        },
+        handler = { args ->
+            val q = arg(args, "query")?.trim().orEmpty()
+            if (q.isEmpty()) throw IllegalArgumentException("缺少参数 query")
+            val max = (argInt(args, "max_results") ?: 5).coerceIn(1, 10)
+            val results = runBlocking { BingWebSearchClient(createHttpTransport()).search(q, max) }
+            if (results.isEmpty()) {
+                "没有搜索到与「$q」相关的结果。请尝试更换更短、更具体的关键词，或直接用 web_fetch 打开已知网址。"
+            } else {
+                buildString {
+                    append("搜索「$q」的结果（共 ${results.size} 条）：\n")
+                    results.forEachIndexed { i, r ->
+                        append("${i + 1}. ${r.title}\n")
+                        append("   链接：${r.url}\n")
+                        if (r.snippet.isNotBlank()) append("   摘要：${r.snippet}\n")
+                    }
+                }
+            }
         },
     )
 

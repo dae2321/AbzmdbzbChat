@@ -162,6 +162,14 @@ actual fun sha256Hex(bytes: ByteArray): String {
     return digest.joinToString("") { "%02x".format(it) }
 }
 
+actual fun isInstalledDesktopApp(): Boolean = false
+
+actual fun installDownloadedUpdate(path: String): Result<Unit> = openDownloadedUpdate(path)
+
+actual fun exitAppNow() {
+    kotlin.system.exitProcess(0)
+}
+
 actual fun openDownloadedUpdate(path: String): Result<Unit> = runCatching {
     val ctx = AndroidPlatform.context()
     val file = File(path)

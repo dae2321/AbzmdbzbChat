@@ -66,8 +66,8 @@ android {
         applicationId = "com.abzmdbzb.chat"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = libs.versions.androidTargetSdk.get().toInt()
-        versionCode = 24
-        versionName = "1.6.2"
+        versionCode = 25
+        versionName = "1.7.0"
     }
 
     packaging {
@@ -100,8 +100,8 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "YunRuan"
-            packageVersion = "1.6.2"
-            description = "YunRuan — 远程网关多模型桌面客户端"
+            packageVersion = "1.7.0"
+            description = "YunRuan - remote gateway multi-model desktop client"
             vendor = "YunRuan"
             windows {
                 iconFile.set(project.file("src/desktopMain/resources/app-icon.ico"))

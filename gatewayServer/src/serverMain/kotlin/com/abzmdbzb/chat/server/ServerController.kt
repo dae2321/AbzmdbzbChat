@@ -91,6 +91,8 @@ data class ServerHttpSettings(
     val probeMissThreshold: Int = 2,
     val probeConcurrency: Int = 3,
     val probeTimeoutSec: Int = 20,
+    val docSyncEnabled: Boolean = true,
+    val docSyncIntervalSec: Int = 21600,
     // ---- 通知 ----
     val notifyNewModel: Boolean = true,
     val notifyRemovedModel: Boolean = true,
@@ -134,7 +136,13 @@ class ServerController(
 ) : ProviderEditorHost, UpstreamConfigHost {
     private val autoStartEnabled: Boolean = autoStart
     override val catalog: ModelCatalog = ModelCatalog(dataDir)
-    override val engine: GatewayEngine = GatewayEngine(createHttpTransport())
+    val proxyManager = MihomoProxyManager(dataDir)
+    val proxyOptimizer = ModelProxyOptimizer(dataDir, proxyManager, configProvider = { config })
+    val amdUsage: AmdUsageService = AmdUsageService(dataDir, configProvider = { config })
+    override val engine: GatewayEngine = GatewayEngine(
+        createHttpTransport(),
+        modelTransportResolver = { p, m -> proxyOptimizer.transportForModel(p, m) },
+    )
     val embedding: EmbeddingService = EmbeddingService(engine)
     val media: MediaGenerationService = MediaGenerationService(this, dataDir, videoSubmitTimeoutMs, videoRetryDelayMs)
     private val configStore = ConfigStore(dataDir)
@@ -170,6 +178,7 @@ class ServerController(
         // 引擎失败回调 → 能力自学习（仅在服务端装配）
         engine.onAttemptFailure = { model, errorText, statusCode ->
             automation.onUpstreamError(model, errorText, statusCode)
+            proxyOptimizer.notifyModelFailure(model, errorText, statusCode)
         }
         // 引擎成功回调 → 对应能力拒绝计数清零 + 撤销自学习限制
         engine.onAttemptSuccess = { model, usedKinds ->
@@ -177,6 +186,8 @@ class ServerController(
         }
         if (autoStart) {
             startServerInternal()
+            proxyOptimizer.start()
+            amdUsage.start()
         }
     }
 
@@ -307,6 +318,7 @@ class ServerController(
             firstOutputTimeoutMs = serverSettings.firstOutputTimeoutSec.takeIf { it > 0 }?.times(1000L)?.coerceIn(5_000L, 300_000L) ?: 30_000L,
             remainingAttempts = { (limit - count.get()).coerceAtLeast(0) },
             concurrency = serverSettings.maxConcurrentChats.coerceIn(1, 16) * width,
+            refundAttempt = { count.updateAndGet { c -> if (c > 0) c - 1 else 0 } },
         ) {
             val attempt = count.incrementAndGet()
             if (attempt <= limit) attempt else 0
@@ -525,12 +537,13 @@ class ServerController(
     suspend fun runAutomationTask(task: String): String = when (task.trim().lowercase()) {
         "discovery", "discover" -> automation.runDiscoveryNow().summary()
         "probe" -> automation.runProbeNow().summary()
+        "docs" -> automation.runDocSyncNow()
         "full" -> {
             val d = automation.runDiscoveryNow()
             val p = automation.runProbeNow()
             "${d.summary()}；${p.summary()}"
         }
-        else -> "未知任务：$task（可选 discovery / probe / full）"
+        else -> "未知任务：$task（可选 discovery / probe / docs / full）"
     }
 
     fun remoteModels(): List<RemoteModelInfo> {
@@ -676,6 +689,9 @@ class ServerController(
     }
 
     fun shutdown() {
+        runCatching { amdUsage.stop() }
+        runCatching { proxyOptimizer.stop() }
+        runCatching { proxyManager.stop() }
         runCatching { if (autoStartEnabled) automation.stop() }
         runCatching { media.shutdown() }
         stopServerInternal()

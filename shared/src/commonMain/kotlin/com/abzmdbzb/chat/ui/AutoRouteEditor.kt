@@ -94,7 +94,8 @@ fun AutoRouteEditor(
         specifiedFallback = draft.specifiedModelFallback
     }
 
-    val canSave = info?.exists == true && mainModels.isNotEmpty() && !saving && !loading
+    // 服务端不再内置默认路由表：auto_route.json 尚不存在时也允许在客户端手动配置并首次保存创建
+    val canSave = info != null && mainModels.isNotEmpty() && !saving && !loading
 
     StudioPageHeader(
         title = "Auto 路由",
@@ -148,7 +149,7 @@ fun AutoRouteEditor(
                 }
             }
         }
-    } else if (!info.exists || (info.error != null && info.preference.isEmpty() && info.raceFields.isEmpty())) {
+    } else if (info.error != null && !info.exists) {
         StudioPanel(modifier = Modifier.padding(bottom = 14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("无法读取 Auto 路由配置", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
@@ -161,7 +162,9 @@ fun AutoRouteEditor(
         }
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (!info.autoRouteEnabled) {
+            if (!info.exists) {
+                StudioNotice("网关尚未配置 Auto 路由。请在下方选择主力与兜底模型后点击「保存配置」，保存后 auto 可用。")
+            } else if (!info.autoRouteEnabled) {
                 StudioNotice("Auto 路由当前未开启，保存的配置会在网关开启后生效。")
             }
             if (configuredModels.isEmpty()) {

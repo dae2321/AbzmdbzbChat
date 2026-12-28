@@ -53,20 +53,51 @@ class BingWebSearchTest {
         )
     }
 
+    private val sampleHtml = """
+        <html><body><ol id="b_results">
+          <li class="b_algo" data-id iid=SERP.5341><h2><a target="_blank" href="https://api-docs.deepseek.com/zh-cn/news/news260910/"><strong>DeepSeek V4</strong>.1 Flash：更强、更快、更普惠</a></h2><div class="b_caption"><p class="b_lineclamp2">2026年12月14日&ensp;&#0183;&ensp;今天，我们正式发布 DeepSeek V4.1 Flash 模型。 &amp; 原生多模态 …<a class="b_algoReadMore" href="https://api-docs.deepseek.com/zh-cn/news/news260910/">阅读更多</a></p></div></li>
+          <li class="b_algo" data-id iid=SERP.5146><h2><a target="_blank" href="https://www.deepseek.com/">DeepSeek | Into the Unknown</a></h2><div class="b_caption"><p>DeepSeek is an AI research company focused on building world-leading general artificial intelligence.</p></div></li>
+          <li class="b_algo"><h2><a href="javascript:void(0)">忽略的非 http 链接</a></h2></li>
+        </ol></body></html>
+    """.trimIndent()
+
     @Test
-    fun searchCallsBingRssAndReturnsResults() = runBlocking {
-        val transport = object : HttpTransport {
+    fun parseBingHtmlExtractsTitleUrlAndSnippet() {
+        val results = BingWebSearchClient.parseBingHtml(sampleHtml, maxResults = 5)
+        assertEquals(2, results.size)
+        assertEquals("DeepSeek V4.1 Flash：更强、更快、更普惠", results[0].title)
+        assertEquals("https://api-docs.deepseek.com/zh-cn/news/news260910/", results[0].url)
+        assertTrue(results[0].snippet.contains("正式发布 DeepSeek V4.1 Flash 模型"))
+        assertTrue(results[0].snippet.contains("& 原生多模态"))
+        assertTrue(!results[0].snippet.endsWith("阅读更多"))
+        assertEquals("DeepSeek | Into the Unknown", results[1].title)
+    }
+
+    @Test
+    fun searchPrefersBingHtmlAndFallsBackToRss() = runBlocking {
+        val htmlTransport = object : HttpTransport {
             var requestedUrl: String = ""
             override fun stream(request: HttpRequest): Flow<String> = flowOf()
             override suspend fun execute(request: HttpRequest): HttpResult {
                 requestedUrl = request.url
-                return HttpResult(200, sampleRss)
+                return HttpResult(200, sampleHtml)
             }
         }
-        val client = BingWebSearchClient(transport)
-        val results = client.search("DeepSeek 最新模型", maxResults = 2)
-        assertTrue(transport.requestedUrl.startsWith("https://www.bing.com/search?format=rss"))
-        assertTrue(transport.requestedUrl.contains("q=DeepSeek+%E6%9C%80%E6%96%B0%E6%A8%A1%E5%9E%8B"))
-        assertEquals(2, results.size)
+        val htmlResults = BingWebSearchClient(htmlTransport).search("DeepSeek 最新模型", maxResults = 2)
+        assertTrue(htmlTransport.requestedUrl.startsWith("https://cn.bing.com/search?q="))
+        assertTrue(htmlTransport.requestedUrl.contains("q=DeepSeek+%E6%9C%80%E6%96%B0%E6%A8%A1%E5%9E%8B"))
+        assertEquals(2, htmlResults.size)
+
+        val rssTransport = object : HttpTransport {
+            var requestedUrl: String = ""
+            override fun stream(request: HttpRequest): Flow<String> = flowOf()
+            override suspend fun execute(request: HttpRequest): HttpResult {
+                requestedUrl = request.url
+                return if (request.url.contains("format=rss")) HttpResult(200, sampleRss) else HttpResult(200, "<html>no results</html>")
+            }
+        }
+        val rssResults = BingWebSearchClient(rssTransport).search("DeepSeek 最新模型", maxResults = 2)
+        assertTrue(rssTransport.requestedUrl.startsWith("https://www.bing.com/search?format=rss"))
+        assertEquals(2, rssResults.size)
     }
 }

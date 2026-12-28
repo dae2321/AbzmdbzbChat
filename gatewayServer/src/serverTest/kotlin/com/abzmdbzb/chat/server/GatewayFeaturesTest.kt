@@ -254,6 +254,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("text-model", "vision-chat"))
+            writeAutoRoute(dir, "text-model", "vision-chat")
             val now = nowMillis()
             ModelRegistryStore(dir.absolutePath).saveRegistry(listOf(
                 ModelCapabilityRecord(modelId = "text-model", providerId = "p1", providerName = "MockUpstream",
@@ -300,6 +301,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("agent-tool"))
+            writeAutoRoute(dir, "agent-tool")
             val now = nowMillis()
             ModelRegistryStore(dir.absolutePath).saveRegistry(listOf(
                 ModelCapabilityRecord(modelId = "agent-tool", providerId = "p1", providerName = "MockUpstream",
@@ -902,6 +904,15 @@ class GatewayFeaturesTest {
                 defaultModel = models.firstOrNull().orEmpty(),
             )
         )
+    }
+
+    /** 测试用：写入明确的 auto_route.json（服务端已不内置默认路由表），并让旧网关桥接读取该目录。 */
+    private fun writeAutoRoute(dir: File, vararg models: String) {
+        val list = models.joinToString(",") { "\"$it\"" }
+        File(dir, "auto_route.json").writeText(
+            """{"preference":[$list],"flagship_models":[$list],"fallback_models":[],"race":{"keys":6}}"""
+        )
+        System.setProperty("abzmdbzb.legacy.dir", dir.absolutePath)
     }
 
     private fun startLocalServer(dir: File, vararg configure: (ServerHttpSettings) -> ServerHttpSettings): ServerController {
@@ -2318,6 +2329,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("whole"))
+            writeAutoRoute(dir, "whole")
             mock.modelsBody = """{"data":[{"id":"whole","supports_streaming":false}]}"""
             mock.chatHandler = { model, stream ->
                 if (stream) MockReply.Error(400, "only full replies") else MockReply.Text("complete $model")
@@ -2355,6 +2367,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("think"))
+            writeAutoRoute(dir, "think")
             val spec = RemoteModelReasoning(true, "top_enum", "reasoning_effort", listOf("none","low","high"),
                 canDisable = true, budgetField = "reasoning_budget", budgetMax = 2048)
             ModelRegistryStore(dir.absolutePath).saveRegistry(listOf(
@@ -2396,6 +2409,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("one"))
+            writeAutoRoute(dir, "one")
             server = startLocalServer(dir)
             val base = "http://127.0.0.1:${server.serverSettings.port}/v1"
             val http = createHttpTransport()
@@ -2503,6 +2517,7 @@ class GatewayFeaturesTest {
                     modelId = "candidate", providerId = "one", tools = true, maxOutputTokens = 4096,
                     reasoningSpec = RemoteModelReasoning(true, "top_enum", "reasoning_effort", listOf("low","high")),
                 )))
+                writeAutoRoute(dir, "candidate")
                 server = startLocalServer(dir)
                 val url = "http://127.0.0.1:${server.serverSettings.port}/v1/chat/completions"
                 val common = """"model":"auto","max_completion_tokens":2048,"reasoning_effort":"high","reasoning_budget":1536,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]"""
@@ -2561,6 +2576,7 @@ class GatewayFeaturesTest {
         val gate = java.util.concurrent.CountDownLatch(1)
         try {
             tempConfig(dir, mock.port, listOf("strong", "mid", "fast"))
+            writeAutoRoute(dir, "strong", "mid", "fast")
             mock.chatHandler = { model, _ ->
                 gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
                 MockReply.Sse(sseFrames(model, model))
@@ -2665,6 +2681,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("small"))
+            writeAutoRoute(dir, "small")
             ModelRegistryStore(dir.absolutePath).saveRegistry(listOf(
                 ModelCapabilityRecord("small", "p1", source = "manual", contextLength = 512, maxOutputTokens = 200)
             ))
@@ -2712,6 +2729,7 @@ class GatewayFeaturesTest {
             val provider = ProviderConfig(id = "a", protocol = ProtocolType.ANTHROPIC, baseUrl = "http://127.0.0.1:${mock.port}",
                 models = listOf("native"), keys = listOf(KeyConfig(id = "k", apiKey = "test")))
             ConfigStore(dir.absolutePath).save(GatewayConfig(providers = listOf(provider)))
+            writeAutoRoute(dir, "native")
             server = startLocalServer(dir)
             assertEquals(1, server.automation.runDiscoveryNow().providersOk)
             val meta = server.remoteModels().single()
@@ -2755,6 +2773,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("m"))
+            writeAutoRoute(dir, "m")
             server = startLocalServer(dir)
             val base = "http://127.0.0.1:${server.serverSettings.port}/v1"
             val http = createHttpTransport()
@@ -2802,6 +2821,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("m"))
+            writeAutoRoute(dir, "m")
             mock.modelsBody = """{"data":[{"id":"m","supports_tools":true,"structured_outputs":false,"json_output":false}]}"""
             server = startLocalServer(dir)
             assertEquals(1, server.automation.runDiscoveryNow().providersOk)
@@ -2853,6 +2873,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("wrong","good"))
+            writeAutoRoute(dir, "wrong", "good")
             mock.modelsBody = """{"data":[
                 {"id":"wrong","supports_tools":true,"supports_tool_choice":false,"structured_outputs":false,"json_output":false},
                 {"id":"good","supports_tools":true,"structured_outputs":true,"json_output":true,"parallel_tool_calls":false}
@@ -2939,6 +2960,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("wrong","good"))
+            writeAutoRoute(dir, "wrong", "good")
             server = startLocalServer(dir, { it.copy(maxUpstreamAttempts = 2, autoRaceCandidates = 2) })
             val http = createHttpTransport()
             val url = "http://127.0.0.1:${server.serverSettings.port}/v1/chat/completions"
@@ -3036,6 +3058,7 @@ class GatewayFeaturesTest {
                     reasoningSpec = if (protocol == ProtocolType.ANTHROPIC) RemoteModelReasoning(
                         true, "top_enum", "reasoning_effort", listOf("medium", "high"), adaptive = true) else null,
                 )))
+                writeAutoRoute(dir, "m")
                 server = startLocalServer(dir)
                 val base = "http://127.0.0.1:${server.serverSettings.port}/v1/"
                 val start = """"model":"auto","messages":[{"role":"user","content":"synthetic"}],"max_tokens":2048"""
@@ -3124,6 +3147,7 @@ class GatewayFeaturesTest {
         var server: ServerController? = null
         try {
             tempConfig(dir, mock.port, listOf("m", "noTop"))
+            writeAutoRoute(dir, "m", "noTop")
             mock.modelsBody = """{"data":[{"id":"m","supports_stop":false,"supports_top_p":true},{"id":"noTop","supports_top_p":false}]}"""
             server = startLocalServer(dir)
             assertEquals(1, server.automation.runDiscoveryNow().providersOk)
@@ -3175,6 +3199,7 @@ class GatewayFeaturesTest {
             ConfigStore(dir.absolutePath).save(cfg.copy(settings = cfg.settings.copy(maxRetries = retries),
                 providers = listOf(ProviderConfig(id = "test", baseUrl = "http://127.0.0.1:${mock.port}/v1",
                     models = models, keys = List(keys) { KeyConfig(id = "k$it", apiKey = "local-$it") }))))
+            writeAutoRoute(dir, *models.toTypedArray())
             server = startLocalServer(dir, { it.copy(autoRaceCandidates = width, maxUpstreamAttempts = limit,
                 discoveryEnabled = false, probeEnabled = false) })
             block(server, mock, listOf(ChatMessage(role = Role.USER, content = "synthetic")))

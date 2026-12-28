@@ -159,7 +159,8 @@ object ProtocolTranslator {
                         addJsonObject {
                             put("role", m.role.openAiName())
                             val userImages = userImageBase64(m)
-                            if (m.role == Role.USER && userImages.isNotEmpty()) {
+                            val userAudios = userAudioAttachments(m)
+                            if (m.role == Role.USER && (userImages.isNotEmpty() || userAudios.isNotEmpty())) {
                                 putJsonArray("content") {
                                     val text = modelContent(m)
                                     if (text.isNotBlank()) addJsonObject {
@@ -170,6 +171,16 @@ object ProtocolTranslator {
                                         addJsonObject {
                                             put("type", "image_url")
                                             putJsonObject("image_url") { put("url", "data:image/png;base64,$b64") }
+                                        }
+                                    }
+                                    // 原生支持音频输入的模型（如 omni 系列）直接接收 input_audio，不做本地转写
+                                    userAudios.forEach { audio ->
+                                        addJsonObject {
+                                            put("type", "input_audio")
+                                            putJsonObject("input_audio") {
+                                                put("data", audio.audioBase64)
+                                                put("format", audioFormat(audio))
+                                            }
                                         }
                                     }
                                 }
@@ -1003,6 +1014,28 @@ private fun isOfficialOpenAiHost(baseUrl: String): Boolean {
 private fun userImageBase64(m: ChatMessage): List<String> =
     if (m.role != Role.USER) emptyList()
     else m.attachments.mapNotNull { it.imageBase64.takeIf(String::isNotBlank) }
+
+private fun userAudioAttachments(m: ChatMessage): List<com.abzmdbzb.chat.model.ChatAttachment> =
+    if (m.role != Role.USER) emptyList()
+    else m.attachments.filter { it.kind == "audio" && it.audioBase64.isNotBlank() }
+
+/** input_audio.format 取 mime 或文件扩展名（mp3 / wav / m4a / aac / ogg / flac / opus）。 */
+private fun audioFormat(audio: com.abzmdbzb.chat.model.ChatAttachment): String {
+    val mime = audio.mime.lowercase()
+    val fromMime = when {
+        mime.contains("mpeg") || mime.contains("mp3") -> "mp3"
+        mime.contains("wav") -> "wav"
+        mime.contains("mp4") || mime.contains("m4a") -> "m4a"
+        mime.contains("aac") -> "aac"
+        mime.contains("ogg") -> "ogg"
+        mime.contains("flac") -> "flac"
+        mime.contains("opus") -> "opus"
+        else -> ""
+    }
+    if (fromMime.isNotEmpty()) return fromMime
+    val ext = audio.name.substringAfterLast('.', "").lowercase()
+    return ext.ifBlank { "wav" }
+}
 
 private fun isLastToolInRun(messages: List<ChatMessage>, index: Int): Boolean =
         messages[index].role == Role.TOOL && (index == messages.lastIndex || messages[index + 1].role != Role.TOOL)

@@ -93,23 +93,27 @@ class GatewayAutoRouter(private val controller: ServerController) {
         val s = controller.serverSettings
         val file = controller.legacy.loadAutoRoute()
         val data = file.data
-        val source = when {
-            data != null -> "auto_route.json"
-            else -> "default"
+        if (data == null) {
+            // 不再内置默认路由表：未提供 auto_route.json 时 auto 不可用，由用户在客户端手动配置。
+            return RoutePlan(emptyList(), emptyList(), false, false, false, "unconfigured")
         }
-        val preference = data?.preference?.map(controller::canonicalModel)?.filter { it in available }.orEmpty()
-            .ifEmpty { availableList }
-        val flagshipRaw = data?.flagshipModels?.map(controller::canonicalModel).orEmpty()
+        val preference = data.preference.map(controller::canonicalModel).filter { it in available }
+        val flagshipRaw = data.flagshipModels.map(controller::canonicalModel)
         val mainPoolRaw = if (flagshipRaw.isEmpty() || "*" in flagshipRaw) preference else flagshipRaw.filter { it in available }
         val orderedMain = LinkedHashSet<String>()
         preference.filter { it in mainPoolRaw }.forEach { orderedMain.add(it) }
         mainPoolRaw.filter { it in available }.forEach { orderedMain.add(it) }
         if (orderedMain.isEmpty()) preference.forEach { orderedMain.add(it) }
 
-        val fallbackRaw = data?.fallbackModels?.map(controller::canonicalModel)?.filter { it in available }.orEmpty()
+        val fallbackRaw = data.fallbackModels.map(controller::canonicalModel).filter { it in available }
         val fallbackOrdered = LinkedHashSet<String>()
         fallbackRaw.filterNot { it in orderedMain }.forEach { fallbackOrdered.add(it) }
         preference.filterNot { it in orderedMain }.forEach { fallbackOrdered.add(it) }
+        if (orderedMain.isEmpty() && fallbackOrdered.isEmpty()) {
+            // 文件存在但模型列表为空或已全部失效：同样视为未配置，不回退到全部可用模型。
+            return RoutePlan(emptyList(), emptyList(), false, false, false, "unconfigured")
+        }
+        val source = "auto_route.json"
 
         val raceFields = data?.raceFields.orEmpty()
         fun raceNum(key: String, default: Double): Double =
@@ -200,6 +204,13 @@ class GatewayAutoRouter(private val controller: ServerController) {
     ): ChatResult {
         val started = nowMillis()
         val plan = buildPlan(config, request)
+        if (plan.source == "unconfigured") {
+            return ChatResult(
+                success = false,
+                error = "Auto 路由尚未配置：请在客户端「设置 → Auto 路由」中手动选择主力与兜底模型",
+                model = AUTO_MODEL_ID,
+            )
+        }
         if (plan.source == "none") {
             return ChatResult(success = false, error = "auto 路由没有可用模型，请先配置上游渠道", model = AUTO_MODEL_ID)
         }

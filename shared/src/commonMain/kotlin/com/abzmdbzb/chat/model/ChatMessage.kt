@@ -32,9 +32,11 @@ data class ChatAttachment(
     val mime: String = "",
     val size: Long = 0L,
     val path: String = "",
-    /** image / text / file */
+    /** image / text / audio / file */
     val kind: String = "file",
     val imageBase64: String = "",
+    /** 音频附件 base64：原生支持音频输入的模型（如 omni 系列）会直接收到 input_audio，不走内置转写。 */
+    val audioBase64: String = "",
 )
 
 /** 生成式媒体结果（图片 / 视频）：图片以 base64 内嵌，视频保留网关文件路径与上游兜底 URL。 */

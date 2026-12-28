@@ -14,6 +14,7 @@ data class KeyRef(
     val weight: Float = 1.0f,
     val switchThreshold: Int = 0,
     val modelType: String = "any",
+    val quotaSkipPerModel: Boolean = false,
 )
 
 /** 复合桶键：与网关一致，按 (provider, key, model) 隔离状态。 */
@@ -262,13 +263,22 @@ class SurgeScheduler(
     private fun KeyRef.usable(now: Long): Boolean =
         apiKey.isNotBlank() && scope() !in autoDeactivatedKeys && now >= (quotaUntil[scope()] ?: 0L)
 
+    private fun KeyRef.usableForModel(model: String, now: Long): Boolean {
+        if (!usable(now)) return false
+        if (quotaSkipPerModel) {
+            val bk = bucketKey(this, model)
+            if (now < (quotaUntil[bk] ?: 0L)) return false
+        }
+        return true
+    }
+
     internal fun hasUsableKey(model: String, keys: List<KeyRef>, now: Long = nowMillis()): Boolean {
         val requested = detectModelType(model)
         val fallback = requested != "chat" && keys.none { it.modelType == "any" || it.modelType == requested }
         return keys.any { key ->
             if (key.modelType != "any" && key.modelType != requested && !(fallback && key.modelType == "chat")) return@any false
             val b = buckets[bucketKey(key, model)]
-            key.usable(now) &&
+            key.usableForModel(model, now) &&
                 (b == null || !b.isCooledDown(now) && !b.isIsolated(now) && !b.isHealing(now))
         }
     }
@@ -761,7 +771,7 @@ class SurgeScheduler(
             val bk = bucketKey(key, model)
             val b = bucket(bk)
             b.dynamicThreshold = key.switchThreshold.takeIf { it > 0 } ?: 38
-            bk !in excludeKeys && key.usable(now) &&
+            bk !in excludeKeys && key.usableForModel(model, now) &&
                 !b.isCooledDown(now) && !b.isIsolated(now) && !b.isHealing(now)
         }
         if (eligible.isEmpty()) {
@@ -955,7 +965,7 @@ class SurgeScheduler(
         )
         if (failureType == "insufficient_quota") {
             val delay = (retryAfterSeconds ?: tuning.cooldown403Seconds).coerceIn(10, 3600)
-            val scope = key.scope()
+            val scope = if (key.quotaSkipPerModel) bucketKey(key, model) else key.scope()
             val until = maxOf(quotaUntil[scope] ?: 0L, now + delay * 1000L)
             quotaUntil[scope] = until
             stats.totalCooldownsTriggered++
@@ -1092,7 +1102,7 @@ class SurgeScheduler(
                 consecutive404 = b.consecutive404,
                 warmupProgress = b.warmupProgress,
                 inflight = b.inflightCount,
-                cooldownRemainingMs = (maxOf(b.cooldownUntil, quotaUntil[bk.scope()] ?: 0L) - now).coerceAtLeast(0),
+                cooldownRemainingMs = (maxOf(b.cooldownUntil, quotaUntil[bk] ?: 0L, quotaUntil[bk.scope()] ?: 0L) - now).coerceAtLeast(0),
                 isolationRemainingMs = (b.isolationUntil - now).coerceAtLeast(0),
                 healAction = b.healAction.takeIf { b.isHealing(now) },
                 softBusy = isSoftBusy(bk, now),

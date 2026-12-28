@@ -45,6 +45,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -71,7 +73,9 @@ import kotlin.math.roundToInt
 import com.abzmdbzb.chat.AppController
 import com.abzmdbzb.chat.GatewayConnectionState
 import com.abzmdbzb.chat.core.model.AgentAccessMode
+import com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX
 import com.abzmdbzb.chat.core.model.DEFAULT_TEMPERATURE
+import com.abzmdbzb.chat.core.model.EmbeddingProviderConfig
 import com.abzmdbzb.chat.core.model.ModelMetaFormat
 import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.model.generationFor
@@ -605,6 +609,8 @@ private fun GeneralSettingsTab(controller: AppController) {
         }
     }
 
+    IndexModelSettingsCard(controller)
+
     if (desktopUi) {
     SettingsCard("Agent 模式", "工具在本地客户端执行（文件、命令、浏览器、电脑操控、MCP、Skill）") {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -642,6 +648,7 @@ private fun GeneralSettingsTab(controller: AppController) {
                                 when (mode) {
                                     AgentAccessMode.READ_ONLY -> "仅执行读取与查询"
                                     AgentAccessMode.ASK -> "写入与执行前确认"
+                                    AgentAccessMode.REVIEW -> "审查低风险操作"
                                     AgentAccessMode.AUTO -> "自动执行所有工具"
                                 },
                                 fontSize = 11.sp, color = colors.onSurfaceVariant, lineHeight = 16.sp,
@@ -1029,6 +1036,147 @@ private fun MiniWindow(isDark: Boolean, compact: Boolean = false) {
                     palette?.surface ?: if (isDark) AppColors.SurfaceDark else AppColors.SurfaceLight
                 ).border(1.dp, line, RoundedCornerShape(3.dp)))
             }
+        }
+    }
+}
+
+/** 索引 / 嵌入模型：内置跟随网关上游，用户可添加第三方 OpenAI 兼容嵌入服务。 */
+@Composable
+private fun IndexModelSettingsCard(controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    val settings = controller.config.settings
+    var menu by remember { mutableStateOf(false) }
+    var editor by remember { mutableStateOf<EmbeddingProviderConfig?>(null) }
+    val builtinCandidates = buildList {
+        add("auto")
+        addAll(controller.embeddingModels)
+        // 旧网关未提供 /api/embedding-models 时仍列出上游目录已知的内置嵌入模型
+        if (controller.embeddingModels.isEmpty()) {
+            addAll(listOf(
+                "nvidia/nemotron-3.5-embed-1b",
+                "nvidia/nemotron-3.5-embed-8b",
+                "nvidia/embed-qa-4",
+                "nvidia/nv-embedqa-mistral-7b-v2",
+                "nvidia/llama-3.2-nv-embedqa-1b-v1",
+                "snowflake/arctic-embed-l",
+            ))
+        }
+    }
+    val customOptions = settings.embeddingProviders.filter { it.enabled }.map { CUSTOM_EMBEDDING_PREFIX + it.id }
+    val allOptions = builtinCandidates + customOptions
+    val selectedLabel = when {
+        settings.indexModel.startsWith(CUSTOM_EMBEDDING_PREFIX) ->
+            settings.embeddingProviders.firstOrNull { it.id == settings.indexModel.removePrefix(CUSTOM_EMBEDDING_PREFIX) }
+                ?.name?.let { "第三方 · $it" } ?: "第三方索引模型"
+        settings.indexModel.isBlank() || settings.indexModel == "auto" -> "自动（网关选择）"
+        else -> settings.indexModel
+    }
+    SettingsCard("索引与嵌入模型", "用于语义记忆与长附件检索；视频、音频、图片、文档优先由原生多模态模型直接处理") {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box {
+                Row(
+                    Modifier.clip(RoundedCornerShape(8.dp)).background(colors.surfaceContainerLow)
+                        .clickable { menu = true }.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("当前索引模型", fontSize = 11.sp, color = colors.onSurfaceVariant)
+                        Text(selectedLabel, fontSize = 12.5.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(AppIcons.Expand, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    allOptions.forEach { key ->
+                        val label = when {
+                            key == "auto" -> "自动（网关选择）"
+                            key.startsWith(CUSTOM_EMBEDDING_PREFIX) ->
+                                "第三方 · " + (settings.embeddingProviders.firstOrNull {
+                                    it.id == key.removePrefix(CUSTOM_EMBEDDING_PREFIX)
+                                }?.name.orEmpty().ifBlank { "未命名" })
+                            else -> key
+                        }
+                        DropdownMenuItem(
+                            text = { Text(label, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            trailingIcon = if (settings.indexModel == key || (key == "auto" && settings.indexModel.isBlank())) {
+                                { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                            } else null,
+                            onClick = {
+                                menu = false
+                                controller.updateSettings(settings.copy(indexModel = key))
+                            },
+                        )
+                    }
+                }
+            }
+            StudioDivider()
+            settings.embeddingProviders.forEach { provider ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(provider.name.ifBlank { "第三方嵌入服务" }, fontSize = 12.5.sp, color = colors.onSurface)
+                        Text("${provider.model} · ${provider.baseUrl}", fontSize = 10.5.sp, color = colors.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    StudioButton("编辑", compact = true, onClick = { editor = provider })
+                    Spacer(Modifier.width(6.dp))
+                    StudioButton("删除", compact = true, danger = true, onClick = {
+                        val remaining = settings.embeddingProviders.filterNot { it.id == provider.id }
+                        val nextIndex = settings.indexModel.takeIf {
+                            it != CUSTOM_EMBEDDING_PREFIX + provider.id
+                        }.orEmpty()
+                        controller.updateSettings(settings.copy(embeddingProviders = remaining, indexModel = nextIndex))
+                    })
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StudioButton("添加第三方索引模型", compact = true, onClick = { editor = EmbeddingProviderConfig() })
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    if (controller.embeddingModels.isEmpty()) "网关未发布嵌入目录时显示上游已知候选"
+                    else "已发现 ${controller.embeddingModels.size} 个网关内置嵌入模型",
+                    fontSize = 11.sp, color = colors.onSurfaceVariant,
+                )
+            }
+        }
+    }
+    editor?.let { current ->
+        var name by remember(current.id) { mutableStateOf(current.name) }
+        var baseUrl by remember(current.id) { mutableStateOf(current.baseUrl) }
+        var apiKey by remember(current.id) { mutableStateOf(current.apiKey) }
+        var model by remember(current.id) { mutableStateOf(current.model) }
+        var dimensions by remember(current.id) { mutableStateOf(current.dimensions.toString()) }
+        val exists = settings.embeddingProviders.any { it.id == current.id }
+        StudioDialog(
+            title = if (exists) "编辑第三方索引模型" else "添加第三方索引模型",
+            subtitle = "兼容 OpenAI /embeddings 接口，密钥仅保存在本机",
+            onDismiss = { editor = null },
+            width = 460.dp,
+            footer = {
+                Spacer(Modifier.weight(1f))
+                StudioButton("取消", onClick = { editor = null }, compact = true)
+                StudioButton("保存", primary = true, compact = true, onClick = {
+                    val updated = current.copy(
+                        name = name.trim().ifBlank { model.trim().ifBlank { "第三方嵌入服务" } },
+                        baseUrl = baseUrl.trim(), apiKey = apiKey.trim(), model = model.trim(),
+                        dimensions = dimensions.toIntOrNull()?.coerceIn(64, 8192) ?: 1024,
+                    )
+                    if (updated.baseUrl.isBlank() || updated.model.isBlank()) return@StudioButton
+                    val nextProviders = if (exists) settings.embeddingProviders.map { if (it.id == updated.id) updated else it }
+                    else settings.embeddingProviders + updated
+                    controller.updateSettings(
+                        settings.copy(
+                            embeddingProviders = nextProviders,
+                            indexModel = if (settings.indexModel.isBlank() || !exists) CUSTOM_EMBEDDING_PREFIX + updated.id else settings.indexModel,
+                        )
+                    )
+                    editor = null
+                })
+            },
+        ) {
+            StudioTextField(name, { name = it }, label = "显示名称", placeholder = "例如：本地 Ollama")
+            StudioTextField(baseUrl, { baseUrl = it }, label = "服务地址", placeholder = "https://api.example.com/v1", mono = true)
+            StudioTextField(apiKey, { apiKey = it }, label = "API Key（可选）", mono = true)
+            StudioTextField(model, { model = it }, label = "嵌入模型 ID", placeholder = "text-embedding-3-small", mono = true)
+            StudioTextField(dimensions, { dimensions = it }, label = "向量维度", mono = true)
         }
     }
 }

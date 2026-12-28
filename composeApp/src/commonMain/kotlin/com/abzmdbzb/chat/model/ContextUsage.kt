@@ -1,0 +1,70 @@
+package com.abzmdbzb.chat.model
+
+/**
+ * 一次模型请求提交时的上下文构成快照。
+ * 分类占比来自本地实际组装的字符数（与 ContextCompactor 一致按 3 字符 ≈ 1 token 估算）；
+ * 若上游返回了真实 promptTokens，则按分类占比缩放展示，并标明包含上游实际用量。
+ */
+data class ContextUsageSnapshot(
+    val systemPromptTokens: Int = 0,
+    val toolsTokens: Int = 0,
+    val messagesTokens: Int = 0,
+    val connectorsTokens: Int = 0,
+    val skillsTokens: Int = 0,
+    val limitTokens: Int = 0,
+    val reportedPromptTokens: Int = 0,
+    val model: String = "",
+) {
+    val estimatedTotalTokens: Int
+        get() = systemPromptTokens + toolsTokens + messagesTokens + connectorsTokens + skillsTokens
+
+    val totalTokens: Int
+        get() = if (reportedPromptTokens > 0) reportedPromptTokens else estimatedTotalTokens
+
+    val ratio: Float
+        get() = if (limitTokens > 0) (totalTokens.toFloat() / limitTokens.toFloat()).coerceIn(0f, 1f) else 0f
+
+    val percentText: String
+        get() = "${(ratio * 100f).let { if (it < 10f) "%.1f".format(it) else "%.0f".format(it) }}%"
+
+    fun withReported(promptTokens: Int): ContextUsageSnapshot {
+        if (promptTokens <= 0) return this
+        val estimate = estimatedTotalTokens
+        if (estimate <= 0) return copy(reportedPromptTokens = promptTokens)
+        val scale = promptTokens.toFloat() / estimate.toFloat()
+        fun scale(v: Int) = (v * scale).toInt().coerceAtLeast(0)
+        return copy(
+            systemPromptTokens = scale(systemPromptTokens),
+            toolsTokens = scale(toolsTokens),
+            messagesTokens = scale(messagesTokens),
+            connectorsTokens = scale(connectorsTokens),
+            skillsTokens = scale(skillsTokens),
+            reportedPromptTokens = promptTokens,
+        )
+    }
+
+    fun categoryPercent(value: Int): Float =
+        if (totalTokens > 0) (value.toFloat() / totalTokens.toFloat()).coerceIn(0f, 1f) * 100f else 0f
+
+    companion object {
+        const val CHARS_PER_TOKEN = 3
+
+        fun fromChars(
+            systemPromptChars: Int = 0,
+            toolsChars: Int = 0,
+            messagesChars: Int = 0,
+            connectorsChars: Int = 0,
+            skillsChars: Int = 0,
+            limitTokens: Int = 0,
+            model: String = "",
+        ): ContextUsageSnapshot = ContextUsageSnapshot(
+            systemPromptTokens = systemPromptChars / CHARS_PER_TOKEN,
+            toolsTokens = toolsChars / CHARS_PER_TOKEN,
+            messagesTokens = messagesChars / CHARS_PER_TOKEN,
+            connectorsTokens = connectorsChars / CHARS_PER_TOKEN,
+            skillsTokens = skillsChars / CHARS_PER_TOKEN,
+            limitTokens = limitTokens,
+            model = model,
+        )
+    }
+}

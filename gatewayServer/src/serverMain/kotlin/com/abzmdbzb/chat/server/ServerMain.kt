@@ -96,6 +96,14 @@ internal class GatewayManager(private val dataDir: String) {
     suspend fun save(request: RemoteAutoRouteSaveRequest) = query { url, token ->
         client.saveAutoRoute(url, token, request)
     }
+
+    suspend fun proxyStatus() = query { url, token -> client.proxyStatus(url, token) }
+    suspend fun saveProxyConfig(request: com.abzmdbzb.chat.core.remote.RemoteProxyConfigRequest) =
+        query { url, token -> client.saveProxyConfig(url, token, request) }
+    suspend fun proxyAction(request: com.abzmdbzb.chat.core.remote.RemoteProxyActionRequest) =
+        query { url, token -> client.proxyAction(url, token, request) }
+    suspend fun runAutomationTask(task: String) = query { url, token -> client.runAutomationTask(url, token, task) }
+    suspend fun amdUsage(refresh: Boolean = false) = query { url, token -> client.amdUsage(url, token, refresh) }
 }
 
 fun main(args: Array<String>) {

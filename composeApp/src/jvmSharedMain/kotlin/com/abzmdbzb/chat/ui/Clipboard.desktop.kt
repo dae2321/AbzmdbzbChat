@@ -29,6 +29,8 @@ private const val MAX_IMAGE_BYTES = 4_500_000
 private const val MAX_IMAGE_DIMENSION = 2048
 
 private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "bmp", "webp")
+private val AUDIO_EXTENSIONS = setOf("mp3", "wav", "m4a", "aac", "ogg", "flac", "opus")
+private const val MAX_AUDIO_BYTES = 12 * 1024 * 1024
 private val TEXT_EXTENSIONS = setOf(
     "txt", "md", "markdown", "json", "jsonc", "yaml", "yml", "xml", "html", "htm", "css", "scss", "less",
     "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "svelte", "kt", "kts", "java", "gradle", "groovy",
@@ -68,6 +70,29 @@ private fun readFileAttachment(file: File): PastedAttachment? {
     if (ext in IMAGE_EXTENSIONS) {
         val image = runCatching { ImageIO.read(file) }.getOrNull()
         if (image != null) return imageToAttachment(image, file.name, file.absolutePath, size)
+    }
+    if (ext in AUDIO_EXTENSIONS && size <= MAX_AUDIO_BYTES) {
+        val bytes = runCatching { file.readBytes() }.getOrNull()
+        if (bytes != null && bytes.isNotEmpty()) {
+            val mime = when (ext) {
+                "mp3" -> "audio/mpeg"
+                "wav" -> "audio/wav"
+                "m4a" -> "audio/mp4"
+                "aac" -> "audio/aac"
+                "ogg" -> "audio/ogg"
+                "flac" -> "audio/flac"
+                "opus" -> "audio/opus"
+                else -> "audio/mpeg"
+            }
+            return PastedAttachment(
+                name = file.name,
+                mime = mime,
+                size = size,
+                path = file.absolutePath,
+                kind = "audio",
+                audioBase64 = Base64.getEncoder().encodeToString(bytes),
+            )
+        }
     }
     if (ext in DOCUMENT_EXTENSIONS && size <= MAX_DOCUMENT_BYTES) {
         val all = runCatching { file.readBytes() }.getOrNull()

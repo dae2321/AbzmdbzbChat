@@ -271,4 +271,70 @@ class GatewayServerApiTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun unconfiguredAutoRouteIsReportedAndCanBeCreatedFromClientSave() = runBlocking {
+        val dir = Files.createTempDirectory("abz-gateway-no-route").toFile()
+        val legacyDir = Files.createTempDirectory("abz-legacy-no-route").toFile()
+        val oldLegacyDir = System.getProperty("abzmdbzb.legacy.dir")
+        var server: ServerController? = null
+        try {
+            System.setProperty("abzmdbzb.legacy.dir", legacyDir.absolutePath)
+            // 旧网关目录存在（含 .env），但还没有 auto_route.json
+            File(legacyDir, ".env").writeText("PG_GATEWAY_DB=\n")
+            ConfigStore(dir.absolutePath).save(
+                GatewayConfig(
+                    providers = listOf(
+                        ProviderConfig(
+                            id = "p1", name = "MockUpstream", protocol = ProtocolType.OPENAI,
+                            baseUrl = "http://127.0.0.1:1/v1",
+                            keys = listOf(KeyConfig(id = "k1", label = "mock", apiKey = "sk-test")),
+                            models = listOf("mock-model"), enabled = true,
+                        )
+                    ),
+                    defaultModel = "mock-model",
+                )
+            )
+            val port = ServerSocket(0).use { it.localPort }
+            server = ServerController(dir.absolutePath, autoStart = false)
+            server.updateServerSettings("127.0.0.1", port, "secret-token")
+            val baseUrl = "http://127.0.0.1:$port"
+            val client = RemoteGatewayClient(createHttpTransport())
+
+            // 不再内置默认路由表：无 auto_route.json 时 exists=false 且不是读取错误
+            val loaded = client.autoRoute(baseUrl, "secret-token").getOrThrow()
+            assertTrue(!loaded.exists)
+            assertEquals(null, loaded.error)
+            assertTrue(loaded.preference.isEmpty() && loaded.flagshipModels.isEmpty() && loaded.fallbackModels.isEmpty())
+
+            // auto 未配置时不回退到全部可用模型
+            val unconfigured = server.chat("auto", listOf(ChatMessage(role = Role.USER, content = "hi")))
+            assertTrue(!unconfigured.success && unconfigured.attempts == 0, unconfigured.error.orEmpty())
+            assertTrue(unconfigured.error.orEmpty().contains("尚未配置"), unconfigured.error.orEmpty())
+            assertEquals("unconfigured", server.autoRouter.loadPlan().source)
+
+            // 客户端首次保存应能创建 auto_route.json
+            val saved = client.saveAutoRoute(
+                baseUrl, "secret-token",
+                RemoteAutoRouteSaveRequest(
+                    preference = listOf("mock-model"),
+                    flagshipModels = listOf("mock-model"),
+                    fallbackModels = emptyList(),
+                ),
+            )
+            assertTrue(saved.isSuccess, "首次保存失败：${saved.exceptionOrNull()?.message}")
+            assertTrue(File(legacyDir, "auto_route.json").isFile, "保存后应创建 auto_route.json")
+            val after = client.autoRoute(baseUrl, "secret-token").getOrThrow()
+            assertTrue(after.exists)
+            assertEquals(listOf("mock-model"), after.flagshipModels)
+            assertEquals("auto_route.json", server.autoRouter.loadPlan().source)
+        } finally {
+            server?.shutdown()
+            if (oldLegacyDir == null) System.clearProperty("abzmdbzb.legacy.dir")
+            else System.setProperty("abzmdbzb.legacy.dir", oldLegacyDir)
+            File(dir, "gateway_config.json").delete()
+            dir.deleteRecursively()
+            legacyDir.deleteRecursively()
+        }
+    }
 }

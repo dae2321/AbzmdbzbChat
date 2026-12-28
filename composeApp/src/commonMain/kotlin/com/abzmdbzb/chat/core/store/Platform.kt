@@ -41,3 +41,12 @@ expect fun sha256Hex(bytes: ByteArray): String
 
 /** 打开已下载的更新包：Android 拉起安装器，桌面端在文件管理器中选中。 */
 expect fun openDownloadedUpdate(path: String): Result<Unit>
+
+/** 当前客户端是否为安装包安装的安装版（Windows 安装版为 true，免安装版与 Android 为 false）。 */
+expect fun isInstalledDesktopApp(): Boolean
+
+/** 执行已下载更新：桌面端拉起安装程序/解压覆盖后由调用方重启，Android 拉起系统安装器。 */
+expect fun installDownloadedUpdate(path: String): Result<Unit>
+
+/** 退出当前客户端进程（更新重启时调用）。 */
+expect fun exitAppNow(): Unit

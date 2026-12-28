@@ -305,6 +305,31 @@ class RemoteGatewayClient(
         Result.failure(IllegalStateException(friendlyError(t)))
     }
 
+    /** 读取网关已发现的上游嵌入模型（不出现在 /api/models 对话目录）；旧网关返回空列表。 */
+    suspend fun fetchEmbeddingModels(baseUrl: String, token: String): Result<List<String>> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/embedding-models",
+                    method = "GET",
+                    headers = headers(token),
+                    readTimeoutMs = 8_000,
+                )
+            )
+            if (res.code == 404) return Result.success(emptyList())
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            val root = json.parseToJsonElement(res.body).jsonObject
+            val models = root["models"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                .orEmpty().filter { it.isNotBlank() }.distinct()
+            Result.success(models)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
     /**
      * 调用网关嵌入接口（/api/embeddings），网关自动选择可用的上游嵌入模型。
      * 默认维度 1024，足以支撑本地语义检索且显著降低索引体积。
@@ -398,6 +423,111 @@ class RemoteGatewayClient(
             )
             if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
             Result.success(json.decodeFromString<RemoteAutoRouteInfo>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun proxyStatus(baseUrl: String, token: String): Result<RemoteProxyStatus> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/proxy",
+                    method = "GET",
+                    headers = if (token.isBlank()) mapOf("Accept" to "application/json")
+                        else mapOf("Accept" to "application/json", "Authorization" to "Bearer ${token.trim()}"),
+                    readTimeoutMs = 20_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteProxyStatus>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun saveProxyConfig(baseUrl: String, token: String, request: RemoteProxyConfigRequest): Result<RemoteProxyStatus> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/proxy/config",
+                    method = "POST",
+                    headers = headers(token),
+                    body = json.encodeToString(request),
+                    readTimeoutMs = 60_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteProxyStatus>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun proxyAction(baseUrl: String, token: String, request: RemoteProxyActionRequest): Result<RemoteProxyActionResponse> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/proxy/action",
+                    method = "POST",
+                    headers = headers(token),
+                    body = json.encodeToString(request),
+                    readTimeoutMs = 160_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteProxyActionResponse>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun amdUsage(baseUrl: String, token: String, refresh: Boolean = false): Result<RemoteAmdUsage> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/amd-usage",
+                    method = if (refresh) "POST" else "GET",
+                    headers = if (token.isBlank()) mapOf("Accept" to "application/json")
+                        else mapOf("Accept" to "application/json", "Authorization" to "Bearer ${token.trim()}"),
+                    readTimeoutMs = 60_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.decodeFromString<RemoteAmdUsage>(res.body))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(friendlyError(t)))
+        }
+    }
+
+    suspend fun runAutomationTask(baseUrl: String, token: String, task: String): Result<String> {
+        val url = baseUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8787" }
+        return try {
+            val res = transport.execute(
+                HttpRequest(
+                    url = "$url/api/automation/run",
+                    method = "POST",
+                    headers = headers(token),
+                    body = buildJsonObject { put("task", task) }.toString(),
+                    readTimeoutMs = 160_000,
+                )
+            )
+            if (!res.isSuccessful) throw HttpStatusException(res.code, res.body, res.headers)
+            Result.success(json.parseToJsonElement(res.body).jsonObject["result"]?.jsonPrimitive?.contentOrNull ?: "")
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {

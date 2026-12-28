@@ -218,19 +218,31 @@ internal object ChannelParameters {
         "DeepSeek-V4-Flash" to ParsedModelMeta(1048576, vision = false, reasoningSpec = all),
         "DeepSeek-V4.1-Flash" to ParsedModelMeta(1048576, vision = true, reasoningSpec = all),
         "Qwen4-35B-A3B" to ParsedModelMeta(524288, vision = false, reasoningSpec = all),
-        "Qwen3.8-27B" to ParsedModelMeta(262144, vision = true, reasoningSpec = levels("low", "medium", "xhigh")),
+        "Qwen3.8-27B" to ParsedModelMeta(262144, vision = true, reasoningSpec = levels("none", "low", "medium", "xhigh")),
         "Qwen3.8-Flash-Next" to ParsedModelMeta(262144, vision = false, reasoningSpec = all),
         "Hy4.1-flash" to ParsedModelMeta(1048320, vision = true, reasoningSpec = levels("none", "medium", "high", "xhigh", "max")),
         "GLM-5.3-Flash" to ParsedModelMeta(262144, reasoningSpec = levels("low", "medium", "high")),
         "Gemma-4-31B-IT" to ParsedModelMeta(262144, vision = true, reasoningSpec = switch),
-        "MiniCPM-V-4.7-1B" to ParsedModelMeta(vision = true, reasoningSpec = switch),
+        "MiniCPM-V-4.7-1B" to ParsedModelMeta(262144, vision = true, reasoningSpec = switch),
         "MiniCPM-V-4.7-35B-A3B" to ParsedModelMeta(262144, vision = true, reasoningSpec = switch),
         "MiniCPM5-2B" to ParsedModelMeta(131072, vision = false, reasoning = false),
         "ROCm-Handbook-27B" to ParsedModelMeta(262144, vision = true, reasoning = false),
         "MiMo-V2.6-Flash" to ParsedModelMeta(1048576, vision = true, reasoningSpec = always),
-        "Muse-Glimmer-1.5-30B" to ParsedModelMeta(1048576, vision = true, reasoningSpec = levels("low", "medium", "high", "xhigh")),
+        "Muse-Glimmer-1.5-30B" to ParsedModelMeta(
+            1048576, vision = true,
+            reasoningSpec = levels("minimal", "low", "medium", "high", "xhigh", "max").copy(
+                canDisable = false, disableMode = "", offTier = "low",
+            ),
+        ),
     )
-    private val agnes = mapOf("agnes-3.0-flash" to ParsedModelMeta(524288, 65536, reasoningSpec = switch))
+    private val agnes = mapOf(
+        "agnes-2.5-flash" to ParsedModelMeta(524288, 65536, vision = true, reasoningSpec = switch),
+        "agnes-2.5-pro" to ParsedModelMeta(1048576, 65536, vision = true, reasoningSpec = switch),
+        "agnes-2.5-pro-beta" to ParsedModelMeta(1048576, 65536, vision = true, reasoningSpec = switch),
+        "agnes-2.5-pro-theta" to ParsedModelMeta(vision = true, reasoningSpec = switch),
+        "agnes-3.0-flash" to ParsedModelMeta(524288, 65536, vision = true, reasoningSpec = switch),
+        "agnes-3.0-pro" to ParsedModelMeta(1048576, 262144, vision = true, reasoningSpec = switch),
+    )
 
     fun lookup(provider: ProviderConfig?, model: String): ParsedModelMeta? {
         if (provider == null) return null

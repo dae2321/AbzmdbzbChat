@@ -14,6 +14,13 @@ import com.abzmdbzb.chat.core.remote.RemoteChatRequest
 import com.abzmdbzb.chat.core.remote.RemoteDeltaEvent
 import com.abzmdbzb.chat.core.remote.RemoteDoneEvent
 import com.abzmdbzb.chat.core.remote.RemoteHealth
+import com.abzmdbzb.chat.core.remote.RemoteAmdUsage
+import com.abzmdbzb.chat.core.remote.RemoteAmdKeyUsage
+import com.abzmdbzb.chat.core.remote.RemoteProxyActionRequest
+import com.abzmdbzb.chat.core.remote.RemoteProxyActionResponse
+import com.abzmdbzb.chat.core.remote.RemoteProxyConfigRequest
+import com.abzmdbzb.chat.core.remote.RemoteProxyModelRoute
+import com.abzmdbzb.chat.core.remote.RemoteProxyStatus
 import com.abzmdbzb.chat.core.remote.ReplayRequest
 import com.abzmdbzb.chat.core.remote.RemoteImageRequest
 import com.abzmdbzb.chat.core.remote.RemoteMediaModel
@@ -30,6 +37,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -89,6 +97,7 @@ class GatewayHttpServer(
         explicitNulls = false
     }
     private var server: HttpServer? = null
+    @Volatile private var cachedProxyNodes: List<String> = emptyList()
     private val chatLimit = settings.maxConcurrentChats.coerceIn(1, 16)
     private val chats = Semaphore(chatLimit)
     private val replays = Semaphore(minOf(chatLimit + 1, 4))
@@ -131,6 +140,10 @@ class GatewayHttpServer(
         srv.createContext("/api/chat/replay") { ex -> handle(ex) { handleReplay(ex) } }
         srv.createContext("/api/models") { ex -> handle(ex) { handleModels(ex) } }
         srv.createContext("/api/auto-route") { ex -> handle(ex) { handleAutoRoute(ex) } }
+        srv.createContext("/api/proxy") { ex -> handle(ex) { handleProxy(ex) } }
+        srv.createContext("/api/proxy/config") { ex -> handle(ex) { handleProxyConfig(ex) } }
+        srv.createContext("/api/proxy/action") { ex -> handle(ex) { handleProxyAction(ex) } }
+        srv.createContext("/api/amd-usage") { ex -> handle(ex) { handleAmdUsage(ex) } }
         srv.createContext("/api/chat") { ex -> handle(ex) { handleChat(ex) } }
         srv.createContext("/api/automation/status") { ex -> handle(ex) { handleAutomationStatus(ex) } }
         srv.createContext("/api/automation/run") { ex -> handle(ex) { handleAutomationRun(ex) } }
@@ -147,13 +160,14 @@ class GatewayHttpServer(
         srv.createContext("/v1/models") { ex -> handle(ex) { handleOpenAiModels(ex) } }
         srv.createContext("/v1/embeddings") { ex -> handle(ex) { handleEmbeddings(ex) } }
         srv.createContext("/api/embeddings") { ex -> handle(ex) { handleEmbeddings(ex) } }
+        srv.createContext("/api/embedding-models") { ex -> handle(ex) { handleEmbeddingModels(ex) } }
         srv.createContext("/v1/chat/completions") { ex -> handle(ex) { handleOpenAiChat(ex) } }
         srv.createContext("/v1/messages") { ex -> handle(ex) { handleAnthropicMessages(ex) } }
         srv.createContext("/") { ex ->
             if (ex.requestURI.path == "/") {
                 sendJson(
                     ex, 200,
-                    """{"name":"YunRuan Gateway","version":"${VERSION}","api":["/api/health","/api/models","/api/auto-route","/api/chat","/api/embeddings","/api/automation/status","/api/automation/run","/api/automation/test-email","/api/media/models","/api/media/images","/api/media/video/tasks","/v1/models","/v1/embeddings","/v1/chat/completions","/v1/messages","/v1/images/generations","/v1/images/models","/v1/video/generations","/v1/video/results","/v1/video/models"]}""",
+                    """{"name":"YunRuan Gateway","version":"${VERSION}","api":["/api/health","/api/models","/api/auto-route","/api/proxy","/api/proxy/config","/api/proxy/action","/api/amd-usage","/api/chat","/api/embeddings","/api/embedding-models","/api/automation/status","/api/automation/run","/api/automation/test-email","/api/media/models","/api/media/images","/api/media/video/tasks","/v1/models","/v1/embeddings","/v1/chat/completions","/v1/messages","/v1/images/generations","/v1/images/models","/v1/video/generations","/v1/video/results","/v1/video/models"]}""",
                 )
             } else {
                 sendJson(ex, 404, """{"error":"not_found"}""")
@@ -300,15 +314,16 @@ class GatewayHttpServer(
                 }
                 val current = controller.legacy.loadAutoRoute()
                 val data = current.data
-                if (!current.exists || data == null) {
+                if (data == null && (current.path.isBlank() || current.exists)) {
                     val msg = current.error ?: "auto_route.json 不存在，无法保存"
                     return sendJson(ex, 400, buildJsonObject {
                         put("error", "auto_route_unavailable")
                         put("message", msg)
                     }.toString())
                 }
+                // 不再内置默认路由表：旧网关目录可用但尚无 auto_route.json 时，允许客户端首次保存时创建
                 val saved = controller.legacy.saveAutoRoute(
-                    originalRaw = data.raw,
+                    originalRaw = data?.raw ?: JsonObject(emptyMap()),
                     preference = req.preference.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
                     flagshipModels = req.flagshipModels.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
                     fallbackModels = req.fallbackModels.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
@@ -337,7 +352,12 @@ class GatewayHttpServer(
         val info = RemoteAutoRouteInfo(
             exists = file.exists && data != null,
             mtimeMs = file.mtimeMs,
-            error = file.error ?: if (data == null) "auto_route.json 不可用" else null,
+            // 旧网关目录不可用或文件存在但解析失败才报错；文件尚不存在视为待客户端首次配置
+            error = when {
+                file.path.isBlank() -> file.error ?: "未找到旧网关目录"
+                file.exists && data == null -> file.error ?: "auto_route.json 解析失败"
+                else -> null
+            },
             preference = data?.preference.orEmpty(),
             flagshipModels = data?.flagshipModels.orEmpty(),
             fallbackModels = data?.fallbackModels.orEmpty(),
@@ -643,6 +663,144 @@ class GatewayHttpServer(
         sendJson(ex, 200, body)
     }
 
+    private suspend fun buildProxyStatus(): RemoteProxyStatus {
+        val pm = controller.proxyManager
+        val s = pm.currentSettings()
+        val running = pm.isRunning && runCatching { pm.testNodeApiHealth() }.getOrDefault(false)
+        val nodes: List<String> = if (running) {
+            val list = runCatching { pm.listNodes().map { it.name } }.getOrDefault(emptyList())
+            if (list.isNotEmpty()) {
+                cachedProxyNodes = list
+                list
+            } else cachedProxyNodes
+        } else emptyList()
+        val overrides = s.modelOverrides.filterValues { it != "auto" }
+        val dynamicModels = controller.config.providers
+            .filter { LegacyBridge.officialChannel(it) == "nvidia" || LegacyBridge.officialChannel(it) == "amd" }
+            .flatMap { it.models }.toSet()
+        val assigns = controller.proxyOptimizer.snapshotAssignments()
+            .filter { r -> r.modelId in dynamicModels }
+            .map { r ->
+                val modeLabel = when {
+                    s.modelOverrides[r.modelId] == "direct" -> "direct"
+                    s.modelOverrides[r.modelId] == "node" -> "manual"
+                    else -> if (r.isDirect) "direct" else "proxy"
+                }
+                RemoteProxyModelRoute(
+                    modelId = r.modelId, mode = modeLabel, isDirect = r.isDirect,
+                    nodeName = r.nodeName, latencyMs = r.latencyMs, healthy = r.healthy, note = r.note, updatedAt = r.updatedAt,
+                )
+            }
+        return RemoteProxyStatus(
+            enabled = s.enabled,
+            running = running,
+            policyMode = s.policyMode,
+            subscriptionMasked = MihomoProxyManager.maskSubscriptionUrl(s.subscriptionUrl),
+            hasSubscription = s.subscriptionUrl.isNotBlank(),
+            subscriptionIntervalSec = s.subscriptionIntervalSec,
+            optimizeIntervalSec = s.optimizeIntervalSec,
+            directMaxLatencyMs = s.directMaxLatencyMs,
+            binaryPath = listOf("/usr/bin/verge-mihomo", "/usr/local/bin/mihomo", pm.binaryFile().absolutePath).firstOrNull { java.io.File(it).isFile }.orEmpty(),
+            nodeCount = nodes.size,
+            balancedNode = controller.proxyOptimizer.balancedNode,
+            balancedNodeLatencyMs = controller.proxyOptimizer.balancedNodeLatencyMs,
+            runningTask = controller.proxyOptimizer.runningTask.orEmpty(),
+            lastOptimizeAt = controller.proxyOptimizer.lastOptimizeAt,
+            lastSubscriptionRefreshAt = controller.proxyOptimizer.lastSubscriptionRefreshAt,
+            lastError = controller.proxyOptimizer.lastError.orEmpty(),
+            overrides = overrides,
+            manualNodes = s.manualNodes,
+            nodes = nodes,
+            assignments = assigns,
+        )
+    }
+
+    private suspend fun buildAmdUsage(): RemoteAmdUsage = controller.amdUsage.snapshot().toRemoteAmdUsage()
+
+    private fun handleAmdUsage(ex: HttpExchange) {
+        when (ex.requestMethod) {
+            "GET" -> {
+                if (!authorized(ex)) return sendUnauthorized(ex)
+                val body = runBlocking { buildAmdUsage() }
+                sendJson(ex, 200, json.encodeToString(RemoteAmdUsage.serializer(), body))
+            }
+            "POST" -> {
+                if (!authorized(ex)) return sendUnauthorized(ex)
+                runBlocking { runCatching { controller.amdUsage.refreshInternal() } }
+                val body = runBlocking { buildAmdUsage() }
+                sendJson(ex, 200, json.encodeToString(RemoteAmdUsage.serializer(), body))
+            }
+            else -> methodNotAllowed(ex, "GET/POST")
+        }
+    }
+
+    private fun handleProxy(ex: HttpExchange) {
+        if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val body = runBlocking { buildProxyStatus() }
+        sendJson(ex, 200, json.encodeToString(RemoteProxyStatus.serializer(), body))
+    }
+
+    private fun handleProxyConfig(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val req = runCatching { json.decodeFromString<RemoteProxyConfigRequest>(readBody(ex)) }.getOrNull()
+            ?: return sendJson(ex, 400, """{"error":"bad_request","message":"请求 JSON 无法解析"}""")
+        val pm = controller.proxyManager
+        val old = pm.currentSettings()
+        val urlChanged = req.subscriptionUrl != null && req.subscriptionUrl.isNotBlank() && req.subscriptionUrl.trim() != old.subscriptionUrl
+        pm.updateSettings { cur ->
+            cur.copy(
+                subscriptionUrl = req.subscriptionUrl?.trim()?.takeIf { it.isNotBlank() } ?: cur.subscriptionUrl,
+                policyMode = req.policyMode?.takeIf { it in setOf("per_model", "balanced_single") } ?: cur.policyMode,
+                subscriptionIntervalSec = req.subscriptionIntervalSec ?: cur.subscriptionIntervalSec,
+                optimizeIntervalSec = req.optimizeIntervalSec ?: cur.optimizeIntervalSec,
+                directMaxLatencyMs = req.directMaxLatencyMs ?: cur.directMaxLatencyMs,
+            )
+        }
+        runBlocking {
+            if (urlChanged && pm.currentSettings().enabled) {
+                runCatching { pm.ensureStarted() }
+                runCatching { pm.refreshSubscription() }
+            }
+            if (req.enabled != null && req.enabled != old.enabled) {
+                controller.proxyOptimizer.triggerProxyEnable(req.enabled)
+            } else if (req.policyMode != null && req.policyMode != old.policyMode) {
+                controller.proxyOptimizer.setPolicyMode(req.policyMode)
+            }
+        }
+        val body = runBlocking { buildProxyStatus() }
+        sendJson(ex, 200, json.encodeToString(RemoteProxyStatus.serializer(), body))
+    }
+
+    private fun handleProxyAction(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
+        if (!authorized(ex)) return sendUnauthorized(ex)
+        val req = runCatching { json.decodeFromString<RemoteProxyActionRequest>(readBody(ex)) }.getOrNull()
+            ?: return sendJson(ex, 400, """{"error":"bad_request","message":"请求 JSON 无法解析"}""")
+        val opt = controller.proxyOptimizer
+        val resultMsg = runBlocking {
+            withTimeoutOrNull(180_000L) {
+                when (req.action) {
+                    "enable" -> opt.triggerProxyEnable(true)
+                    "disable" -> opt.triggerProxyEnable(false)
+                    "refresh_subscription" -> opt.triggerRefreshSubscription()
+                    "optimize_now" -> opt.triggerOptimizeNow()
+                    "set_model" -> opt.setModelOverride(req.model, req.mode, req.node)
+                    "set_policy" -> opt.setPolicyMode(req.mode)
+                    "test_node" -> {
+                        val r = opt.testSpecificNode(req.model, req.node)
+                        (if (r.ok) "节点可用" else "节点不可用") + "：${req.node}（模型 ${req.model}，耗时 ${r.ttfbMs}ms）${r.message}"
+                    }
+                    "sync_docs" -> controller.automation.runDocSyncNow()
+                    else -> "不支持的操作：${req.action}"
+                }
+            } ?: "操作超时（后台可能仍在继续执行）"
+        }
+        val status = runBlocking { buildProxyStatus() }
+        sendJson(ex, 200, json.encodeToString(RemoteProxyActionResponse.serializer(), RemoteProxyActionResponse(true, resultMsg, status)))
+    }
+
     private fun handleAutomationRun(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendUnauthorized(ex)
@@ -681,6 +839,21 @@ class GatewayHttpServer(
     // ------------------------------------------------------------------
     // OpenAI 兼容入口
     // ------------------------------------------------------------------
+
+    /** GET /api/embedding-models：暴露上游已发现的嵌入模型（不出现在 /api/models 对话目录里）。 */
+    private fun handleEmbeddingModels(ex: HttpExchange) {
+        if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
+        if (!authorized(ex)) return sendJson(ex, 401, """{"error":{"message":"访问令牌无效或缺失","type":"authentication_error"}}""")
+        val models = runBlocking { controller.embedding.discoveredModels(controller.config) }
+        val body = buildJsonObject {
+            put("models", buildJsonArray { models.forEach { add(it) } })
+            putJsonArray("builtin") {
+                add("auto")
+                models.forEach { add(it) }
+            }
+        }.toString()
+        sendJson(ex, 200, body)
+    }
 
     /**
      * POST /v1/embeddings、/api/embeddings：
@@ -962,6 +1135,21 @@ class GatewayHttpServer(
                                             mime = "image/png",
                                             kind = "image",
                                             imageBase64 = b64,
+                                        )
+                                    )
+                                }
+                            }
+                            "input_audio" -> {
+                                val audioObj = part["input_audio"] as? JsonObject
+                                val data = audioObj?.str("data").orEmpty()
+                                if (data.isNotBlank()) {
+                                    val fmt = audioObj?.str("format").orEmpty().ifBlank { "wav" }.lowercase()
+                                    images.add(
+                                        ChatAttachment(
+                                            name = "audio-${images.size + 1}.$fmt",
+                                            mime = "audio/$fmt",
+                                            kind = "audio",
+                                            audioBase64 = data,
                                         )
                                     )
                                 }
@@ -2181,7 +2369,7 @@ class GatewayHttpServer(
     }
 
     companion object {
-        const val VERSION = "1.2.1"
+        const val VERSION = "1.3.0"
     }
 }
 
