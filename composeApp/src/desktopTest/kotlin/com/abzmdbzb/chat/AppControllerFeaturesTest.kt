@@ -20,6 +20,7 @@ class AppControllerFeaturesTest {
     fun conversationRenameArchiveAndAgentsLifecycle() = kotlinx.coroutines.runBlocking {
         val oldHome = System.getProperty("user.home")
         val tempHome = Files.createTempDirectory("abz-features-home").toFile()
+        val priorData = System.setProperty("abzmdbzb.dataDir", java.io.File(tempHome, ".abzmdbzb-chat").absolutePath)
         System.setProperty("user.home", tempHome.absolutePath)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
@@ -67,6 +68,7 @@ class AppControllerFeaturesTest {
             assertFalse(controller.deleteAgent(controller.agents().single().id))
         } finally {
             scope.cancel()
+            if (priorData == null) System.clearProperty("abzmdbzb.dataDir") else System.setProperty("abzmdbzb.dataDir", priorData)
             System.setProperty("user.home", oldHome)
             tempHome.deleteRecursively()
         }

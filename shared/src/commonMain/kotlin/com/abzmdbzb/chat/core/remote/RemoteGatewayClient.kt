@@ -132,15 +132,24 @@ class RemoteGatewayClient(
     // ------------------------------------------------------------------
 
     private fun capHistoryImagesForWire(messages: List<ChatMessage>): List<ChatMessage> {
-        // 网关请求体上限 8MiB；为历史图片预留总量上限（约 6M base64 字符 ≈ 4.5MB 二进制）。
-        // 优先保留最新用户消息的图片，超预算的旧图替换为文字说明，避免追问触发 HTTP 413。
+        // 网关请求体上限 8MiB；历史图片不再每轮重复上传：只保留最后一条用户消息（当前轮）的图片，
+        // 更早的图片替换为文字说明。既控制体积，也避免上游图片安全筛查异常时带历史图片的请求整体挂起。
         val budget = 6_000_000
         var remaining = budget
+        val lastUserIdx = messages.indexOfLast { it.role == com.abzmdbzb.chat.model.Role.USER }
         val out = arrayOfNulls<ChatMessage>(messages.size)
         for (i in messages.indices.reversed()) {
             val m = messages[i]
             if (m.attachments.none { it.imageBase64.isNotBlank() }) {
                 out[i] = m
+                continue
+            }
+            if (i < lastUserIdx) {
+                val kept = m.attachments.filter { it.imageBase64.isBlank() }
+                out[i] = m.copy(
+                    content = (m.content + "\n[较早的历史图片已省略，当前仅保留最新一条用户消息中的图片]").trim(),
+                    attachments = kept,
+                )
                 continue
             }
             val kept = mutableListOf<com.abzmdbzb.chat.model.ChatAttachment>()

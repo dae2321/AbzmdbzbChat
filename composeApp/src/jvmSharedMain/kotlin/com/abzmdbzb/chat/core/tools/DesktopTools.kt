@@ -23,7 +23,7 @@ import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 
 /** 桌面端 Agent 工具：工作目录文件读写、修改、终端命令、网页抓取、内置浏览器与电脑操控。 */
-actual fun platformToolDefs(workspaceDir: () -> String): List<ToolDef> = DesktopTools.build(workspaceDir)
+actual fun platformToolDefs(supplementSearch: () -> Boolean, workspaceDir: () -> String): List<ToolDef> = DesktopTools.build(supplementSearch, workspaceDir)
 
 internal actual suspend fun runToolInterruptibly(action: () -> Result<ToolOutput>): Result<ToolOutput> =
     kotlinx.coroutines.runInterruptible(kotlinx.coroutines.Dispatchers.IO, action)
@@ -31,7 +31,7 @@ internal actual suspend fun runToolInterruptibly(action: () -> Result<ToolOutput
 object DesktopTools {
     private const val MAX_TOOL_OUTPUT = 20_000
 
-    fun build(workspaceDir: () -> String): List<ToolDef> {
+    fun build(supplementSearch: () -> Boolean = { false }, workspaceDir: () -> String): List<ToolDef> {
         val terminalSession = PersistentTerminalSession()
         return listOf(
             listDir(workspaceDir),
@@ -40,7 +40,7 @@ object DesktopTools {
             replaceInFile(workspaceDir),
             runCommand(workspaceDir),
             terminalRun(workspaceDir, terminalSession),
-            webSearch(),
+            webSearch(supplementSearch),
             webFetch(),
             SkillTools.loadSkillDef(workspaceDir),
         ) + MediaTools.build(workspaceDir) + ArchiveTools.build(workspaceDir) + BrowserTools.defs() + ComputerTools.defs()
@@ -386,7 +386,7 @@ object DesktopTools {
         },
     )
 
-    private fun webSearch() = ToolDef(
+    private fun webSearch(supplementSearch: () -> Boolean) = ToolDef(
         name = "web_search",
         description = "联网搜索实时信息：返回标题、链接和摘要。遇到最新新闻、版本、价格、赛事、天气、文档更新等不确定或时效性信息时先调用本工具；可换关键词多次搜索，需要细节时再用 web_fetch 打开具体网页。",
         parameters = buildJsonObject {
@@ -407,7 +407,7 @@ object DesktopTools {
             val q = arg(args, "query")?.trim().orEmpty()
             if (q.isEmpty()) throw IllegalArgumentException("缺少参数 query")
             val max = (argInt(args, "max_results") ?: 5).coerceIn(1, 10)
-            val results = runBlocking { BingWebSearchClient(createHttpTransport()).search(q, max) }
+            val results = runBlocking { BingWebSearchClient(createHttpTransport()).search(q, max, supplementSearch()) }
             if (results.isEmpty()) {
                 "没有搜索到与「$q」相关的结果。请尝试更换更短、更具体的关键词，或直接用 web_fetch 打开已知网址。"
             } else {
@@ -479,7 +479,9 @@ object DesktopTools {
     )
 
     fun stripHtml(html: String): String {
-        var s = html.replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
+        val cleaned = html.replace(Regex("""(?is)<(nav|aside|footer|svg|template)\b[^>]*>.*?</\1\s*>"""), " ")
+        val main = Regex("""(?is)<main\b[^>]*>(.*?)</main\s*>""").find(cleaned)?.groupValues?.get(1)
+        var s = (main?.takeIf { it.isNotBlank() } ?: cleaned).replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
             .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
             .replace(Regex("(?is)<noscript[^>]*>.*?</noscript>"), " ")
             .replace(Regex("(?i)<br\\s*/?>"), "\n")

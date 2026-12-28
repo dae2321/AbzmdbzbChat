@@ -53,6 +53,7 @@ class AppControllerMediaTest {
     fun mediaGenerationFlowWithCatalogParametersResultsSavingAndRetry() = runBlocking {
         val oldHome = System.getProperty("user.home")
         val tempHome = Files.createTempDirectory("abz-media-controller-home").toFile()
+        val priorData = System.setProperty("abzmdbzb.dataDir", java.io.File(tempHome, ".abzmdbzb-chat").absolutePath)
         System.setProperty("user.home", tempHome.absolutePath)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
@@ -291,6 +292,7 @@ class AppControllerMediaTest {
         } finally {
             scope.cancel()
             mock.stop(0)
+            if (priorData == null) System.clearProperty("abzmdbzb.dataDir") else System.setProperty("abzmdbzb.dataDir", priorData)
             System.setProperty("user.home", oldHome)
             tempHome.deleteRecursively()
         }

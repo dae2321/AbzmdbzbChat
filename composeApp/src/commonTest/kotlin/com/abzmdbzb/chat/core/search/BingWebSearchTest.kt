@@ -100,4 +100,55 @@ class BingWebSearchTest {
         assertTrue(rssTransport.requestedUrl.startsWith("https://www.bing.com/search?format=rss"))
         assertEquals(2, rssResults.size)
     }
+
+    @Test
+    fun partialHtmlCombinesWithRssAndDeduplicatesAnchors() = runBlocking {
+        val transport = object : HttpTransport {
+            override fun stream(request: HttpRequest): Flow<String> = flowOf()
+            override suspend fun execute(request: HttpRequest) =
+                if ("format=rss" in request.url) HttpResult(200, sampleRss)
+                else HttpResult(200, sampleHtml.replace("https://www.deepseek.com/", "https://api-docs.deepseek.com/zh-cn/news/news260910/#more"))
+        }
+        val hits = BingWebSearchClient(transport).search("第二条结果", 3)
+        assertEquals(3, hits.size)
+        assertEquals("第二条结果", hits.first().title)
+    }
+
+    @Test
+    fun bingRedirectsExposeTheDestinationAndRejectInvalidTokens() {
+        val html = sampleHtml.replace("https://www.deepseek.com/", "https://www.bing.com/ck/a?!&amp;u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9kb2NzP3E9dGVzdA&amp;ntb=1")
+        assertEquals("https://example.org/docs?q=test", BingWebSearchClient.parseBingHtml(html).last().url)
+        assertEquals(1, BingWebSearchClient.parseBingHtml(html.replace("u=a1", "u=broken")).size)
+    }
+
+    @Test
+    fun supplementalSearchIsOptInDeduplicatedAndSurvivesBingFailures() = runBlocking {
+        val fixture = """
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2F%25E6%2596%2587">参考 <b>资料</b></a>
+            <a class="result__snippet">测试 &amp; 示例</a>
+            <a class="result__a" href="https://example.org/%E6%96%87?utm_source=test">重复</a>
+            <a class="result__a" href="/l/?uddg=javascript%3Aalert">不支持</a>
+        """
+        val transport = object : HttpTransport {
+            var extra = 0
+            var fail = false
+            override fun stream(request: HttpRequest): Flow<String> = flowOf()
+            override suspend fun execute(request: HttpRequest): HttpResult {
+                if (request.url.startsWith("https://html.duckduckgo.com/html/?q=")) {
+                    extra++
+                    return HttpResult(200, fixture)
+                }
+                return if (fail) HttpResult(503, "unavailable") else HttpResult(200, sampleHtml)
+            }
+        }
+        val client = BingWebSearchClient(transport)
+        client.search("示例", 2)
+        assertEquals(0, transport.extra)
+        val merged = client.search("示例", 2, supplement = true)
+        assertEquals(1, transport.extra)
+        assertEquals("https://example.org/%E6%96%87", merged[1].url)
+        assertEquals("测试 & 示例", merged[1].snippet)
+        transport.fail = true
+        assertEquals(merged[1], client.search("示例", 5, supplement = true).single())
+    }
 }

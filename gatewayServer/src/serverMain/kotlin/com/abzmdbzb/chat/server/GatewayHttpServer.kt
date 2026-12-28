@@ -1263,6 +1263,9 @@ class GatewayHttpServer(
         put("prompt_tokens", usage.promptTokens)
         put("completion_tokens", usage.completionTokens)
         put("total_tokens", usage.totalTokens)
+        if (usage.cachedTokens > 0) {
+            putJsonObject("prompt_tokens_details") { put("cached_tokens", usage.cachedTokens) }
+        }
     }
 
     private fun openAiToolCalls(toolCalls: List<ToolCallItem>): JsonArray = buildJsonArray {

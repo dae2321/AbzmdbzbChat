@@ -19,7 +19,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.firstOrNull
+import com.abzmdbzb.chat.core.engine.AttemptRoute
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -28,7 +29,44 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
+
+internal fun probeOutput(line: String): Boolean = runCatching {
+    val obj = Json.parseToJsonElement(line.trim().removePrefix("data:").trim()).jsonObject
+    "error" !in obj && obj["choices"]!!.jsonArray.any { choice ->
+        val msg = (choice.jsonObject["delta"] ?: choice.jsonObject["message"])!!.jsonObject
+        listOf("content", "reasoning_content", "reasoning").any {
+            (msg[it] as? JsonPrimitive)?.contentOrNull?.isNotBlank() == true
+        } || msg["tool_calls"]?.jsonArray?.any { call ->
+            val fn = call.jsonObject["function"]!!.jsonObject
+            listOf("name", "arguments").any { !fn[it]?.jsonPrimitive?.contentOrNull.isNullOrBlank() }
+        } == true
+    }
+}.getOrDefault(false)
+
+internal class NodeRank {
+    private val samples = LinkedHashMap<Pair<String, String>, Pair<Long, Long>>()
+    private val busy = mutableMapOf<String, Int>()
+    fun begin(node: String) { busy[node] = (busy[node] ?: 0) + 1 }
+    fun end(node: String) {
+        val left = busy.getValue(node) - 1
+        if (left == 0) busy.remove(node) else busy[node] = left
+    }
+    private fun recent(model: String, node: String, now: Long) =
+        samples[model to node]?.takeIf { now - it.second in 0L..1800000L }?.first
+
+    fun sample(model: String, node: String, ms: Long, now: Long) {
+        val old = recent(model, node, now) ?: ms
+        samples.remove(model to node)
+        samples[model to node] = (old + ms * 2) / 3 to now
+        if (samples.size > 1024) samples.remove(samples.keys.first())
+    }
+
+    fun pick(model: String, options: Map<String, Long>, now: Long) =
+        options.minByOrNull { (node, baseline) ->
+            (recent(model, node, now) ?: baseline) * (1.0 + (busy[node] ?: 0) * 0.35)
+        }?.key
+}
 
 @Serializable
 data class ModelRouteAssignment(
@@ -88,8 +126,29 @@ class ModelProxyOptimizer(
     private val transports = HashMap<String, HttpTransport>()
     private val directTransport: HttpTransport by lazy { transportFactory("") }
     private val lastFailureOptimizeAt = HashMap<String, Long>()
+    /** 模型维度节点失败冷却：key = "model|node"，冷却期内不再被选为最优节点。 */
+    private val failedNodeUntil = HashMap<String, Long>()
     private val dirtyModels = LinkedHashSet<String>()
     private var cycleCounter = 0
+
+    private fun nodeFailKey(modelId: String, nodeName: String): String = "$modelId|$nodeName"
+
+    private fun markNodeFailed(modelId: String, nodeName: String, now: Long) {
+        synchronized(lock) {
+            failedNodeUntil[nodeFailKey(modelId, nodeName)] = now + NODE_FAILURE_COOLDOWN_MS
+            // 顺手清理过期条目，避免长期运行无限增长
+            if (failedNodeUntil.size > 512) {
+                val it = failedNodeUntil.entries.iterator()
+                while (it.hasNext()) if (it.next().value <= now) it.remove()
+            }
+        }
+    }
+
+    private fun isNodeFailed(modelId: String, nodeName: String, now: Long = nowMillis()): Boolean =
+        synchronized(lock) {
+            val until = failedNodeUntil[nodeFailKey(modelId, nodeName)]
+            until != null && until > now
+        }
 
     @Volatile var runningTask: String? = null
         private set
@@ -110,6 +169,7 @@ class ModelProxyOptimizer(
             val saved = json.decodeFromString(ModelProxyRoutesFile.serializer(), t)
             synchronized(lock) {
                 assignments.putAll(saved.assignments)
+                lastOptimizeAt = (assignments.values.maxOfOrNull { it.updatedAt } ?: 0L).coerceAtMost(nowMillis())
                 modelSlots.putAll(saved.modelSlots)
                 for ((m, s) in modelSlots) slotOwners[s] = m
                 saved.goodNodes.forEach { (k, v) -> goodNodes[k] = v.toMutableList() }
@@ -187,6 +247,69 @@ class ModelProxyOptimizer(
     fun stop() {
         scope.cancel()
         runCatching { proxyManager.stop() }
+    }
+
+    private val rank = NodeRank()
+    private val leased = mutableSetOf<Int>()
+    private val probeQueue = ArrayBlockingQueue<Int>(MihomoProxyManager.PROBE_SLOTS).apply {
+        repeat(MihomoProxyManager.PROBE_SLOTS) { offer(it) }
+    }
+
+    internal suspend fun routeForAttempt(provider: ProviderConfig, model: String): AttemptRoute? {
+        val settings = proxyManager.currentSettings()
+        if (!settings.enabled || settings.policyMode != "per_model" || !proxyManager.isRunning ||
+            LegacyBridge.officialChannel(provider) != "nvidia" ||
+            settings.modelOverrides[model] in setOf("node", "direct")) return null
+        val skipped = mutableSetOf<String>()
+        while (true) {
+            val (node, slot) = synchronized(lock) {
+                val a = assignments[model]
+                val options = linkedMapOf<String, Long>()
+                val base = a?.latencyMs?.takeIf { it > 0 } ?: 4000L
+                if (a?.healthy == true) options[a.nodeName] = base
+                goodNodes[model].orEmpty().forEachIndexed { i, name ->
+                    options.putIfAbsent(name, base + 500L * (i + 1))
+                }
+                val now = nowMillis()
+                options.keys.removeAll { it in skipped || isNodeFailed(model, it, now) }
+                if (options.isEmpty()) {
+                    goodNodes.values.flatten().groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
+                        .filter { it.value >= 2 && it.key !in skipped && !isNodeFailed(model, it.key, now) }
+                        .take(5).forEach { options[it.key] = 6000L }
+                }
+                val name = rank.pick(model, options, now) ?: return null
+                val index = if (name == "DIRECT") -1 else
+                    (MihomoProxyManager.MODEL_SLOTS - 1 downTo 0).firstOrNull { it !in slotOwners && it !in leased }
+                        ?: return null
+                if (index >= 0) leased.add(index)
+                rank.begin(name)
+                name to index
+            }
+            fun release(ms: Long?, failed: Boolean) {
+                synchronized(lock) {
+                    leased.remove(slot)
+                    rank.end(node)
+                    if (failed) markNodeFailed(model, node, nowMillis())
+                    else if (ms != null) rank.sample(model, node, ms, nowMillis())
+                }
+            }
+            var handedOff = false
+            try {
+                val transport = if (slot < 0) directTransport else {
+                    val url = proxyManager.proxyUrlForSlot(slot)
+                    if (url == null || !proxyManager.setGroupNode(MihomoProxyManager.modelSlotGroup(slot), node)) {
+                        skipped.add(node)
+                        continue
+                    }
+                    transportFactory(url)
+                }
+                val route = AttemptRoute(transport, ::release)
+                handedOff = true
+                return route
+            } finally {
+                if (!handedOff) release(null, false)
+            }
+        }
     }
 
     fun transportForModel(provider: ProviderConfig, model: String): HttpTransport? {
@@ -357,7 +480,8 @@ class ModelProxyOptimizer(
             return "$modelId：直连未通过且内核未运行"
         }
 
-        val nodeNames = nodes.map { it.name }
+        val usableNodes = nodes.filterNot { isNodeFailed(modelId, it.name) }.ifEmpty { nodes }
+        val nodeNames = usableNodes.map { it.name }
         val candidates = pickCoarseCandidates(modelId, nodeNames, cycle)
         val coarse = kotlinx.coroutines.coroutineScope {
             val sem = Semaphore(8)
@@ -388,6 +512,7 @@ class ModelProxyOptimizer(
         // 更新该模型的历史好节点记录
         if (working.isNotEmpty()) {
             synchronized(lock) {
+                working.forEach { rank.sample(modelId, it.nodeName, it.ttfbMs, nowMillis()) }
                 val list = goodNodes.getOrPut(modelId) { mutableListOf() }
                 for (w in working.sortedBy { it.ttfbMs }.map { it.nodeName }.reversed()) {
                     list.remove(w)
@@ -468,8 +593,7 @@ class ModelProxyOptimizer(
         candidates: List<String>,
         timeoutMs: Long,
     ): List<ModelNodeTestOutcome> = withContext(Dispatchers.IO) {
-        val queue = ArrayBlockingQueue<Int>(MihomoProxyManager.PROBE_SLOTS)
-        for (i in 0 until MihomoProxyManager.PROBE_SLOTS) queue.offer(i)
+        val queue = probeQueue
         kotlinx.coroutines.coroutineScope {
             candidates.map { node ->
                 async {
@@ -520,17 +644,10 @@ class ModelProxyOptimizer(
             )
             try {
                 // 流式读取首个有效 SSE 数据块，测真实首 token/首段延迟
-                var received = false
-                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                    transport.stream(req).collect { line ->
-                        if (!received && line.startsWith("data:") && line.length > 14) {
-                            if (line.contains("\"choices\"")) received = true
-                        } else if (!received && !line.startsWith(":") && line.trimStart().startsWith("{")) {
-                            received = true
-                        }
-                    }
+                val received = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                    transport.stream(req).firstOrNull { probeOutput(it) }
                 }
-                if (received) return ModelNodeTestOutcome("", true, nowMillis() - t0)
+                if (received != null) return ModelNodeTestOutcome("", true, nowMillis() - t0)
                 lastMsg = "无首段输出或超时"
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!currentCoroutineContext().isActive) throw e
@@ -586,7 +703,7 @@ class ModelProxyOptimizer(
             if (existing != null && existing in 0 until MihomoProxyManager.MODEL_SLOTS) {
                 existing
             } else {
-                var free = (0 until MihomoProxyManager.MODEL_SLOTS).firstOrNull { it !in slotOwners } ?: 0
+                var free = (0 until MihomoProxyManager.MODEL_SLOTS).firstOrNull { it !in slotOwners && it !in leased } ?: error("没有空闲节点槽位")
                 modelSlots[modelId] = free
                 slotOwners[free] = modelId
                 free
@@ -724,16 +841,42 @@ class ModelProxyOptimizer(
     }
 
     fun notifyModelFailure(modelId: String, errorText: String, statusCode: Int) {
+        scope.launch { runCatching { handleModelFailure(modelId, errorText, statusCode) } }
+    }
+
+    /**
+     * 真实请求失败（首段超时 / 网络错误 / 5xx）时的即时换路：
+     * 1. 把当前节点加入该模型维度的冷却名单（5 分钟）；
+     * 2. 若有其它历史可用节点，立即切到下一个节点（递增 slot 代际），本次请求的后续重试马上走新节点；
+     * 3. 同时后台重新择优验证（冷却期节点不会再被选中）。
+     */
+    suspend fun handleModelFailure(modelId: String, errorText: String, statusCode: Int) {
         val s = proxyManager.currentSettings()
         if (!s.enabled || !started) return
         val p = modelProvider(modelId) ?: return
         val ch = LegacyBridge.officialChannel(p) ?: return
+        if (ch != "nvidia" && ch != "amd") return
+        if (s.modelOverrides[modelId] in setOf("node", "direct") || (ch == "nvidia" && s.policyMode == "per_model" && proxyManager.isRunning)) return
         val lower = errorText.lowercase()
         val isNetFail = statusCode == 0 || statusCode in 500..599 ||
             listOf("超时", "timeout", "timed out", "network", "连接", "connection", "ssl").any { lower.contains(it) }
         if (!isNetFail) return
-        if (ch != "nvidia" && ch != "amd") return
         val now = nowMillis()
+        val current = synchronized(lock) { assignments[modelId] }
+        if (current != null && !current.isDirect && current.slot >= 0 &&
+            current.nodeName.isNotBlank() && current.nodeName != "DIRECT"
+        ) {
+            markNodeFailed(modelId, current.nodeName, now)
+            val next = synchronized(lock) {
+                goodNodes[modelId].orEmpty().firstOrNull { it != current.nodeName && !isNodeFailed(modelId, it, now) }
+            }
+            if (next != null) {
+                bindModelToNode(modelId, next, -1L, "节点 ${current.nodeName} 请求失败/超时，已自动切换")
+                synchronized(lock) { lastFailureOptimizeAt[modelId] = now }
+                scope.launch { runCatching { optimizeSingleModel(modelId, force = false) } }
+                return
+            }
+        }
         val runNow = synchronized(lock) {
             val last = lastFailureOptimizeAt[modelId] ?: 0L
             if (now - last < 180_000L) {
@@ -756,5 +899,10 @@ class ModelProxyOptimizer(
         val results = testNodesOnModel(p, modelId, listOf(nodeName), proxyManager.currentSettings().modelTestTimeoutMs)
         val r = results.firstOrNull() ?: ModelNodeTestOutcome(nodeName, false, -1)
         return r.copy(nodeName = nodeName)
+    }
+
+    companion object {
+        /** 某节点在真实请求中失败后，该模型在此时长内不再选择该节点。 */
+        private const val NODE_FAILURE_COOLDOWN_MS = 300_000L
     }
 }

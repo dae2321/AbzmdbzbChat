@@ -1,6 +1,8 @@
 package com.abzmdbzb.chat.core.agent
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 
 /**
  * Agent 循环护栏：识别「没有产生任何有效进展」的重复调用。
@@ -58,10 +60,12 @@ class AgentLoopGuard(private val maxCallsWithoutProgress: Int = 3) {
     companion object {
         /** 归一化调用签名：对象键按字典序排序，避免模型调换参数顺序绕过检测。 */
         fun signature(name: String, args: JsonObject): String {
-            val normalized = args.entries
-                .sortedBy { it.key }
-                .joinToString(",") { "${it.key}=${it.value}" }
-            return "$name|$normalized"
+            fun canonical(value: JsonElement): JsonElement = when (value) {
+                is JsonObject -> JsonObject(value.entries.sortedBy { it.key }.associate { it.key to canonical(it.value) })
+                is JsonArray -> JsonArray(value.map(::canonical))
+                else -> value
+            }
+            return "$name|${canonical(args)}"
         }
     }
 }

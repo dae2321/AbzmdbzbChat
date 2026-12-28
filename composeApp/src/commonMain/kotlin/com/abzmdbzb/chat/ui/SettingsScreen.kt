@@ -149,8 +149,9 @@ fun SettingsScreen(controller: AppController) {
                     )
                 }
             }
+            val mobileScroll = rememberScrollState()
             Column(
-                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(mobileScroll).touchDragScroll(mobileScroll)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
             ) { SettingsTabContent(controller, active) }
         }
@@ -204,7 +205,8 @@ fun SettingsScreen(controller: AppController) {
                     if (it.type != KeyEventType.KeyDown || it.key != Key.Enter || filtered.isEmpty()) false
                     else { controller.settingsTab = filtered.first().id; true }
                 })
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 5.dp)) {
+                val navScroll = rememberScrollState()
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(navScroll).touchDragScroll(navScroll).padding(vertical = 5.dp)) {
                     if (filtered.isEmpty()) {
                         Text("没有匹配的设置", Modifier.padding(12.dp), fontSize = 12.sp, color = colors.onSurfaceVariant)
                     }
@@ -255,7 +257,7 @@ fun SettingsScreen(controller: AppController) {
                 StudioDivider()
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                     key(active) {
-                        Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().verticalScroll(scroll)
+                        Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().verticalScroll(scroll).touchDragScroll(scroll)
                             .padding(horizontal = if (compact) 26.dp else 46.dp, vertical = 31.dp)) {
                             SettingsTabContent(controller, active)
                         }
@@ -563,12 +565,18 @@ private fun GeneralSettingsTab(controller: AppController) {
 
     ClientUpdateCard(controller)
 
-    SettingsCard("联网搜索", "使用免费 Bing 搜索，结果会作为上下文交给当前模型，不需要额外 API Key") {
+    SettingsCard("联网搜索", "默认使用 Bing，搜索结果会作为参考资料交给当前模型") {
         StudioToggleRow(
             title = "开启联网搜索",
             subtitle = "开启后每次对话都会先检索实时信息，并尽量附上来源链接",
             checked = settings.webSearchEnabled,
             onCheckedChange = { controller.updateSettings(settings.copy(webSearchEnabled = it)) },
+        )
+        StudioToggleRow(
+            title = "DuckDuckGo 补充搜索",
+            subtitle = "开启后，联网搜索和智能体搜索工具会同时向 Bing 和 DuckDuckGo 发送搜索词",
+            checked = settings.duckDuckGoEnabled,
+            onCheckedChange = { controller.updateSettings(settings.copy(duckDuckGoEnabled = it)) },
         )
     }
 
@@ -1053,6 +1061,8 @@ private fun IndexModelSettingsCard(controller: AppController) {
         // 旧网关未提供 /api/embedding-models 时仍列出上游目录已知的内置嵌入模型
         if (controller.embeddingModels.isEmpty()) {
             addAll(listOf(
+                "amd/Qwen3-Embedding-8B",
+                "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
                 "nvidia/nemotron-3.5-embed-1b",
                 "nvidia/nemotron-3.5-embed-8b",
                 "nvidia/embed-qa-4",
@@ -1131,7 +1141,7 @@ private fun IndexModelSettingsCard(controller: AppController) {
                 StudioButton("添加第三方索引模型", compact = true, onClick = { editor = EmbeddingProviderConfig() })
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    if (controller.embeddingModels.isEmpty()) "网关未发布嵌入目录时显示上游已知候选"
+                    if (controller.embeddingModels.isEmpty()) "当前仅显示上游候选，网关可用性尚未验证"
                     else "已发现 ${controller.embeddingModels.size} 个网关内置嵌入模型",
                     fontSize = 11.sp, color = colors.onSurfaceVariant,
                 )

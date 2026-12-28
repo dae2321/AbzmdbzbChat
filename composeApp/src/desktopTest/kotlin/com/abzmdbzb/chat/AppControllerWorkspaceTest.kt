@@ -16,6 +16,7 @@ class AppControllerWorkspaceTest {
     fun workspaceLifecycleKeepsConversationsAndAgentDirInSync() = runBlocking {
         val oldHome = System.getProperty("user.home")
         val tempHome = Files.createTempDirectory("abz-ws-home").toFile()
+        val priorData = System.setProperty("abzmdbzb.dataDir", java.io.File(tempHome, ".abzmdbzb-chat").absolutePath)
         System.setProperty("user.home", tempHome.absolutePath)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
@@ -100,6 +101,7 @@ class AppControllerWorkspaceTest {
             assertTrue(!controller.deleteWorkspace("default"))
         } finally {
             scope.cancel()
+            if (priorData == null) System.clearProperty("abzmdbzb.dataDir") else System.setProperty("abzmdbzb.dataDir", priorData)
             System.setProperty("user.home", oldHome)
             tempHome.deleteRecursively()
         }

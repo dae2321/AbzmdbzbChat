@@ -6,7 +6,9 @@ import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.BuiltinTools
+import com.abzmdbzb.chat.core.tools.MediaGenerationHost
 import com.abzmdbzb.chat.core.tools.ToolRegistry
+import com.abzmdbzb.chat.core.tools.platformMediaToolDefs
 import com.abzmdbzb.chat.core.tools.platformToolDefs
 
 // ---------------------------------------------------------------------------
@@ -18,7 +20,11 @@ class StorageService(
     val conversationStore: ConversationStore,
 )
 
-fun builtinCorePlugins(includeTools: Boolean = true): List<Plugin> {
+fun builtinCorePlugins(
+    includeTools: Boolean = true,
+    supplementSearch: () -> Boolean = { false },
+    mediaGenerationHost: MediaGenerationHost? = null,
+): List<Plugin> {
     val plugins = ArrayList<Plugin>()
     plugins += FunctionPlugin(
         name = "core.storage",
@@ -44,7 +50,8 @@ fun builtinCorePlugins(includeTools: Boolean = true): List<Plugin> {
         inject = listOf("tools"),
     ) { ctx, _ ->
         val registry = ctx.require<ToolRegistry>("tools")
-        val tools = BuiltinTools.all + platformToolDefs { AgentWorkspace.effectiveRoot }
+        val tools = BuiltinTools.all + platformToolDefs(supplementSearch) { AgentWorkspace.effectiveRoot } +
+            (mediaGenerationHost?.let { platformMediaToolDefs(it) }.orEmpty())
         for (tool in tools) {
             val dispose = registry.register(tool)
             ctx.onDispose("tool:${tool.name}") { dispose() }

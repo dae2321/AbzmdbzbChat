@@ -242,6 +242,46 @@ class TranslatorTest {
         assertEquals(3, ollama.usage?.totalTokens)
     }
 
+    @Test
+    fun usageParsesCachedTokensAcrossProtocols() {
+        val openAi = ProtocolTranslator.parseStreamLine(
+            ProtocolType.OPENAI,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"total_tokens\":1020,\"prompt_tokens_details\":{\"cached_tokens\":980}}}",
+            StreamParseState(),
+        ).single().usage
+        assertEquals(1000, openAi?.promptTokens)
+        assertEquals(980, openAi?.cachedTokens)
+
+        val deepseek = ProtocolTranslator.parseNonStreamResponse(
+            ProtocolType.OPENAI,
+            "{\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":5,\"total_tokens\":505,\"prompt_cache_hit_tokens\":400}}",
+        ).usage
+        assertEquals(500, deepseek?.promptTokens)
+        assertEquals(400, deepseek?.cachedTokens)
+
+        val anthropicState = StreamParseState()
+        ProtocolTranslator.parseStreamLine(
+            ProtocolType.ANTHROPIC,
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":900,\"cache_creation_input_tokens\":50}}}",
+            anthropicState,
+        )
+        val anthropic = ProtocolTranslator.parseStreamLine(
+            ProtocolType.ANTHROPIC,
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}",
+            anthropicState,
+        ).single().usage
+        assertEquals(1000, anthropic?.promptTokens)
+        assertEquals(10, anthropic?.completionTokens)
+        assertEquals(900, anthropic?.cachedTokens)
+
+        val gemini = ProtocolTranslator.parseNonStreamResponse(
+            ProtocolType.GEMINI,
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"g\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":800,\"candidatesTokenCount\":20,\"totalTokenCount\":820,\"cachedContentTokenCount\":600}}",
+        ).usage
+        assertEquals(800, gemini?.promptTokens)
+        assertEquals(600, gemini?.cachedTokens)
+    }
+
     // ------------------------------------------------------------------
     // 模型列表 / 错误
     // ------------------------------------------------------------------

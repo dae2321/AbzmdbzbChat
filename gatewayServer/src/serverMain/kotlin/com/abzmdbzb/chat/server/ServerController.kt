@@ -176,9 +176,10 @@ class ServerController(
 
     init {
         // 引擎失败回调 → 能力自学习（仅在服务端装配）
+        engine.routeForAttempt = proxyOptimizer::routeForAttempt
         engine.onAttemptFailure = { model, errorText, statusCode ->
             automation.onUpstreamError(model, errorText, statusCode)
-            proxyOptimizer.notifyModelFailure(model, errorText, statusCode)
+            proxyOptimizer.handleModelFailure(model, errorText, statusCode)
         }
         // 引擎成功回调 → 对应能力拒绝计数清零 + 撤销自学习限制
         engine.onAttemptSuccess = { model, usedKinds ->
@@ -551,6 +552,8 @@ class ServerController(
         return availableModels().filter { it.first != AUTO_MODEL_ID }
             .map { (id, provider) ->
                 val rec = automation.modelRecord(id)
+                val omni = id == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+                val compatible = config.providers.firstOrNull { it.id == rec?.providerId }?.protocol == ProtocolType.OPENAI
                 RemoteModelInfo(
                     id = id,
                     provider = provider,
@@ -560,6 +563,8 @@ class ServerController(
                     reasoning = rec?.reasoningSpec,
                     tools = rec?.capability("tools", now),
                     vision = rec?.capability("vision", now),
+                    nativeVideo = compatible && (rec?.capability("video", now) ?: omni),
+                    nativeAudio = compatible && (rec?.capability("audio", now) ?: omni),
                     aliases = rec?.aliases.orEmpty(),
                 )
             }
@@ -579,7 +584,7 @@ class ServerController(
             listOf(RemoteModelInfo(AUTO_MODEL_ID, "Auto 智能路由", tools = support { it.tools }, vision = support { it.vision })) + remote
         } else remote
         val default = canonicalModel(config.defaultModel).takeIf { id -> models.any { it.id == id } } ?: models.firstOrNull()?.id.orEmpty()
-        return RemoteModelsResponse(models, default, serviceDefaults = true)
+        return RemoteModelsResponse(models, default, serviceDefaults = true, readOnlyEmbeddingCatalog = true)
     }
 
     /** 当前可用模型的上游别名表：规范模型 ID -> 别名列表。 */

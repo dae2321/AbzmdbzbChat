@@ -85,6 +85,10 @@ import com.abzmdbzb.chat.core.store.fileExists
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
+import com.abzmdbzb.chat.core.tools.MediaGenerationDefaults
+import com.abzmdbzb.chat.core.tools.MediaGenerationHost
+import com.abzmdbzb.chat.core.tools.MediaImageToolRequest
+import com.abzmdbzb.chat.core.tools.MediaVideoToolRequest
 import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.previewFileChange
 import com.abzmdbzb.chat.core.tools.restoreFileChange
@@ -167,6 +171,8 @@ data class ActiveToolRun(
     val toolName: String,
     val args: String,
     val startedAt: Long,
+    val status: String = "",
+    val progress: Int? = null,
 )
 
 data class QueueTarget(
@@ -237,7 +243,13 @@ private const val MEMORY_RECALL_MIN_SCORE = 0.42f
 class AppController internal constructor(private val scope: CoroutineScope, val workspaceMode: Boolean) {
     constructor(scope: CoroutineScope) : this(scope, isDesktopPlatform)
 
-    val pluginManager = PluginManager(builtinCorePlugins(includeTools = workspaceMode) + builtinUiPlugins())
+    val pluginManager = PluginManager(
+        builtinCorePlugins(
+            includeTools = workspaceMode,
+            supplementSearch = { config.settings.duckDuckGoEnabled },
+            mediaGenerationHost = if (workspaceMode) ControllerMediaGenerationHost() else null,
+        ) + builtinUiPlugins()
+    )
 
     private val fallbackConfigStore by lazy { ConfigStore() }
     private val fallbackConversationStore by lazy { ConversationStore() }
@@ -320,6 +332,7 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
         private set
     var gatewayRefreshing by mutableStateOf(false)
         private set
+    private var embeddingCatalogJob: Job? = null
     private var gatewayRefreshJob: Job? = null
 
     var autoRouteInfo by mutableStateOf<RemoteAutoRouteInfo?>(null)
@@ -343,8 +356,8 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     internal var generationStatus by mutableStateOf("")
         private set
     /** 最近一次模型请求的上下文构成（用于桌面端上下文用量面板）。 */
-    var contextUsage by mutableStateOf<ContextUsageSnapshot?>(null)
-        private set
+    private val usageByConversation = androidx.compose.runtime.mutableStateMapOf<String, ContextUsageSnapshot>()
+    val contextUsage: ContextUsageSnapshot? get() = usageByConversation[store.activeId]
     internal var stopping by mutableStateOf(false)
         private set
     private val streamProgress = StreamProgress { phase ->
@@ -386,6 +399,22 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
 
     fun queuedMessagesFor(conversationId: String): List<QueuedOutgoingMessage> =
         queuedMessages.filter { it.conversationId == conversationId }
+
+    fun pauseQueue() {
+        if (queuedMessages.isNotEmpty()) queuePaused = true
+    }
+
+    fun editQueuedMessage(id: String, text: String) {
+        queuedMessages = queuedMessages.map {
+            if (it.id == id && text.isNotBlank()) it.copy(text = text) else it
+        }
+    }
+
+    fun prioritizeQueuedMessage(id: String) {
+        val item = queuedMessages.firstOrNull { it.id == id } ?: return
+        val first = queuedMessages.indexOfFirst { it.conversationId == item.conversationId }
+        queuedMessages = queuedMessages.toMutableList().apply { remove(item); add(first, item) }
+    }
 
     fun removeQueuedMessage(id: String) {
         queuedMessages = queuedMessages.filterNot { it.id == id }
@@ -468,7 +497,7 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
             })
             if (recovered != loaded) conversationStore.save(recovered)
             else if (loaded.conversations.any { c -> c.messages.any { m ->
-                m.media.any { it.base64.length > com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS } || m.attachments.any { it.imageBase64.length > com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS }
+                m.media.any { it.base64.length > com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS } || m.attachments.any { maxOf(it.imageBase64.length, it.videoBase64.length, it.audioBase64.length) >= com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS }
             } }) {
                 // 首次加载到旧版内嵌大图的会话：立即做一次外置迁移落盘（内存本轮保持原引用兼容调用方，重启后即变轻）
                 conversationStore.save(recovered)
@@ -504,6 +533,13 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
             selectedModel = catalog.selection(newConfig)
             applyMediaCatalog(RemoteMediaModelsResponse())
             refreshGateway()
+        }
+        if (indexScope(oldSettings) != indexScope()) {
+            memoryIndexJob?.cancel()
+            memoryIndexJob = null
+            pendingMemoryIndexConvIds.clear()
+            initialMemoryScanStarted = false
+            maybeIndexRecentConversations()
         }
         if (oldSettings.semanticMemoryEnabled != newConfig.settings.semanticMemoryEnabled) {
             if (newConfig.settings.semanticMemoryEnabled) maybeIndexRecentConversations()
@@ -1060,6 +1096,7 @@ fun archivedConversations(): List<Conversation> =
 
     /** 远程网关健康检查 + 拉取模型列表；网络请求在后台线程执行，不阻塞界面。 */
     fun refreshGateway() {
+        embeddingCatalogJob?.cancel()
         gatewayRefreshJob?.cancel()
         mediaRefreshJob?.cancel()
         val settings = config.settings
@@ -1070,16 +1107,20 @@ fun archivedConversations(): List<Conversation> =
         gatewayError = null
         gatewayRefreshJob = scope.launch {
             try {
-                val (health, models, embeddings) = coroutineScope {
+                val (health, models) = coroutineScope {
                     val catalogRequest = async { remoteGateway.listModels(url, token) }
-                    val embeddingRequest = async { remoteGateway.fetchEmbeddingModels(url, token).getOrDefault(emptyList()) }
                     val status = remoteGateway.health(url, token).getOrThrow()
                     check(status.ok) { status.error ?: "服务端健康检查失败" }
-                    Triple(status, catalogRequest.await().getOrThrow(), embeddingRequest.await())
+                    status to catalogRequest.await().getOrThrow()
                 }
                 if (url != config.settings.gatewayUrl || token != config.settings.gatewayToken) return@launch
                 catalog = ClientModelCatalog(models)
-                embeddingModels = embeddings
+                embeddingModels = emptyList()
+                if (models.readOnlyEmbeddingCatalog) embeddingCatalogJob = scope.launch {
+                    val ids = remoteGateway.fetchEmbeddingModels(url, token).getOrDefault(emptyList())
+                    if (kotlin.coroutines.coroutineContext[Job]?.isActive == true &&
+                        url == config.settings.gatewayUrl && token == config.settings.gatewayToken) embeddingModels = ids
+                }
                 selectedModel = catalog.selection(config)
                 gatewayHealth = health
                 gatewayError = null
@@ -1204,6 +1245,80 @@ fun archivedConversations(): List<Conversation> =
         }.onFailure { notice = it.message ?: "无法保存对话分支" }
     }
 
+    /** 移除指定用户提问及其之后的全部消息与对应运行记录；返回被移除的提问。 */
+    private fun truncateFromMessage(convId: String, msgId: String): ChatMessage? {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return null
+        val index = conv.messages.indexOfFirst { it.id == msgId && it.role == Role.USER && !it.guidance }
+        if (index < 0) return null
+        val removed = conv.messages[index]
+        val kept = conv.messages.take(index)
+        val keptIds = kept.map { it.id }.toSet()
+        val updated = conv.copy(
+            messages = kept,
+            runs = conv.runs.filter { it.goalId in keptIds },
+            updatedAt = nowMillis(),
+        )
+        store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+        conversationStore.save(store)
+        return removed
+    }
+
+    /** 回退到指定用户提问之前：删除该提问及之后的消息，由界面把原文放回输入框。 */
+    fun rewindUserMessage(convId: String, msgId: String): Boolean {
+        if (generatingConversationId == convId) {
+            notice = "正在生成，请先停止后再回退"
+            return false
+        }
+        val removed = truncateFromMessage(convId, msgId) ?: return false
+        notice = "已回退到「${removed.content.replace("\n", " ").take(24)}」之前"
+        return true
+    }
+
+    /** 编辑已发送的用户提问并从该处重新发送：删除该提问及之后的消息，再以新文本发起新一轮。 */
+    fun editUserMessage(convId: String, msgId: String, newText: String): SendResult {
+        if (generatingConversationId == convId) {
+            notice = "正在生成，请先停止后再编辑"
+            return SendResult.REJECTED
+        }
+        val text = newText.trim()
+        if (text.isEmpty()) {
+            notice = "消息内容不能为空"
+            return SendResult.REJECTED
+        }
+        val previous = store
+        if (truncateFromMessage(convId, msgId) == null) return SendResult.REJECTED
+        val result = startMessage(text, targetConversationId = convId)
+        if (result == SendResult.REJECTED) {
+            store = previous
+            conversationStore.save(store)
+        }
+        return result
+    }
+
+    /** 删除指定用户提问及其同一轮的后续助手/工具消息，保留更早的对话。 */
+    fun deleteUserMessage(convId: String, msgId: String): Boolean {
+        if (generatingConversationId == convId) {
+            notice = "正在生成，请先停止后再删除"
+            return false
+        }
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return false
+        val index = conv.messages.indexOfFirst { it.id == msgId && it.role == Role.USER && !it.guidance }
+        if (index < 0) return false
+        var end = index + 1
+        while (end < conv.messages.size && conv.messages[end].role != Role.USER) end++
+        val kept = conv.messages.take(index) + conv.messages.drop(end)
+        val keptIds = kept.map { it.id }.toSet()
+        val updated = conv.copy(
+            messages = kept,
+            runs = conv.runs.filter { it.goalId in keptIds },
+            updatedAt = nowMillis(),
+        )
+        store = store.copy(conversations = store.conversations.map { if (it.id == convId) updated else it })
+        conversationStore.save(store)
+        notice = "已删除该条提问及本轮回复"
+        return true
+    }
+
     fun newConversation(workspaceId: String = activeWorkspaceId()) {
         notice = null
         val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
@@ -1293,11 +1408,24 @@ fun archivedConversations(): List<Conversation> =
         memoryIndexCount = memoryEntries.size
     }
 
+    private fun indexScope(settings: AppSettings = config.settings): String {
+        val custom = settings.embeddingProviders.firstOrNull {
+            com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX + it.id == settings.indexModel
+        }
+        return SemanticIndex.fingerprint(listOf(settings.indexModel, custom?.baseUrl ?: settings.gatewayUrl,
+            custom?.model.orEmpty(), custom?.enabled.toString()).joinToString("\u0000")) + ":"
+    }
+
+    private fun indexAvailable(): Boolean {
+        val settings = config.settings
+        val prefix = com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX
+        if (!settings.indexModel.startsWith(prefix)) return gatewayState == GatewayConnectionState.ONLINE
+        return settings.embeddingProviders.any { it.enabled && prefix + it.id == settings.indexModel }
+    }
+
     private suspend fun embedTexts(inputs: List<String>): Result<List<FloatArray>> {
         if (inputs.isEmpty()) return Result.success(emptyList())
-        if (gatewayState == GatewayConnectionState.OFFLINE) {
-            return Result.failure(IllegalStateException("网关未连接"))
-        }
+        if (!indexAvailable()) return Result.failure(IllegalStateException("所选索引服务未连接或已停用"))
         val settings = config.settings
         val customId = settings.indexModel.removePrefix(com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX)
             .takeIf { settings.indexModel.startsWith(com.abzmdbzb.chat.core.model.CUSTOM_EMBEDDING_PREFIX) }
@@ -1361,10 +1489,11 @@ fun archivedConversations(): List<Conversation> =
 
     /** 查询向量短期缓存：跨对话记忆与长附件检索共用同一次嵌入请求。 */
     private suspend fun embedQuery(text: String): FloatArray? {
-        val key = text.trim()
-        if (key.isEmpty()) return null
+        val query = text.trim()
+        if (query.isEmpty()) return null
+        val key = indexScope() + query
         queryEmbeddingCache[key]?.let { return it }
-        val vec = embedTexts(listOf(QUERY_INSTRUCTION_PREFIX + key)).getOrNull()?.firstOrNull() ?: return null
+        val vec = embedTexts(listOf(QUERY_INSTRUCTION_PREFIX + query)).getOrNull()?.firstOrNull() ?: return null
         queryEmbeddingCache[key] = vec
         while (queryEmbeddingCache.size > 8) {
             queryEmbeddingCache.remove(queryEmbeddingCache.keys.first())
@@ -1378,14 +1507,14 @@ fun archivedConversations(): List<Conversation> =
      */
     private suspend fun buildSemanticAttachmentContext(query: String, items: List<PastedAttachment>): String {
         val longTexts = items.filter { it.kind == "text" && it.textContent.length > ATTACHMENT_INLINE_LIMIT_CHARS }
-        if (longTexts.isEmpty() || gatewayState != GatewayConnectionState.ONLINE) return ""
+        if (longTexts.isEmpty() || !indexAvailable()) return ""
         val q = query.trim().ifBlank { longTexts.first().textContent.take(40) }
         val queryVec = embedQuery(q) ?: return ""
         val sections = ArrayList<String>()
         for (item in longTexts) {
             val chunks = SemanticIndex.chunkText(item.textContent, maxChars = 1800, overlap = 120, maxChunks = 30)
             if (chunks.size <= 1) continue
-            val fingerprints = chunks.map { SemanticIndex.fingerprint(it) }
+            val fingerprints = chunks.map { indexScope() + SemanticIndex.fingerprint(it) }
             val missingIdx = chunks.indices.filter { fingerprints[it] !in attachmentVectorCache }
             var failed = false
             for (batch in missingIdx.chunked(8)) {
@@ -1442,7 +1571,7 @@ fun archivedConversations(): List<Conversation> =
     private fun scheduleMemoryIndex(convId: String) = scheduleMemoryIndex(listOf(convId))
 
     private fun maybeIndexRecentConversations() {
-        if (!config.settings.semanticMemoryEnabled || initialMemoryScanStarted || gatewayState != GatewayConnectionState.ONLINE) return
+        if (!config.settings.semanticMemoryEnabled || initialMemoryScanStarted || !indexAvailable()) return
         initialMemoryScanStarted = true
         val recent = store.conversations.sortedByDescending { it.updatedAt }.take(20)
         scheduleMemoryIndex(recent.map { it.id })
@@ -1512,7 +1641,7 @@ fun archivedConversations(): List<Conversation> =
                 .forEachIndexed { idx, chunk ->
                     val id = "$convId:${msg.id}:$idx"
                     val embedInput = titlePrefix + chunk
-                    val fp = SemanticIndex.fingerprint(embedInput)
+                    val fp = indexScope() + SemanticIndex.fingerprint(embedInput)
                     val prev = existingById[id]
                     if (prev != null && prev.fingerprint == fp && prev.text == chunk && prev.vector.isNotBlank()) {
                         desired.add(prev to "")
@@ -1537,7 +1666,7 @@ fun archivedConversations(): List<Conversation> =
             updateConversationMemory(convId, desired.map { it.first })
             return
         }
-        if (gatewayState != GatewayConnectionState.ONLINE) return
+        if (!indexAvailable()) return
 
         val embedded = HashMap<String, MemoryEntry>()
         for (batch in missing.chunked(8)) {
@@ -1567,11 +1696,12 @@ fun archivedConversations(): List<Conversation> =
     private suspend fun buildMemoryContext(query: String, currentConvId: String): String {
         if (!config.settings.semanticMemoryEnabled) return ""
         val q = query.trim()
-        if (q.length < 2 || gatewayState == GatewayConnectionState.OFFLINE) return ""
+        if (q.length < 2 || !indexAvailable()) return ""
         ensureMemoryLoaded()
         val workspace = store.conversations.firstOrNull { it.id == currentConvId }?.let { workspaceFor(it) } ?: return ""
         val allowed = store.conversations.filter { it.id != currentConvId && workspaceFor(it).id == workspace.id }.map { it.id }.toSet()
-        val candidates = memoryEntries.filter { it.conversationId in allowed && it.vector.isNotBlank() }
+        val index = indexScope()
+        val candidates = memoryEntries.filter { it.fingerprint.startsWith(index) && it.conversationId in allowed && it.vector.isNotBlank() }
         if (candidates.isEmpty()) return ""
         val queryVec = embedQuery(q) ?: return ""
         val hits = SemanticIndex.rank(
@@ -1619,7 +1749,7 @@ fun archivedConversations(): List<Conversation> =
                     if (queryVec != null) {
                         val hits = SemanticIndex.rank(
                             query = queryVec,
-                            entries = memoryEntries,
+                            entries = memoryEntries.filter { it.fingerprint.startsWith(indexScope()) },
                             limit = 10,
                             minScore = 0.38f,
                             maxPerConversation = 2,
@@ -1766,11 +1896,16 @@ fun archivedConversations(): List<Conversation> =
                 ""
             }
         }
-        if (extra.isNotEmpty() && original == null) {
-            updateMessage(conversationId, userId, persist = true) { it.copy(attachmentReference = extra) }
-        }
         if (!search.isCompleted) generationStatus = "正在联网搜索"
-        Triple(memory, extra, search.await())
+        val context = search.await()
+        val links = context.lineSequence().filter { it.startsWith("   链接：") }
+            .map { it.substringAfter("链接：").trim() }.distinct().take(5).toList()
+        if (extra.isNotEmpty() && original == null || links.isNotEmpty()) {
+            updateMessage(conversationId, userId, persist = true) {
+                it.copy(attachmentReference = extra, searchLinks = (it.searchLinks + links).distinct().takeLast(20))
+            }
+        }
+        Triple(memory, extra, context)
     }
 
     /** 使用免费 Bing 网页搜索（HTML 解析，RSS 兜底），返回可注入系统提示词的上下文；失败时提示但不阻断对话。 */
@@ -1778,7 +1913,7 @@ fun archivedConversations(): List<Conversation> =
         val q = MobileChatPolicy.extractSearchQuery(query)
         if (q.isEmpty()) return ""
         return try {
-            val results = webSearchClient.search(q, maxResults = 5)
+            val results = webSearchClient.search(q, maxResults = 5, supplement = config.settings.duckDuckGoEnabled)
             MobileChatPolicy.formatSearchContext(q, results)
         } catch (ce: CancellationException) {
             throw ce
@@ -1788,11 +1923,30 @@ fun archivedConversations(): List<Conversation> =
         }
     }
 
-    private suspend fun hydrateHistoryImages(messages: List<ChatMessage>): List<ChatMessage> {
-        if (messages.none { m -> m.attachments.any { it.imageBase64.startsWith(com.abzmdbzb.chat.core.store.ImageBlobs.BLOB_PREFIX) } }) {
-            return messages
+    private suspend fun hydrateHistoryImages(messages: List<ChatMessage>, model: String): List<ChatMessage> {
+        val latest = messages.indexOfLast { it.role == Role.USER && !it.guidance }
+        val current = messages.getOrNull(latest)
+        val keepPreviousMedia = current?.attachments.orEmpty().none { it.kind == "audio" || it.kind == "video" }
+        val previous = if (keepPreviousMedia) messages.indexOfLast { m ->
+            m.role == Role.USER && m.attachments.any { it.kind == "audio" || it.kind == "video" }
+        } else -1
+        val omni = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        val direct = parseDirectModelKey(model)
+        val openAi = direct != null && config.directProviders.any { it.id == direct.first && it.protocol == ProtocolType.OPENAI }
+        val allowAudio = openAi || (direct == null && (modelInfo(model)?.nativeAudio ?: (model == omni)))
+        val allowVideo = modelInfo(model)?.nativeVideo == true || (openAi && direct?.second == omni)
+        val bounded = messages.mapIndexed { index, message ->
+            if (message.attachments.none { it.kind == "audio" || it.kind == "video" }) message
+            else message.copy(attachments = message.attachments.map {
+                it.copy(audioBase64 = if ((index == previous || index == latest) && allowAudio) it.audioBase64 else "",
+                    videoBase64 = if ((index == previous || index == latest) && allowVideo) it.videoBase64 else "",
+                    videoTargetModel = if (it.kind == "video" && allowVideo) direct?.second ?: model else "")
+            })
         }
-        return withContext(Dispatchers.IO) { com.abzmdbzb.chat.core.store.ImageBlobs.hydrate(messages) }
+        if (bounded.none { m -> m.attachments.any { a ->
+                listOf(a.imageBase64, a.videoBase64, a.audioBase64).any { com.abzmdbzb.chat.core.store.ImageBlobs.isRef(it) }
+            } }) return bounded
+        return withContext(Dispatchers.IO) { com.abzmdbzb.chat.core.store.ImageBlobs.hydrate(bounded) }
     }
 
     private fun appendSystemPrompt(cfg: GatewayConfig, extra: String): GatewayConfig {
@@ -1803,14 +1957,16 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** 上游返回真实 promptTokens 时，按已采集的分类占比校准上下文用量。 */
-    private fun recordUsage(usage: UsageInfo?) {
+    private fun recordUsage(id: String, usage: UsageInfo?) {
         val promptTokens = usage?.promptTokens?.takeIf { it > 0 } ?: return
-        val current = contextUsage
-        contextUsage = if (current != null) {
-            current.withReported(promptTokens)
+        val cachedTokens = usage.cachedTokens.coerceIn(0, promptTokens)
+        val current = usageByConversation[id]
+        usageByConversation[id] = if (current != null) {
+            current.withReported(promptTokens).copy(cachedPromptTokens = cachedTokens)
         } else {
             ContextUsageSnapshot(
                 reportedPromptTokens = promptTokens,
+                cachedPromptTokens = cachedTokens,
                 limitTokens = modelInfo(activeChatModel)?.contextLength ?: 0,
                 model = activeChatModel,
             )
@@ -1868,14 +2024,14 @@ fun archivedConversations(): List<Conversation> =
         resume: TaskRun? = null,
     ): SendResult {
         val text = raw.trim()
-        val attachments = original?.attachments ?: pastedAttachments.map { it.toChatAttachment() }
+        var attachments = original?.attachments ?: pastedAttachments.map { it.toChatAttachment() }
         if (text.isEmpty() && attachments.isEmpty()) return SendResult.REJECTED
         val desktopUi = workspaceMode
         val baseCfg = config
         val conv = if (targetConversationId != null) {
             store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
         } else activeConversation()
-        if (!desktopUi && (attachments.any { it.kind != "image" && it.kind != "text" } ||
+        if (!desktopUi && (attachments.any { it.kind !in setOf("image", "text", "audio", "video") } ||
                 pastedAttachments.any { it.kind == "text" && it.textContent.isBlank() })) {
             notice = "无法读取这个附件。请选择图片或能提取文字的文档。"
             return SendResult.REJECTED
@@ -1975,6 +2131,26 @@ fun archivedConversations(): List<Conversation> =
         }
         val model = resolvedGatewayModel ?: modelKey
         val modelMeta = modelInfo(model)
+        val omni = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        val directOpenAi = directPair != null && baseCfg.directProviders.any { it.id == directPair.first && it.protocol == ProtocolType.OPENAI }
+        val nativeVideo = modelMeta?.nativeVideo == true || (directOpenAi && directPair?.second == omni)
+        val nativeAudio = directOpenAi || (directPair == null && (modelMeta?.nativeAudio ?: (model == omni)))
+        if (directPair == null && attachments.sumOf { it.audioBase64.length.toLong() + it.videoBase64.length + it.imageBase64.length } > 7_500_000L &&
+            attachments.any { it.kind == "audio" || (it.kind == "video" && nativeVideo) }) {
+            notice = "本轮媒体合计过大，请压缩或分批发送。"
+            return SendResult.REJECTED
+        }
+        if (attachments.any { it.kind == "video" } && !nativeVideo) {
+            if (!desktopUi || attachments.any { it.kind == "video" && (it.path.isBlank() || !fileExists(it.path)) }) {
+                notice = "需要支持原生视频的模型和网关，或选择直连 NVIDIA Omni。"
+                return SendResult.REJECTED
+            }
+            attachments = attachments.map { if (it.kind == "video") it.copy(kind = "file", videoBase64 = "") else it }
+        }
+        if (attachments.any { it.kind == "audio" } && !nativeAudio) {
+            notice = "当前模型或协议未声明音频输入，请切换到支持音频的模型。"
+            return SendResult.REJECTED
+        }
         if (modelMeta?.vision == false && attachments.any { it.kind == "image" }) {
             notice = "当前模型不支持看图，请选择支持图片的模型。"
             return SendResult.REJECTED
@@ -2078,20 +2254,20 @@ fun archivedConversations(): List<Conversation> =
                     val skills = withContext(Dispatchers.Default) {
                         SkillCatalog.discover(runWorkspaceDir, cfg.settings.skillsDir)
                     }
-                    val history = hydrateHistoryImages(historyRaw)
+                    val history = hydrateHistoryImages(historyRaw, model)
                     val run = runtime.run(
                         runCfg, model, history, agentTools, session, skills, accessMode, displayModel,
                         maxOutputTokens = modelMetaMaxOutput,
                         referenceContext = referenceContext,
                         onContextUsage = { snapshot ->
-                            contextUsage = snapshot.copy(
+                            usageByConversation[updated.id] = snapshot.copy(
                                 limitTokens = effectiveContextTokens,
                                 model = displayModel,
                             )
                         },
                     )
                     if (run.success) session.finish()
-                    else finalizeStopped(updated.id, TaskStage.FAILED, run.error ?: "任务未完成")
+                    else finalizeStopped(updated.id, if (run.needsReview) TaskStage.REVIEW else TaskStage.FAILED, run.error ?: "任务未完成")
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id, TaskStage.CANCELLED, "已停止生成")
                 } catch (t: Throwable) {
@@ -2156,7 +2332,7 @@ fun archivedConversations(): List<Conversation> =
                     cfg,
                     listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
                 )
-                contextUsage = ContextUsageSnapshot.fromChars(
+                usageByConversation[updated.id] = ContextUsageSnapshot.fromChars(
                     systemPromptChars = runCfg.settings.systemPrompt.length,
                     messagesChars = trimmedForModel.sumOf { it.content.length + it.reasoning.length + it.attachmentContext.length } +
                         listOf(memoryContext, attachmentExtra, searchContext).sumOf { it.length },
@@ -2166,7 +2342,7 @@ fun archivedConversations(): List<Conversation> =
                 generationStatus = "等待模型首段"
                 val updates = StreamingReply(
                     publish = { content, reasoning, usage ->
-                        recordUsage(usage)
+                        recordUsage(updated.id, usage)
                         updateMessage(updated.id, assistantMsg.id, persist = false) { m ->
                             val elapsed = (nowMillis() - startedAt).coerceAtLeast(0L)
                             m.copy(
@@ -2188,7 +2364,7 @@ fun archivedConversations(): List<Conversation> =
                     backend.chat(
                         config = runCfg,
                         model = model,
-                        messages = hydrateHistoryImages(trimmedForModel),
+                        messages = hydrateHistoryImages(trimmedForModel, model),
                         systemPrompt = runCfg.settings.systemPrompt,
                         maxOutputTokens = modelMetaMaxOutput,
                         onDelta = { updates.accept(it) },
@@ -2256,6 +2432,184 @@ fun archivedConversations(): List<Conversation> =
     // ------------------------------------------------------------------
     // 图片 / 视频生成
     // ------------------------------------------------------------------
+
+    /** 对话内生成工具桥接：模型调用 generate_image / generate_video 时由这里执行网关请求并回传媒体。 */
+    private inner class ControllerMediaGenerationHost : MediaGenerationHost {
+        override suspend fun mediaCatalog(): RemoteMediaModelsResponse {
+            val cached = mediaModels
+            if (cached.isNotEmpty()) return RemoteMediaModelsResponse(cached, defaultImageModel, defaultVideoModel)
+            val url = config.settings.gatewayUrl
+            val token = config.settings.gatewayToken
+            val res = withContext(Dispatchers.Default) { remoteGateway.mediaModels(url, token) }
+                .getOrElse { throw IllegalStateException("获取生成模型目录失败：${it.message ?: "网关暂不可用"}") }
+            if (res.models.isEmpty()) throw IllegalStateException("网关暂未提供图片或视频生成模型，请确认服务端已配置生成渠道")
+            if (url == config.settings.gatewayUrl && token == config.settings.gatewayToken) {
+                scope.launch { applyMediaCatalog(res) }
+            }
+            return res
+        }
+
+        override fun defaultsFor(kind: String, catalog: RemoteMediaModelsResponse): MediaGenerationDefaults {
+            val list = catalog.models.filter { it.kind == kind }
+            val settings = config.settings
+            val storedModel = if (kind == "image") settings.imageModel else settings.videoModel
+            val preferredId = if (kind == "image") catalog.defaultImageModel else catalog.defaultVideoModel
+            val model = list.firstOrNull { it.id == storedModel }
+                ?: list.firstOrNull { it.id == preferredId }
+                ?: list.firstOrNull()
+                ?: return MediaGenerationDefaults()
+            fun pick(requested: String, options: List<String>, modelDefault: String, fallback: String): String {
+                val allowed = options.filter { it.isNotBlank() }
+                fun inOptions(value: String) = value.isNotBlank() && (allowed.isEmpty() || allowed.any { it.equals(value, true) })
+                val chosen = requested.takeIf { inOptions(it) } ?: modelDefault.takeIf { inOptions(it) } ?: allowed.firstOrNull().orEmpty()
+                if (chosen.isBlank()) return fallback
+                return allowed.firstOrNull { it.equals(chosen, true) } ?: chosen
+            }
+            val ratio = pick(
+                if (kind == "image") settings.imageAspectRatio else settings.videoAspectRatio,
+                model.aspectRatios, model.defaultAspectRatio, if (kind == "image") "1:1" else "16:9",
+            )
+            val size = pick(
+                if (kind == "image") settings.imageSize else settings.videoSize,
+                model.sizes, model.defaultSize, if (kind == "image") "1K" else "720P",
+            )
+            val seconds = if (kind == "video") clampSeconds(settings.videoSeconds.takeIf { it > 0 } ?: 5, model) else 0
+            return MediaGenerationDefaults(model.id, ratio, size, seconds)
+        }
+
+        override suspend fun generateImage(
+            request: MediaImageToolRequest,
+            onProgress: (progress: Int, status: String) -> Unit,
+        ): List<ChatMedia> {
+            val url = config.settings.gatewayUrl
+            val token = config.settings.gatewayToken
+            onProgress(8, "正在生成图片")
+            val res = withContext(Dispatchers.Default) {
+                remoteGateway.generateImage(
+                    url, token,
+                    RemoteImageRequest(
+                        model = request.model,
+                        prompt = request.prompt,
+                        aspectRatio = request.aspectRatio,
+                        size = request.size,
+                        n = 1,
+                    ),
+                )
+            }.getOrElse { throw IllegalStateException("图片生成失败：${it.message ?: "网关请求失败"}") }
+            if (!res.success || res.images.isEmpty()) throw IllegalStateException(res.error ?: "图片生成失败")
+            val mediaList = ArrayList<ChatMedia>()
+            val total = res.images.size
+            res.images.forEachIndexed { index, img ->
+                onProgress(60 + index * 35 / total.coerceAtLeast(1), "正在下载图片 ${index + 1}/$total")
+                var bytes: ByteArray? = null
+                if (img.fileUrl.isNotBlank()) {
+                    bytes = withContext(Dispatchers.Default) { remoteGateway.downloadMediaBytes(url, token, img.fileUrl) }.getOrNull()
+                }
+                if ((bytes == null || bytes.isEmpty()) && img.url.isNotBlank()) {
+                    bytes = withContext(Dispatchers.Default) { remoteGateway.downloadMediaBytes(url, token, img.url) }.getOrNull()
+                }
+                if (bytes == null || bytes.isEmpty()) return@forEachIndexed
+                mediaList.add(
+                    ChatMedia(
+                        kind = "image",
+                        fileUrl = img.fileUrl,
+                        url = img.url,
+                        base64 = Base64.Default.encode(bytes),
+                        mime = img.mime.ifBlank { "image/png" },
+                        aspectRatio = request.aspectRatio,
+                        prompt = request.prompt,
+                        model = res.model.ifBlank { request.model },
+                        provider = res.providerName,
+                    )
+                )
+            }
+            if (mediaList.isEmpty()) throw IllegalStateException("图片生成完成，但下载图片失败")
+            onProgress(100, "图片生成完成")
+            return mediaList
+        }
+
+        override suspend fun generateVideo(
+            request: MediaVideoToolRequest,
+            onProgress: (progress: Int, status: String) -> Unit,
+        ): ChatMedia {
+            val url = config.settings.gatewayUrl
+            val token = config.settings.gatewayToken
+            onProgress(3, "正在创建视频任务")
+            val created = withContext(Dispatchers.Default) {
+                remoteGateway.createVideoTask(
+                    url, token,
+                    RemoteVideoRequest(
+                        model = request.model,
+                        prompt = request.prompt,
+                        mode = "text",
+                        seconds = request.seconds.toString(),
+                        size = request.size,
+                        aspectRatio = request.aspectRatio,
+                    ),
+                )
+            }.getOrElse { throw IllegalStateException("视频任务创建失败：${it.message ?: "网关请求失败"}") }
+            var taskId: String? = created.id.takeIf { it.isNotBlank() }
+            try {
+                var task = created
+                var transientFailures = 0
+                if (task.status == "queued" || task.status == "in_progress") {
+                    val progress = task.progress.coerceAtLeast(5)
+                    onProgress(progress, "视频生成中 $progress%")
+                }
+                while (task.status == "queued" || task.status == "in_progress") {
+                    delay(2000)
+                    val polled = withContext(Dispatchers.Default) { remoteGateway.videoTask(url, token, created.id) }
+                    if (polled.isFailure) {
+                        transientFailures++
+                        if (transientFailures >= 5) throw IllegalStateException(polled.exceptionOrNull()?.message ?: "查询视频任务失败")
+                        continue
+                    }
+                    transientFailures = 0
+                    task = polled.getOrThrow()
+                    if (task.status != "queued" && task.status != "in_progress") break
+                    val progress = task.progress.coerceIn(5, 99)
+                    onProgress(progress, "视频生成中 $progress%")
+                }
+                when (task.status) {
+                    "completed" -> {
+                        if (task.fileUrl.isBlank() && task.url.isBlank()) throw IllegalStateException("视频生成完成，但未返回视频地址")
+                        taskId = null
+                        onProgress(100, "视频生成完成")
+                        return ChatMedia(
+                            kind = "video",
+                            fileUrl = task.fileUrl,
+                            url = task.url,
+                            mime = "video/mp4",
+                            aspectRatio = request.aspectRatio,
+                            durationSec = request.seconds,
+                            prompt = request.prompt,
+                            model = task.model.ifBlank { request.model },
+                            provider = task.providerName,
+                        )
+                    }
+                    "canceled" -> throw IllegalStateException("视频生成已取消")
+                    else -> throw IllegalStateException(task.error ?: "视频生成失败")
+                }
+            } catch (t: Throwable) {
+                val id = taskId
+                taskId = null
+                if (id != null) {
+                    withContext(NonCancellable) { runCatching { remoteGateway.cancelVideoTask(url, token, id) } }
+                }
+                throw t
+            }
+        }
+
+        override fun onToolProgress(status: String, progress: Int?) {
+            val names = setOf("generate_image", "generate_video")
+            scope.launch {
+                if (activeTools.none { it.toolName in names }) return@launch
+                activeTools = activeTools.map {
+                    if (it.toolName in names) it.copy(status = status, progress = progress) else it
+                }
+            }
+        }
+    }
 
     fun generateMedia(
         raw: String,
@@ -2779,7 +3133,7 @@ fun archivedConversations(): List<Conversation> =
         }
 
         override suspend fun onAssistantDelta(messageId: String, content: String, reasoning: String, usage: UsageInfo?) {
-            recordUsage(usage)
+            recordUsage(convId, usage)
             updateMessage(convId, messageId, persist = false) { m ->
                 val elapsed = m.generationStartedAtMs.takeIf { it > 0L }?.let { (nowMillis() - it).coerceAtLeast(0L) }
                 m.copy(
@@ -2801,7 +3155,7 @@ fun archivedConversations(): List<Conversation> =
             usage: UsageInfo?,
             error: String?,
         ) {
-            recordUsage(usage)
+            recordUsage(convId, usage)
             updateMessage(convId, messageId, persist = false) { m ->
                 val elapsed = m.generationStartedAtMs.takeIf { it > 0L }?.let { (nowMillis() - it).coerceAtLeast(1L) }
                 m.copy(
@@ -2826,6 +3180,11 @@ fun archivedConversations(): List<Conversation> =
                 toolName = call.name,
                 args = argsJson,
                 startedAt = nowMillis(),
+                status = when (call.name) {
+                    "generate_image" -> "正在准备生成图片"
+                    "generate_video" -> "正在准备生成视频"
+                    else -> ""
+                },
             )
         }
 
@@ -2864,6 +3223,7 @@ fun archivedConversations(): List<Conversation> =
             durationMs: Long,
             fileChanges: List<FileChange>,
             receipt: ToolReceipt,
+            media: List<ChatMedia>,
         ): ChatMessage {
             activeTools = activeTools.filterNot { it.callId == call.id }
             val toolMsg = ChatMessage(
@@ -2877,6 +3237,8 @@ fun archivedConversations(): List<Conversation> =
                 model = modelLabel(task.model),
                 fileChanges = fileChanges,
                 toolDurationMs = durationMs,
+                media = media,
+                mediaMode = media.firstOrNull()?.kind.orEmpty(),
             )
             checkpoint(TaskStage.EXECUTING, call.id, receipt.approval, message = toolMsg)
             return toolMsg
@@ -3175,6 +3537,7 @@ fun archivedConversations(): List<Conversation> =
 
     /** 应用退出时关闭 MCP 子进程与连接。 */
     fun shutdown() {
+        embeddingCatalogJob?.cancel()
         gatewayRefreshJob?.cancel()
         chatJob?.cancel()
         mcpRefreshJob?.cancel()

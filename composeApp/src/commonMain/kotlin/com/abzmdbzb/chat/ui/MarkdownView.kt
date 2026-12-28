@@ -217,7 +217,8 @@ private fun MarkdownTableView(
     // 若在其内部读取 maxWidth 会得到 Dp.Infinity，导致 tableWidth 无穷大、表格被量成巨大空白区域。
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val tableWidth = minTableWidth.coerceAtLeast(maxWidth)
-        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+        val tableScroll = rememberScrollState()
+        Box(Modifier.fillMaxWidth().horizontalScroll(tableScroll).touchDragScrollHorizontal(tableScroll)) {
             Column(
                 Modifier.width(tableWidth).clip(RoundedCornerShape(8.dp))
                     .background(colors.surface)
@@ -306,7 +307,8 @@ private fun CodeBlockView(lang: String, code: String) {
             CopyChip(text = code, compact = true)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
-        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+        val codeScroll = rememberScrollState()
+        Box(Modifier.fillMaxWidth().horizontalScroll(codeScroll).touchDragScrollHorizontal(codeScroll)) {
             Text(
                 highlighted, fontSize = 12.5.sp, lineHeight = 20.sp, fontFamily = appMonoFont(),
                 color = fg, modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),

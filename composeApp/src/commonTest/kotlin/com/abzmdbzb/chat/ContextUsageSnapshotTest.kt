@@ -38,13 +38,22 @@ class ContextUsageSnapshotTest {
         assertEquals(0.25f, calibrated.ratio)
         assertEquals(500, calibrated.reportedPromptTokens)
         assertEquals(500, calibrated.systemPromptTokens + calibrated.toolsTokens + calibrated.messagesTokens)
-        assertTrue(calibrated.categoryPercent(calibrated.messagesTokens) > 70f)
+        assertEquals(20f, calibrated.categoryPercent(calibrated.messagesTokens))
     }
 
     @Test
     fun zeroLimitNeverReportsInfiniteRatio() {
         val usage = ContextUsageSnapshot(messagesTokens = 10)
         assertEquals(0f, usage.ratio)
-        assertEquals("—", if (usage.limitTokens > 0) usage.percentText else "—")
+        assertEquals("—", usage.percentText)
+    }
+
+    @Test
+    fun cacheHitTextUsesReportedCachedTokensAndStaysUnknownWithoutThem() {
+        val calibrated = ContextUsageSnapshot(reportedPromptTokens = 1000, limitTokens = 200_000, cachedPromptTokens = 981)
+        assertEquals("98.1%", calibrated.cacheHitText)
+        assertEquals(0.981f, calibrated.cacheHitRatio!!, 0.0005f)
+        assertEquals("—", ContextUsageSnapshot(reportedPromptTokens = 1000, limitTokens = 200_000).cacheHitText)
+        assertEquals("—", ContextUsageSnapshot(messagesTokens = 100, limitTokens = 200_000, cachedPromptTokens = 50).cacheHitText)
     }
 }

@@ -134,7 +134,7 @@ fun TaskOverviewPanel(
             Modifier.fillMaxWidth().height(36.dp).padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("任务概览", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+            Text("摘要", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
                 color = if (review) colors.onSurfaceVariant else colors.primary,
                 modifier = Modifier.clickable { review = false }.padding(vertical = 6.dp))
             if (files.isNotEmpty()) {
@@ -151,7 +151,7 @@ fun TaskOverviewPanel(
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.8f)))
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(scrollState)
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scrollState).touchDragScroll(scrollState)
                 .padding(horizontal = 18.dp, vertical = 14.dp),
         ) content@{
             if (review && files.isNotEmpty()) {
@@ -229,6 +229,34 @@ fun TaskOverviewPanel(
                         latestTimed?.requestId?.takeIf { it.isNotBlank() }?.let { add("请求 $it") }
                     }
                     info.forEach { Text(it, fontSize = 11.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant) }
+                }
+            }
+
+            val sources = remember(messages) {
+                messages.flatMap { msg ->
+                    when {
+                        msg.role == Role.USER -> msg.searchLinks
+                        msg.role != Role.TOOL || !msg.toolOk -> emptyList()
+                        msg.toolName == "web_fetch" -> listOfNotNull(msg.content.lineSequence().firstOrNull()
+                            ?.takeIf { it.startsWith("URL: ") }?.removePrefix("URL: "))
+                        msg.toolName == "web_search" -> msg.content.lineSequence().filter { it.startsWith("   链接：") }
+                            .map { it.substringAfter("链接：").trim() }.toList()
+                        else -> emptyList()
+                    }
+                }.filter { (it.startsWith("https://") || it.startsWith("http://")) && it.none(Char::isWhitespace) }
+                    .distinct()
+            }
+            if (sources.isNotEmpty()) {
+                OverviewDivider()
+                OverviewSection(title = "网页来源", trailing = "${sources.size} 项") {
+                    var expanded by remember(conv.id) { mutableStateOf(false) }
+                    val opener = androidx.compose.ui.platform.LocalUriHandler.current
+                    sources.take(if (expanded) sources.size else 4).forEach { link ->
+                        OverviewAction(link.substringAfter("://").take(68)) {
+                            runCatching { opener.openUri(link) }.onFailure { copyText(link) }
+                        }
+                    }
+                    if (sources.size > 4) OverviewAction(if (expanded) "收起" else "查看全部") { expanded = !expanded }
                 }
             }
 
@@ -422,6 +450,7 @@ fun TaskOverviewPanel(
                                 )
                             }
                             Spacer(Modifier.width(8.dp))
+                            OverviewAction("查看") { controller.selectConversation(item.conversationId) }
                             OverviewAction("移除") { controller.removeQueuedMessage(item.id) }
                         }
                     }

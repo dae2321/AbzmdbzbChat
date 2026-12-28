@@ -21,10 +21,11 @@ data class PastedAttachment(
     val imageBase64: String = "",
     val audioBase64: String = "",
     val textContent: String = "",
+    val videoBase64: String = "",
 )
 
 fun PastedAttachment.toChatAttachment(): ChatAttachment =
-    ChatAttachment(name = name, mime = mime, size = size, path = path, kind = kind, imageBase64 = imageBase64, audioBase64 = audioBase64)
+    ChatAttachment(name = name, mime = mime, size = size, path = path, kind = kind, imageBase64 = imageBase64, audioBase64 = audioBase64, videoBase64 = videoBase64)
 
 fun formatAttachmentSize(bytes: Long): String = when {
     bytes <= 0 -> ""
@@ -42,6 +43,7 @@ fun buildAttachmentContext(items: List<PastedAttachment>): String = items.joinTo
     val sizePart = formatAttachmentSize(item.size).let { if (it.isNotBlank()) "，大小：$it" else "" }
     when (item.kind) {
         "image" -> "【用户附加的图片：${item.name}$pathPart】"
+        "video" -> "【用户附加的视频：${item.name}$pathPart$sizePart】"
         "audio" -> "【用户附加的音频：${item.name}$pathPart$sizePart】"
         "text" -> buildString {
             append("【用户附加的文件：${item.name}$pathPart$sizePart】\n")

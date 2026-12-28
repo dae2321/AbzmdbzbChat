@@ -229,7 +229,7 @@ internal fun CommandPalette(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp).padding(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp).touchDragScroll(listState).padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         itemsIndexed(filtered, key = { _, c -> c.id }) { index, c ->

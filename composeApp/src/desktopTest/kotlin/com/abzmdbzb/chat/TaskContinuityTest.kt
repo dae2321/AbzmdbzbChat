@@ -102,11 +102,13 @@ class TaskContinuityTest {
 
     private fun isolated(block: suspend (CoroutineScope, File) -> Unit) = runBlocking {
         val home = Files.createTempDirectory("yunrun-continuity").toFile()
+        val priorData = System.getProperty("abzmdbzb.dataDir")
         val old = System.getProperty("user.home")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
             System.setProperty("user.home", home.absolutePath)
+            System.setProperty("abzmdbzb.dataDir", java.io.File(home, ".abzmdbzb-chat").absolutePath)
             server.createContext("/") { ex ->
                 ex.use {
                     requests.add(it.requestBody.bufferedReader().readText())
@@ -130,6 +132,7 @@ class TaskContinuityTest {
             release.countDown()
             scope.cancel()
             server.stop(0)
+            if (priorData == null) System.clearProperty("abzmdbzb.dataDir") else System.setProperty("abzmdbzb.dataDir", priorData)
             System.setProperty("user.home", old)
             home.deleteRecursively()
         }
@@ -164,8 +167,8 @@ class TaskContinuityTest {
         val mobile = AppController(scope, workspaceMode = false)
         try {
             until { !mobile.gatewayRefreshing }
-            assertEquals("auto", mobile.activeChatModel)
-            assertEquals(true, mobile.modelInfo()?.vision)
+            assertEquals("recommended", mobile.activeChatModel)
+            assertEquals(false, mobile.modelInfo()?.vision)
             assertTrue(mobile.config.defaultModel.isEmpty())
             renderView("mobile-default", 375, 812) { ChatScreen(mobile) }
         } catch (t: Throwable) {
@@ -485,7 +488,7 @@ class TaskContinuityTest {
     @OptIn(ExperimentalComposeUiApi::class)
     private fun renderView(name: String, width: Int, height: Int, content: @androidx.compose.runtime.Composable () -> Unit) {
         val destination = File("build/reports/desktop-review").apply { mkdirs() }
-        val scene = ImageComposeScene(width, height) { AppTheme(darkTheme = false) {
+        val scene = ImageComposeScene(width, height) { AppTheme(darkTheme = width >= 760, desktopClient = width >= 760) {
             androidx.compose.material3.Surface { content() }
         } }
         try {
@@ -920,6 +923,11 @@ class TaskContinuityTest {
         release.countDown()
         until { controller.generatingConversationId == null }
         assertEquals(20, controller.queuedMessages.size)
+        val last = controller.queuedMessages.last()
+        controller.prioritizeQueuedMessage(last.id)
+        controller.editQueuedMessage(last.id, "修订")
+        assertEquals(last.copy(text = "修订"), controller.queuedMessages.first())
+        assertEquals("排队0", controller.queuedMessages[1].text)
         controller.chooseModel("")
         controller.resumeQueue()
         assertEquals(20, controller.queuedMessages.size)
@@ -1111,7 +1119,7 @@ class TaskContinuityTest {
                     }
                     "/api/models" -> {
                         catalogRead.countDown()
-                        """{"models":[{"id":"auto","tools":true}],"defaultModel":"auto"}"""
+                        """{"models":[{"id":"auto","tools":true},{"id":"mock","tools":true}],"defaultModel":"mock"}"""
                     }
                     "/api/chat" -> { chats.incrementAndGet(); "{}" }
                     else -> "{}"
@@ -1139,7 +1147,7 @@ class TaskContinuityTest {
             assertEquals("保留这条草稿", draft.value.text)
             assertTrue(client.activeConversation().messages.isEmpty())
             assertEquals(GatewayConnectionState.ONLINE, client.gatewayState)
-            assertEquals("auto", client.activeChatModel)
+            assertEquals("mock", client.activeChatModel)
             assertEquals(0, chats.get())
         } finally {
             client.shutdown()

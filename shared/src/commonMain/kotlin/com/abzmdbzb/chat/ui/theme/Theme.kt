@@ -137,14 +137,14 @@ internal val DesktopDark = DarkScheme.copy(
     secondary = Color(0xFFBDCAC6), onSecondary = Color(0xFF14221F),
     secondaryContainer = Color(0xFF283330), onSecondaryContainer = Color(0xFFE0EAE7),
     tertiary = Color(0xFFF2BB78),
-    background = Color(0xFF17191A), onBackground = Color(0xFFECEFED),
-    surface = Color(0xFF1B1E1F), onSurface = Color(0xFFECEFED),
-    surfaceVariant = Color(0xFF2B3030), onSurfaceVariant = Color(0xFFADB6B3),
+    background = Color(0xFF18181A), onBackground = Color(0xFFECEFED),
+    surface = Color(0xFF18181A), onSurface = Color(0xFFECEFED),
+    surfaceVariant = Color(0xFF343537), onSurfaceVariant = Color(0xFFABABAE),
     surfaceDim = Color(0xFF111314), surfaceBright = Color(0xFF343A39),
-    surfaceContainerLowest = Color(0xFF101213), surfaceContainerLow = Color(0xFF1F2223),
-    surfaceContainer = Color(0xFF242829), surfaceContainerHigh = Color(0xFF2B3030),
-    surfaceContainerHighest = Color(0xFF353B3B), outline = Color(0xFF414846),
-    outlineVariant = Color(0xFF303534), scrim = Color.Black,
+    surfaceContainerLowest = Color(0xFF1D1D1F), surfaceContainerLow = Color(0xFF202022),
+    surfaceContainer = Color(0xFF2C2C2E), surfaceContainerHigh = Color(0xFF343537),
+    surfaceContainerHighest = Color(0xFF404043), outline = Color(0xFF454548),
+    outlineVariant = Color(0xFF303032), scrim = Color.Black,
     error = Color(0xFFF39F92), onErrorContainer = Color(0xFFFFC6BC), errorContainer = Color(0xFF492A27)
 )
 

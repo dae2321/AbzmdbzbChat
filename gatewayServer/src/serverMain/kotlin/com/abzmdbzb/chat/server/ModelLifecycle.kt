@@ -74,12 +74,16 @@ data class ModelCapabilityRecord(
     val parallelTools: Boolean? = null,
     val topP: Boolean? = null,
     val stopSequences: Boolean? = null,
+    val audioInput: Boolean? = null,
+    val videoInput: Boolean? = null,
 ) {
     val active: Boolean get() = status != "removed"
 
     fun capability(kind: String, now: Long): Boolean? {
         val declared = when (kind) {
             "vision" -> vision
+            "audio" -> audioInput
+            "video" -> videoInput
             "tools" -> tools
             else -> null
         }
@@ -183,6 +187,8 @@ data class ParsedModelMeta(
     val parallelTools: Boolean? = null,
     val topP: Boolean? = null,
     val stopSequences: Boolean? = null,
+    val audioInput: Boolean? = null,
+    val videoInput: Boolean? = null,
 )
 
 internal object ChannelParameters {
@@ -353,7 +359,7 @@ object ModelMetaParser {
         val vision = boolAny(listOf("supports_vision", "vision", "image_input", "supports_image_input"))
             ?: caps.supports("image_input")
             ?: when {
-                inputs.isNotEmpty() -> inputs.any { it.contains("image") || it == "vision" || it == "video" }
+                inputs.isNotEmpty() -> inputs.any { it.contains("image") || it == "vision" }
                 visionType -> true
                 else -> null
             }
@@ -384,6 +390,10 @@ object ModelMetaParser {
             maxInputTokens = maxInput,
             tools = tools,
             vision = vision,
+            audioInput = boolAny(listOf("supports_audio_input", "audio_input")) ?: boolOf(caps, "audio_input")
+                ?: inputs.takeIf { it.isNotEmpty() }?.any { it == "audio" || it == "input_audio" },
+            videoInput = boolAny(listOf("supports_video_input", "video_input")) ?: boolOf(caps, "video_input")
+                ?: inputs.takeIf { it.isNotEmpty() }?.any { it == "video" || it == "video_url" },
             reasoning = reasoning,
             reasoningSpec = if (reasoning == false) RemoteModelReasoning() else spec,
             aliases = aliases.toList(),

@@ -61,6 +61,49 @@ fun conversationGenerationSpeed(conv: Conversation): ConversationSpeed {
     return ConversationSpeed(samples, tokens, duration, average)
 }
 
+/** 当前轮次（最近一条用户指令起）的耗时统计，单位毫秒。 */
+data class TurnStats(
+    val elapsedMs: Long = 0L,
+    val modelMs: Long = 0L,
+    val toolMs: Long = 0L,
+)
+
+/**
+ * 统计当前轮次耗时：
+ * 已用时间 = 用户发出指令到本轮最后一条消息结束（进行中取当前时间）；
+ * 模型耗时 = 本轮助手消息 generationDurationMs 之和（进行中取实时耗时）；
+ * 工具耗时 = 本轮工具消息 toolDurationMs 之和。
+ */
+fun conversationTurnStats(conv: Conversation, running: Boolean, nowMs: Long = 0L): TurnStats {
+    val start = conv.messages.indexOfLast { it.role == Role.USER && !it.guidance }
+    if (start < 0) return TurnStats()
+    val turn = conv.messages.drop(start)
+    val user = turn.first()
+    var endAt = user.createdAt
+    var modelMs = 0L
+    var toolMs = 0L
+    for (m in turn) {
+        if (m.role == Role.ASSISTANT) {
+            val live = if (running && m.generationStartedAtMs > 0L) (nowMs - m.generationStartedAtMs).coerceAtLeast(0L) else 0L
+            val model = if (live > 0L) live else m.generationDurationMs
+            modelMs += model
+            endAt = maxOf(endAt, m.createdAt + model)
+        } else if (m.role == Role.TOOL) {
+            toolMs += m.toolDurationMs
+            // 工具消息在工具执行完成后创建，createdAt 即结束时刻
+            endAt = maxOf(endAt, m.createdAt)
+        } else {
+            endAt = maxOf(endAt, m.createdAt)
+        }
+    }
+    if (running) endAt = maxOf(endAt, nowMs)
+    return TurnStats(
+        elapsedMs = (endAt - user.createdAt).coerceAtLeast(0L),
+        modelMs = modelMs,
+        toolMs = toolMs,
+    )
+}
+
 fun Conversation.currentRun(): TaskRun? {
     val goal = messages.lastOrNull { it.role == Role.USER && !it.guidance } ?: return null
     return runs.lastOrNull { it.goalId == goal.id && it.id == goal.runId }

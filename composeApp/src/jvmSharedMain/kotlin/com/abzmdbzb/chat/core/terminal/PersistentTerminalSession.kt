@@ -24,6 +24,13 @@ class PersistentTerminalSession {
 
     @Synchronized
     fun runOutput(command: String, workingDir: String, timeoutSec: Int): ToolOutput {
+        AgentConsole.append(workingDir, "> $command\n")
+        return executeCommand(command, workingDir, timeoutSec).also {
+            AgentConsole.append(workingDir, it.text + "\n")
+        }
+    }
+
+    private fun executeCommand(command: String, workingDir: String, timeoutSec: Int): ToolOutput {
         synchronized(lock) {
             val dir = workingDir.trim().ifBlank { System.getProperty("user.dir") }
             try {

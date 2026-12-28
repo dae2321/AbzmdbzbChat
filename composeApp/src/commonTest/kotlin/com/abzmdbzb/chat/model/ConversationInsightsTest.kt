@@ -210,4 +210,26 @@ class ConversationInsightsTest {
         assertEquals("网页去 AI 感审查", skills[0].description)
         assertEquals(2, skills[0].calls)
     }
+
+    @Test
+    fun turnStatsCountsOnlyLatestTurnAndTracksLiveElapsedWhileRunning() {
+        val base = 1_000_000L
+        val conv = Conversation(
+            messages = listOf(
+                ChatMessage(id = "u0", role = Role.USER, content = "old", createdAt = base - 500_000L),
+                ChatMessage(id = "a0", role = Role.ASSISTANT, content = "old answer", createdAt = base - 490_000L, generationDurationMs = 9_000L),
+                ChatMessage(id = "u1", role = Role.USER, content = "new", createdAt = base),
+                ChatMessage(id = "a1", role = Role.ASSISTANT, content = "", createdAt = base + 100L, generationDurationMs = 1_100L),
+                ChatMessage(id = "t1", role = Role.TOOL, toolName = "run_command", createdAt = base + 1_500L, toolDurationMs = 300L),
+                ChatMessage(id = "a2", role = Role.ASSISTANT, content = "done", createdAt = base + 1_600L, generationDurationMs = 500L),
+            ),
+        )
+        val done = conversationTurnStats(conv, running = false)
+        assertEquals(2_100L, done.elapsedMs)
+        assertEquals(1_600L, done.modelMs)
+        assertEquals(300L, done.toolMs)
+        val live = conversationTurnStats(conv, running = true, nowMs = base + 3_000L)
+        assertEquals(3_000L, live.elapsedMs)
+        assertEquals(TurnStats(), conversationTurnStats(Conversation(), running = false))
+    }
 }

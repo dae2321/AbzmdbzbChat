@@ -30,7 +30,7 @@ private class FakeEmbeddingTransport : HttpTransport {
         if (request.method == "GET" && request.url.endsWith("/models")) {
             val body = when {
                 request.url.contains("amd.example") ->
-                    """{"object":"list","data":[{"id":"DeepSeek-V4-Flash"},{"id":"Qwen3-Embedding-8B","aliases":["Qwen3-Embedding-8B-0925"]}]}"""
+                    """{"object":"list","data":[{"id":"DeepSeek-V4-Flash"},{"id":"embed-a"},{"id":"embed-b"},{"id":"Qwen3-Embedding-8B","aliases":["Qwen3-Embedding-8B-0925"]}]}"""
                 else ->
                     """{"object":"list","data":[{"id":"chat-model"}]}"""
             }
@@ -103,6 +103,15 @@ class EmbeddingServiceTest {
         assertTrue(embedRequest.body.orEmpty().contains("\"model\":\"Qwen3-Embedding-8B\""))
         assertEquals("Bearer sk-test", embedRequest.headers["Authorization"])
         assertTrue(embedRequest.body.orEmpty().contains("\"dimensions\":1024"))
+    }
+
+    @Test
+    fun catalogListsEveryEmbeddingWithoutInference() = runBlocking {
+        val transport = FakeEmbeddingTransport()
+        val service = EmbeddingService(GatewayEngine(transport))
+        val cfg = config(listOf(provider("amd", "AMD", "https://amd.example/v1", stripPrefix = "amd/")))
+        assertEquals(setOf("amd/Qwen3-Embedding-8B", "amd/embed-a", "amd/embed-b"), service.discoveredModels(cfg).toSet())
+        assertEquals(listOf("GET"), transport.requests.map { it.method })
     }
 
     @Test

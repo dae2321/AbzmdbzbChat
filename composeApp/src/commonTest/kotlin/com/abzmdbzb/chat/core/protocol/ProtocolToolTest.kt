@@ -51,6 +51,19 @@ class ProtocolToolTest {
     private fun JsonObject.messages(): JsonArray = this["messages"]!!.jsonArray
 
     @Test
+    fun nativeVideoUsesOmniContentOnly() {
+        val turn = ChatMessage(role = Role.USER, content = "描述", attachments = listOf(
+            ChatAttachment(name = "clip.mp4", kind = "video", videoBase64 = "YQ==")))
+        fun body(id: String) = ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, id, listOf(turn)).body.orEmpty()
+        assertTrue(body("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning").contains("data:video/mp4;base64,YQ=="))
+        assertTrue(!body("text").contains("video_url"))
+        val eligible = turn.copy(attachments = turn.attachments.map { it.copy(videoTargetModel = "channel/video-test") })
+        fun routed(id: String) = ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, id, listOf(eligible)).body.orEmpty()
+        assertTrue(routed("video-test").contains("video_url"))
+        assertFalse(routed("other-model").contains("video_url"))
+    }
+
+    @Test
     fun openAiRequestIncludesToolsAssistantToolCallsAndToolResult() {
         val req = ProtocolTranslator.buildChatRequest(
             provider(ProtocolType.OPENAI), key, "gpt-test", history, tools = listOf(calcTool),

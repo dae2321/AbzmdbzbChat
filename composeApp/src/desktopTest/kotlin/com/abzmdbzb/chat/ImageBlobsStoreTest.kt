@@ -69,6 +69,20 @@ class ImageBlobsStoreTest {
     }
 
     @Test
+    fun videoAndAudioUseLocalBlobs() {
+        val bytes = ByteArray(300000) { it.toByte() }
+        val b64 = Base64.encode(bytes)
+        val turn = ChatMessage(role = Role.USER, content = "test", attachments = listOf(
+            ChatAttachment("clip.mp4", mime = "video/mp4", kind = "video", videoBase64 = b64),
+            ChatAttachment("clip.wav", mime = "audio/wav", kind = "audio", audioBase64 = b64)))
+        val stored = ImageBlobs.externalize(listOf(turn), dir).single().attachments
+        for (ref in listOf(stored.first().videoBase64, stored.last().audioBase64)) {
+            assertTrue(ImageBlobs.isRef(ref))
+            assertTrue(bytes.contentEquals(ImageBlobs.resolveBytes(ref, dir)))
+        }
+    }
+
+    @Test
     fun tinyImagesAreKeptInlineSoExistingContractsStayUnchanged() {
         val tiny = "aGVsbG8=" // "hello"
         val msgs = listOf(ChatMessage(role = Role.USER, content = "hi", attachments = listOf(

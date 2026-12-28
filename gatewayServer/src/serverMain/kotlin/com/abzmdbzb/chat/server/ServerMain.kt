@@ -1,6 +1,7 @@
 package com.abzmdbzb.chat.server
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -16,6 +17,7 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.abzmdbzb.chat.ui.theme.AppTheme
 import java.awt.GraphicsEnvironment
+import com.abzmdbzb.chat.core.app.SingleInstance
 import com.abzmdbzb.chat.core.net.createHttpTransport
 import com.abzmdbzb.chat.core.remote.RemoteAutoRouteSaveRequest
 import com.abzmdbzb.chat.core.remote.RemoteGatewayClient
@@ -27,6 +29,7 @@ import java.nio.channels.OverlappingFileLockException
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -137,6 +140,15 @@ fun main(args: Array<String>) {
     System.getProperties().putIfAbsent("jdk.httpserver.maxConnections", "96")
     System.getProperties().putIfAbsent("sun.net.httpserver.maxReqTime", "30")
     System.getProperties().putIfAbsent("sun.net.httpserver.maxRspTime", "920")
+    val mainWindowRef = AtomicReference<java.awt.Window?>(null)
+    val uiGuard = if (!headless && !importing) {
+        SingleInstance.acquire(File(dataDir, "gateway-ui.lock")) {
+            mainWindowRef.get()?.let { SingleInstance.bringToFront(it) }
+        }
+    } else {
+        null
+    }
+    if (!headless && !importing && uiGuard == null) return
     val instance = try {
         if (manage) null else GatewayInstance.open(dataDir, headless, importing)
     } catch (e: Exception) {
@@ -148,7 +160,11 @@ fun main(args: Array<String>) {
             System.err.println("已有网关使用该数据目录")
             exitProcess(1)
         }
-        openWindow(null, GatewayManager(dataDir))
+        try {
+            openWindow(null, GatewayManager(dataDir), mainWindowRef)
+        } finally {
+            uiGuard?.close()
+        }
         return
     }
     val controller = instance.controller
@@ -171,10 +187,18 @@ fun main(args: Array<String>) {
         instance.use { CountDownLatch(1).await() }
         return
     }
-    openWindow(instance, null)
+    try {
+        openWindow(instance, null, mainWindowRef)
+    } finally {
+        uiGuard?.close()
+    }
 }
 
-private fun openWindow(instance: GatewayInstance?, manager: GatewayManager?) {
+private fun openWindow(
+    instance: GatewayInstance?,
+    manager: GatewayManager?,
+    mainWindowRef: AtomicReference<java.awt.Window?>,
+) {
     // 高分屏（如 3072×1920）上默认 1360×880 窗口与字号会显得很小：
     // 按屏幕大小等比放大窗口与内容密度，保持 1360×880 的设计布局不变。
     val screenEnv = GraphicsEnvironment.getLocalGraphicsEnvironment()
@@ -200,6 +224,10 @@ private fun openWindow(instance: GatewayInstance?, manager: GatewayManager?) {
             title = "YunRuan Gateway · Ubuntu arm64",
             state = state,
         ) {
+            DisposableEffect(Unit) {
+                mainWindowRef.set(window)
+                onDispose { if (mainWindowRef.get() === window) mainWindowRef.set(null) }
+            }
             val baseDensity = LocalDensity.current
             CompositionLocalProvider(
                 LocalDensity provides Density(baseDensity.density * uiScale, baseDensity.fontScale),

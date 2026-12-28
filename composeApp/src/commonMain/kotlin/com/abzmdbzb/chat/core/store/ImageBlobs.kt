@@ -21,6 +21,8 @@ object ImageBlobs {
     fun isRef(value: String): Boolean = value.startsWith(BLOB_PREFIX)
 
     private fun extFor(mime: String): String = when {
+        mime.startsWith("video/") -> "mp4"
+        mime.startsWith("audio/") -> "bin"
         mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
         mime.contains("webp") -> "webp"
         else -> "png"
@@ -41,11 +43,12 @@ object ImageBlobs {
 
     fun externalize(messages: List<ChatMessage>, baseDir: String = platformDataDir()): List<ChatMessage> = messages.map { m ->
         val na = m.attachments.map { a ->
-            if (a.imageBase64.length >= MIN_EXTERNALIZE_CHARS && !isRef(a.imageBase64)) {
-                val raw = runCatching { Base64.decode(a.imageBase64) }.getOrNull()
-                val ref = raw?.let { putBytes(it, a.mime, baseDir) }
-                if (ref != null) a.copy(imageBase64 = ref) else a
-            } else a
+            fun store(value: String): String {
+                if (value.length < MIN_EXTERNALIZE_CHARS || isRef(value)) return value
+                val raw = runCatching { Base64.decode(value) }.getOrNull() ?: return value
+                return putBytes(raw, a.mime, baseDir) ?: value
+            }
+            a.copy(imageBase64 = store(a.imageBase64), audioBase64 = store(a.audioBase64), videoBase64 = store(a.videoBase64))
         }
         val nm = m.media.map { md ->
             if (md.base64.length >= MIN_EXTERNALIZE_CHARS && !isRef(md.base64)) {
@@ -61,7 +64,7 @@ object ImageBlobs {
         if (value.isBlank()) return null
         if (!isRef(value)) return runCatching { Base64.decode(value) }.getOrNull()
         val fileName = value.removePrefix(BLOB_PREFIX)
-        if (!fileName.matches(Regex("[a-f0-9]{32}\\.[a-z]{2,4}"))) return null
+        if (!fileName.matches(Regex("[a-f0-9]{32}\\.(?:[a-z]{2,4}|mp4)"))) return null
         synchronized(lock) { byteCache[fileName]?.let { return it } }
         val bytes = readBinaryFile(blobsDir(baseDir) + "/" + fileName)
         if (bytes != null) {
@@ -74,7 +77,7 @@ object ImageBlobs {
     }
 
     fun hydrate(messages: List<ChatMessage>): List<ChatMessage> = messages.map { m ->
-        val na = m.attachments.map { a -> if (isRef(a.imageBase64)) a.copy(imageBase64 = toBase64(a.imageBase64)) else a }
+        val na = m.attachments.map { a -> a.copy(imageBase64 = toBase64(a.imageBase64), videoBase64 = toBase64(a.videoBase64), audioBase64 = toBase64(a.audioBase64)) }
         val nm = m.media.map { md -> if (isRef(md.base64)) md.copy(base64 = toBase64(md.base64)) else md }
         if (na != m.attachments || nm != m.media) m.copy(attachments = na, media = nm) else m
     }

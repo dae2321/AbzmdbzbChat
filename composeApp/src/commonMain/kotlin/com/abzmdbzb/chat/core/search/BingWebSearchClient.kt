@@ -1,5 +1,7 @@
 package com.abzmdbzb.chat.core.search
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import com.abzmdbzb.chat.core.net.HttpRequest
 import com.abzmdbzb.chat.core.net.HttpStatusException
 import com.abzmdbzb.chat.core.net.HttpTransport
@@ -18,7 +20,45 @@ data class WebSearchResult(
  */
 class BingWebSearchClient(private val transport: HttpTransport) {
 
-    suspend fun search(query: String, maxResults: Int = 5): List<WebSearchResult> {
+    suspend fun search(query: String, maxResults: Int = 5, supplement: Boolean = false): List<WebSearchResult> {
+        if (!supplement || query.isBlank()) return bing(query, maxResults)
+        val count = maxResults.coerceIn(1, 10)
+        return coroutineScope {
+            suspend fun attempt(block: suspend () -> List<WebSearchResult>) = try {
+                Result.success(block())
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            val other = async {
+                attempt {
+                    kotlinx.coroutines.withTimeoutOrNull(3500L) {
+                        val q = encodeQueryComponent(query.trim().take(200))
+                        val response = transport.execute(HttpRequest(
+                            url = "https://html.duckduckgo.com/html/?q=$q", method = "GET",
+                            headers = htmlHeaders, readTimeoutMs = 3000))
+                        if (!response.isSuccessful) throw HttpStatusException(response.code, response.body, response.headers)
+                        parseDuckDuckGo(response.body)
+                    }.orEmpty()
+                }
+            }
+            val primary = attempt { bing(query, count) }
+            val secondary = other.await()
+            val a = primary.getOrDefault(emptyList())
+            val b = secondary.getOrDefault(emptyList())
+            if (a.isEmpty() && b.isEmpty()) (primary.exceptionOrNull() ?: secondary.exceptionOrNull())?.let { throw it }
+            val combined = buildList {
+                for (index in 0 until maxOf(a.size, b.size)) {
+                    a.getOrNull(index)?.let { add(it) }
+                    b.getOrNull(index)?.let { add(it) }
+                }
+            }
+            combined.distinctBy { resultKey(it.url) }.take(count)
+        }
+    }
+
+    private suspend fun bing(query: String, maxResults: Int): List<WebSearchResult> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         val encoded = encodeQueryComponent(q.take(200))
@@ -32,48 +72,39 @@ class BingWebSearchClient(private val transport: HttpTransport) {
             "https://cn.bing.com/search?format=rss&setlang=zh-Hans&count=$count&q=$encoded",
         )
         var lastError: Throwable? = null
-        for (url in htmlEndpoints) {
+        val results = linkedMapOf<String, WebSearchResult>()
+        val terms = q.lowercase().split(Regex("[\\s，。！？、]+")).filter { it.length >= 2 }
+        val started = kotlin.time.TimeSource.Monotonic.markNow()
+        for (url in listOf(htmlEndpoints[0], rssEndpoints[0], htmlEndpoints[1], rssEndpoints[1])) {
+            val remaining = 7000L - started.elapsedNow().inWholeMilliseconds
+            if (remaining <= 0L) break
+            val html = url in htmlEndpoints
             try {
-                val res = transport.execute(
-                    HttpRequest(
-                        url = url,
-                        method = "GET",
-                        headers = htmlHeaders,
-                        readTimeoutMs = 12_000,
-                    )
-                )
+                val res = kotlinx.coroutines.withTimeoutOrNull(minOf(remaining, 3200L)) { transport.execute(HttpRequest(
+                    url = url, method = "GET",
+                    headers = if (html) htmlHeaders else rssHeaders,
+                    readTimeoutMs = 3_000,
+                )) } ?: continue
                 if (!res.isSuccessful) {
                     lastError = HttpStatusException(res.code, res.body, res.headers)
                     continue
                 }
-                val parsed = parseBingHtml(res.body, maxResults)
-                if (parsed.isNotEmpty()) return parsed
+                val parsed = if (html) parseBingHtml(res.body, 12) else parseBingRss(res.body, 12)
+                for (hit in parsed) {
+                    val key = resultKey(hit.url)
+                    if (key.isBlank() || key.substringBefore('?').endsWith("bing.com/ck/a")) continue
+                    if (key !in results || results[key]!!.snippet.isBlank()) results[key] = hit
+                }
+                if (results.size >= count) break
             } catch (t: Throwable) {
                 if (t is kotlinx.coroutines.CancellationException) throw t
                 lastError = t
             }
         }
-        for (url in rssEndpoints) {
-            try {
-                val res = transport.execute(
-                    HttpRequest(
-                        url = url,
-                        method = "GET",
-                        headers = rssHeaders,
-                        readTimeoutMs = 12_000,
-                    )
-                )
-                if (!res.isSuccessful) {
-                    lastError = HttpStatusException(res.code, res.body, res.headers)
-                    continue
-                }
-                val parsed = parseBingRss(res.body, maxResults)
-                if (parsed.isNotEmpty()) return parsed
-            } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
-                lastError = t
-            }
-        }
+        if (results.isNotEmpty()) return results.values.sortedByDescending { hit ->
+            terms.count { hit.title.contains(it, true) } * 3 +
+                terms.count { hit.snippet.contains(it, true) } + (if (hit.snippet.isBlank()) 0 else 1)
+        }.take(count)
         lastError?.let { throw it }
         return emptyList()
     }
@@ -94,7 +125,63 @@ class BingWebSearchClient(private val transport: HttpTransport) {
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+        private fun resultKey(url: String): String {
+            val clean = url.substringBefore('#')
+            val params = clean.substringAfter('?', "").split('&').filter {
+                it.isNotBlank() && !it.startsWith("utm_", true) && it.substringBefore('=').lowercase() !in setOf("gclid", "fbclid", "msclkid")
+            }
+            return clean.substringBefore('?').trimEnd('/') + params.joinToString("&", prefix = if (params.isEmpty()) "" else "?")
+        }
+
+        private fun redirectTarget(value: String): String {
+            val url = decodeHtmlEntities(value).trim()
+            if (!Regex("""^(?:https?:)?//(?:[a-z]+\.)?duckduckgo\.com/l/\?""", RegexOption.IGNORE_CASE).containsMatchIn(url)
+                && !url.startsWith("/l/?")) return url
+            val raw = url.substringAfter('?').split('&').firstOrNull { it.startsWith("uddg=") }?.drop(5) ?: return ""
+            val bytes = ByteArray(raw.length)
+            var n = 0
+            var i = 0
+            while (i < raw.length) {
+                val c = raw[i++]
+                if (c == '%') {
+                    if (i + 2 > raw.length) return ""
+                    bytes[n++] = (raw.substring(i, i + 2).toIntOrNull(16) ?: return "").toByte()
+                    i += 2
+                } else if (c.code < 128) bytes[n++] = c.code.toByte() else return ""
+            }
+            return bytes.decodeToString(0, n)
+        }
+
+        internal fun parseDuckDuckGo(html: String): List<WebSearchResult> {
+            val markup = html.take(1_000_000)
+            val anchors = Regex("""(?is)<a\b([^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["'][^>]*)>(.*?)</a>""")
+                .findAll(markup).take(24).toList()
+            val href = Regex("""(?i)\bhref=["']([^"']+)["']""")
+            val snippet = Regex("""(?is)<(?:a|div)\b[^>]*result__snippet[^>]*>(.*?)</(?:a|div)>""")
+            return anchors.mapIndexedNotNull { i, match ->
+                val link = redirectTarget(href.find(match.groupValues[1])?.groupValues?.get(1) ?: return@mapIndexedNotNull null)
+                if (!Regex("""(?i)^https?://[^/?#\s]+(?:[/?#]\S*)?$""").matches(link) || link.any { it.isISOControl() }) return@mapIndexedNotNull null
+                val title = cleanTitle(match.groupValues[2]).take(160)
+                if (title.isBlank()) return@mapIndexedNotNull null
+                val end = minOf(anchors.getOrNull(i + 1)?.range?.first ?: markup.length, match.range.last + 12000)
+                val summary = snippet.find(markup.substring(match.range.last + 1, end))?.groupValues?.get(1).orEmpty()
+                WebSearchResult(title = title, url = link, snippet = cleanText(summary).take(300))
+            }.distinctBy { resultKey(it.url) }
+        }
+
         /** 解析 Bing 网页版 HTML 的 `b_algo` 结果块。抽成独立函数便于单测。 */
+        @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+        private fun destination(raw: String): String {
+            val url = raw.trim()
+            if (!Regex("""^https?://(?:[a-z0-9-]+\.)*bing\.com/ck/a\?""", RegexOption.IGNORE_CASE).containsMatchIn(url)) return url
+            val token = url.substringAfter('?').split('&').firstOrNull { it.startsWith("u=a1") }?.drop(4) ?: return ""
+            if (token.length !in 4..8192) return ""
+            val target = runCatching {
+                kotlin.io.encoding.Base64.UrlSafe.decode(token.padEnd((token.length + 3) / 4 * 4, '=')).decodeToString(throwOnInvalidSequence = true)
+            }.getOrNull() ?: return ""
+            return target.takeIf { it.none { c -> c.isWhitespace() || c.isISOControl() } } ?: ""
+        }
+
         fun parseBingHtml(html: String, maxResults: Int = 5): List<WebSearchResult> {
             if (html.isBlank()) return emptyList()
             val starts = Regex("<li[^>]*class=\"[^\"]*\\bb_algo\\b[^\"]*\"[^>]*>").findAll(html).map { it.range.first }.toList()
@@ -105,7 +192,7 @@ class BingWebSearchClient(private val transport: HttpTransport) {
                 val block = html.substring(starts[i], end)
                 val titleMatch = Regex("<h2[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
                     .find(block) ?: continue
-                val url = decodeHtmlEntities(titleMatch.groupValues[1]).trim()
+                val url = destination(decodeHtmlEntities(titleMatch.groupValues[1]))
                 val title = cleanTitle(titleMatch.groupValues[2]).take(160)
                 if (title.isEmpty() || !(url.startsWith("http://", true) || url.startsWith("https://", true))) continue
                 val caption = Regex("<div[^>]*class=\"[^\"]*b_caption[^\"]*\"[^>]*>.*?<p[^>]*>(.*?)</p>", RegexOption.DOT_MATCHES_ALL)
@@ -128,7 +215,7 @@ class BingWebSearchClient(private val transport: HttpTransport) {
             val items = itemRegex.findAll(xml).map { it.groupValues[1] }.toList()
             return items.mapNotNull { item ->
                 val title = cleanText(tagValue(item, "title"))
-                val link = cleanText(tagValue(item, "link"))
+                val link = destination(cleanText(tagValue(item, "link")))
                 val snippet = cleanText(tagValue(item, "description"))
                 if (title.isEmpty() || link.isEmpty()) return@mapNotNull null
                 WebSearchResult(

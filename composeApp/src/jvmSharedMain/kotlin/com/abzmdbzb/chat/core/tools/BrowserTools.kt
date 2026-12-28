@@ -15,6 +15,10 @@ import kotlinx.serialization.json.putJsonObject
 object BrowserTools {
     private const val MAX_OUTPUT = 10_000
     private val lock = Any()
+    internal val revision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+
+    internal fun <T> panel(block: (BrowserSession) -> T): T =
+        withSession(requireExisting = false, fromPanel = true, block = block)
     private var session: BrowserSession? = null
     private var sessionVisible = false
 
@@ -36,7 +40,7 @@ object BrowserTools {
         }
     }
 
-    private fun <T> withSession(requireExisting: Boolean, visible: Boolean? = null, block: (BrowserSession) -> T): T = synchronized(lock) {
+    private fun <T> withSession(requireExisting: Boolean, visible: Boolean? = null, fromPanel: Boolean = false, block: (BrowserSession) -> T): T = synchronized(lock) {
         val current = session
         if (current != null && !current.isAlive) {
             runCatching { current.close() }
@@ -57,7 +61,7 @@ object BrowserTools {
             }
         }
         try {
-            block(active)
+            block(active).also { if (!fromPanel) revision.value++ }
         } catch (t: Throwable) {
             if (!active.isAlive) {
                 runCatching { active.close() }

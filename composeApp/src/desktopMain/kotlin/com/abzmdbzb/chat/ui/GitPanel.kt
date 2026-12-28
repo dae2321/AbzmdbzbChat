@@ -192,6 +192,23 @@ internal object GitPanel : DesktopGitView {
         val colors = MaterialTheme.colorScheme
         LaunchedEffect(review) { review.refresh() }
         val data = review.data
+        var expandedTrees by remember(directory) { mutableStateOf(false) }
+        var trees by remember(directory) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+        var treeStatus by remember(directory) { mutableStateOf("") }
+        LaunchedEffect(expandedTrees, data, review.loading) {
+            if (expandedTrees && data != null && !review.loading) {
+                treeStatus = "读取中…"
+                trees = emptyList()
+                try {
+                    trees = withContext(Dispatchers.IO) { GitWorkspace(data.root).worktrees() }
+                    treeStatus = "${trees.size} 个"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    treeStatus = e.message ?: "无法读取工作树"
+                }
+            }
+        }
         Column(Modifier.fillMaxSize().background(colors.surface)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -220,6 +237,24 @@ internal object GitPanel : DesktopGitView {
             if (data == null) {
                 CenterMessage(review.error ?: "正在读取仓库…", Modifier.weight(1f), review.error != null)
             } else {
+                Text(if (expandedTrees) "收起工作树 · $treeStatus" else "查看工作树",
+                    color = colors.primary, fontSize = 12.sp, modifier = Modifier.fillMaxWidth()
+                        .clickable { expandedTrees = !expandedTrees }.padding(horizontal = 16.dp, vertical = 7.dp))
+                if (expandedTrees && trees.isNotEmpty()) {
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 145.dp)) {
+                        items(trees.size) { index ->
+                            val (path, label) = trees[index]
+                            val active = File(path).absoluteFile.normalize() == data.root
+                            SelectionContainer {
+                                Column(Modifier.padding(horizontal = 16.dp, vertical = 5.dp)) {
+                                    Text(if (active) "当前 · $label" else label,
+                                        fontSize = 12.sp, color = if (active) colors.primary else colors.onSurface)
+                                    Text(path, fontFamily = appMonoFont(), fontSize = 11.sp, color = colors.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (data.root != File(directory).absoluteFile.normalize()) {
                     Text("当前项目位于仓库子目录，清单包含上方仓库内的所有改动。", fontSize = 12.sp,
                         color = colors.onSurfaceVariant, modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow)

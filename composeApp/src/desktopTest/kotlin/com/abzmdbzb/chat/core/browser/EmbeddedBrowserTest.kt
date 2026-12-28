@@ -18,6 +18,7 @@ class EmbeddedBrowserTest {
             <body style="margin:0;background:#ffffff">
               <button id="b" style="position:absolute;left:20px;top:20px;width:200px;height:60px"
                       onclick="document.title='Clicked'">Click</button>
+              <input type="password" value="PRIVATE_TEST_VALUE" style="margin-top:100px">
               <div style="height:2000px"></div>
             </body></html>
         """.trimIndent()
@@ -57,6 +58,8 @@ class EmbeddedBrowserTest {
             assertNull(page.error)
             assertTrue(page.url.startsWith("http://127.0.0.1:$port"), "url=${page.url}")
             assertEquals("Panel Test", page.title)
+            val text = browser.pageText()
+            assertTrue("Click" in text && "PRIVATE_TEST_VALUE" !in text)
             assertNotNull(page.imageBytes)
 
             val clicked = browser.click(80, 50)

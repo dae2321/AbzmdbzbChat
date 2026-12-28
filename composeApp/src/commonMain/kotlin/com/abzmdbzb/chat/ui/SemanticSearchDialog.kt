@@ -173,7 +173,7 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
                     else -> {
                         LazyColumn(
                             state = list,
-                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 410.dp).padding(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 410.dp).touchDragScroll(list).padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             itemsIndexed(results, key = { _, item -> item.conversationId + ":" + item.messageId.ifBlank { "title" } }) { index, hit ->

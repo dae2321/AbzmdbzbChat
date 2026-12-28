@@ -181,6 +181,8 @@ internal class ModelAvailability(private val clock: () -> Long = ::nowMillis) {
     }
 }
 
+internal class AttemptRoute(val transport: HttpTransport, val finish: (Long?, Boolean) -> Unit)
+
 class GatewayEngine(
     private val transport: HttpTransport,
     val scheduler: SurgeScheduler = SurgeScheduler(),
@@ -215,7 +217,8 @@ class GatewayEngine(
     }
 
     /** 上游请求失败回调（服务端用它做能力/参数自学习与通知，客户端不设置）。 */
-    var onAttemptFailure: ((model: String, errorText: String, statusCode: Int) -> Unit)? = null
+    internal var routeForAttempt: (suspend (ProviderConfig, String) -> AttemptRoute?)? = null
+    var onAttemptFailure: (suspend (model: String, errorText: String, statusCode: Int) -> Unit)? = null
 
     /** 上游请求成功回调（服务端用它复位该模型对应能力的拒绝计数与自学习结论）。 */
     var onAttemptSuccess: ((model: String, usedKinds: Set<String>) -> Unit)? = null
@@ -580,6 +583,9 @@ class GatewayEngine(
         var stopSequence: String? = null
         var committedTools: List<ToolCallItem> = emptyList()
         var lastError: String? = null
+        // 上游图片安全筛查异常（如 NIM 503 content safety / 带历史图片时首段挂起）时，
+        // 下一次重试去掉历史消息里的图片，只保留当前用户消息的图片。
+        var stripHistoricalImages = false
         var lastProvider = ""
         var lastKeyLabel = ""
         var success = false
@@ -603,6 +609,9 @@ class GatewayEngine(
                 break
             }
             val attemptStart = nowMillis()
+            var route: AttemptRoute? = null
+            var firstMs: Long? = null
+            var networkFailure = false
             var waitingForFirst = false
             try {
                 val provider = config.providers.first { it.id == selected.providerId }
@@ -611,7 +620,8 @@ class GatewayEngine(
                 attempts++
                 lastProvider = provider.name
                 lastKeyLabel = selected.label
-                val attemptTransport = transportFor(provider, model)
+                route = routeForAttempt?.invoke(provider, model)
+                val attemptTransport = route?.transport ?: transportFor(provider, model)
                 val target = allowed.getValue(provider.id)
                 val known = locked {
                     learnedRepairs[target]?.takeIf { it.expiresAt > attemptStart }?.fields.orEmpty()
@@ -645,11 +655,14 @@ class GatewayEngine(
                         }
                     }
                     val useStream = streaming && WireRepair.STREAM !in repairs
+                    val wireMessages = if (stripHistoricalImages ||
+                        (shouldStripHistoryImages(messages) && isNimProvider(provider))
+                    ) stripHistoryImages(messages) else messages
                     val built = protocols.buildChatRequest(
                         provider = provider,
                         key = keyCfg,
                         model = model,
-                        messages = messages,
+                        messages = wireMessages,
                         stream = useStream,
                         systemPrompt = sys,
                         temperature = temperature,
@@ -660,7 +673,7 @@ class GatewayEngine(
                     )
                     val signed = provider.protocol == ProtocolType.ANTHROPIC || provider.protocol == ProtocolType.GEMINI
                     val capture = if (signed && tools.isNotEmpty()) signedTurns.Capture(target) else null
-                    val initial = if (signed) signedTurns.restore(target, messages, built.body, nowMillis()) else built.body
+                    val initial = if (signed) signedTurns.restore(target, wireMessages, built.body, nowMillis()) else built.body
                     val wire = controls.applyTo(initial, provider.protocol, tools.isNotEmpty())
                     val body = if (repairs.isEmpty()) wire else {
                         repairs.fold(Json.parseToJsonElement(wire).jsonObject) { obj, repair -> repair.apply(obj) }.toString()
@@ -684,6 +697,7 @@ class GatewayEngine(
                                         received()
                                         waitingForFirst = false
                                         firstByte = true
+                                        firstMs = (nowMillis() - attemptStart).coerceAtLeast(1L)
                                         val ttfb = (nowMillis() - attemptStart) / 1000.0
                                         locked { scheduler.recordTtfb(selected.providerId, selected.keyId, model, ttfb) }
                                     }
@@ -780,6 +794,7 @@ class GatewayEngine(
                 withContext(NonCancellable) {
                     locked {
                         if (waitingForFirst && batch?.timedOut == true) {
+                            networkFailure = true
                             observation.deadlineFailure = allowed.getValue(selected.providerId)
                             scheduler.onFailure(selected, model, 0, "first_byte_timeout",
                                 (nowMillis() - attemptStart) / 1000.0, countDispatch = false)
@@ -795,6 +810,8 @@ class GatewayEngine(
             } catch (t: Throwable) {
                 val rt = (nowMillis() - attemptStart) / 1000.0
                 val fail = classifyError(t)
+                networkFailure = fail.statusCode in 500..599 || fail.statusCode == 408 ||
+                    (fail.statusCode == 0 && fail.failureType in setOf("timeout", "ssl_error", "conn_error", "first_byte_timeout"))
                 lastError = fail.message
                 if (fail.failureType == "insufficient_quota") batch?.quotaError = fail.message
                 else observation.failed(allowed.getValue(selected.providerId), fail.statusCode, fail.failureType)
@@ -809,6 +826,13 @@ class GatewayEngine(
                     cd
                 }
                 runCatching { onAttemptFailure?.invoke(model, fail.message, fail.statusCode) }
+                if (!stripHistoricalImages && (fail.failureType == "timeout" || fail.statusCode == 0 || fail.statusCode >= 500)) {
+                    val failureProvider = config.providers.firstOrNull { it.id == selected.providerId }
+                    val isNim = failureProvider != null &&
+                        (failureProvider.baseUrl.contains("nvidia", ignoreCase = true) ||
+                            failureProvider.id.contains("nvidia", ignoreCase = true))
+                    if (isNim) stripHistoricalImages = true
+                }
                 val isModelQuotaSkip = fail.failureType == "insufficient_quota" &&
                     config.providers.firstOrNull { it.id == selected.providerId }?.quotaSkipPerModel == true &&
                     response?.delivered != true
@@ -819,7 +843,16 @@ class GatewayEngine(
                 }
                 if (!isModelQuotaSkip && (response?.delivered == true || fail.statusCode in setOf(400, 413, 422))) break
                 if (batch?.hasFallback == true && (fail.statusCode >= 500 || fail.failureType == "timeout")) break
+                // 非竞速的单模型请求遇到上游 5xx / 连接错误（不含首段超时，首段超时本身已耗时较久）：
+                // 做短退避再换 Key/节点重试，避免像 503 content safety 这种瞬时错误 3 秒就把 4 次尝试打光。
+                if (!isModelQuotaSkip && batch?.hasFallback != true && firstOutputTimeoutMs <= 0L &&
+                    (fail.statusCode in 500..599 || (fail.statusCode == 0 && fail.failureType != "timeout"))
+                ) {
+                    val backoffMs = (attempts * 1_000L + kotlin.random.Random.nextLong(0, 700L)).coerceAtMost(4_000L)
+                    kotlinx.coroutines.delay(backoffMs)
+                }
             } finally {
+                route?.finish?.invoke(if (success) firstMs else null, networkFailure)
                 withContext(NonCancellable) {
                     runCatching { locked { scheduler.recordBucketInflightEnd(selected.providerId, selected.keyId, model) } }
                 }
@@ -844,6 +877,41 @@ class GatewayEngine(
     }
 
     private class FirstOutputTimeout(ms: Long) : Exception("等待模型首段有效输出超过 ${ms / 1000} 秒")
+
+    private fun isNimProvider(provider: ProviderConfig): Boolean =
+        provider.baseUrl.contains("nvidia", ignoreCase = true) || provider.id.contains("nvidia", ignoreCase = true)
+
+    /**
+     * 当前轮用户消息没有图片、也没有提到图片/截图时，历史图片对回答没有帮助；
+     * 而 NIM 上游图片安全筛查故障时带历史图片的请求会整体挂起，因此提前去掉历史图片。
+     */
+    private fun shouldStripHistoryImages(messages: List<ChatMessage>): Boolean {
+        val lastUserIdx = messages.indexOfLast { it.role == Role.USER }
+        if (lastUserIdx <= 0) return false
+        val latest = messages[lastUserIdx]
+        if (latest.attachments.any { it.imageBase64.isNotBlank() }) return false
+        val text = latest.content.lowercase()
+        val mentionsImage = listOf("图", "截图", "照片", "画面", "这张", "那张", "上图", "下图", "image", "picture", "screenshot", "photo")
+            .any { text.contains(it) }
+        if (mentionsImage) return false
+        return messages.take(lastUserIdx).any { m -> m.attachments.any { it.imageBase64.isNotBlank() } }
+    }
+
+    /** 去掉最后一条用户消息之前所有消息里的图片，只保留当前轮附件；当前轮没有图片时等价于纯文本重试。 */
+    private fun stripHistoryImages(messages: List<ChatMessage>): List<ChatMessage> {
+        val lastUserIdx = messages.indexOfLast { it.role == Role.USER }
+        if (lastUserIdx <= 0) return messages
+        var changed = false
+        val out = messages.mapIndexed { idx, m ->
+            if (idx < lastUserIdx && m.attachments.any { it.imageBase64.isNotBlank() }) {
+                changed = true
+                val kept = m.attachments.filter { it.imageBase64.isBlank() }
+                val note = "\n[历史图片已省略：上游图片安全筛查异常，避免整轮请求超时]"
+                m.copy(content = (m.content + note).trim(), attachments = kept)
+            } else m
+        }
+        return if (changed) out else messages
+    }
 
     private suspend fun withFirstOutputDeadline(timeoutMs: Long, collect: suspend (() -> Unit) -> Unit) {
         if (timeoutMs <= 0) return collect {}

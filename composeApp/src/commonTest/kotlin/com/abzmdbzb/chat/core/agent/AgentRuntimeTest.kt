@@ -13,6 +13,7 @@ import com.abzmdbzb.chat.core.skill.SkillInfo
 import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.ToolOutput
 import com.abzmdbzb.chat.core.tools.ToolRegistry
+import com.abzmdbzb.chat.model.ChatMedia
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Role
 import com.abzmdbzb.chat.model.ToolCallItem
@@ -76,10 +77,12 @@ private class FakeAgentSession(private val approve: Boolean = true) : AgentSessi
         call: ToolCallItem, argsJson: String, result: String, ok: Boolean, durationMs: Long,
         fileChanges: List<com.abzmdbzb.chat.model.FileChange>,
         receipt: com.abzmdbzb.chat.model.ToolReceipt,
+        media: List<ChatMedia>,
     ): ChatMessage {
         val msg = ChatMessage(
             id = "t${seq++}", role = Role.TOOL, content = result, toolCallId = call.id,
             toolName = call.name, toolArgs = argsJson, toolOk = ok, fileChanges = fileChanges, toolReceipt = receipt,
+            media = media,
         )
         toolMessages.add(msg)
         toolResults.add(result to ok)
@@ -199,6 +202,31 @@ class AgentRuntimeTest {
         )
         assertTrue(result.success)
         assertEquals(2, checked)
+    }
+
+    @Test
+    fun unknownMutationPausesRemainingBatchAndPreservesOrderedReceipts() = runTest {
+        val registry = ToolRegistry()
+        var runs = 0
+        registry.register(ToolDef("write", "write", buildJsonObject {}, requiresApproval = true,
+            handler = { error("unexpected") }, richHandler = {
+                runs++
+                ToolOutput("unknown", receipt = ToolReceipt(ToolStatus.UNKNOWN))
+            }))
+        val transport = ScriptedTransport(listOf(listOf(
+            openAiToolCallChunk("a", "write", """{"id":1}"""),
+            openAiToolCallChunk("b", "write", """{"id":2}""", "tool_calls", 1),
+            "data: [DONE]",
+        )))
+        val session = FakeAgentSession()
+        val result = AgentRuntime(DirectApiBackend(transport), registry).run(
+            testConfig(), testModel, listOf(ChatMessage(role = Role.USER, content = "test")),
+            registry.list(), session, accessMode = AgentAccessMode.AUTO)
+        assertTrue(result.needsReview)
+        assertEquals(1, runs)
+        assertEquals(1, transport.requests.size)
+        assertEquals(listOf("a", "b"), session.toolMessages.map { it.toolCallId })
+        assertEquals(listOf(ToolStatus.UNKNOWN, ToolStatus.SKIPPED), session.toolMessages.map { it.toolReceipt?.status })
     }
 
     @Test
@@ -992,11 +1020,14 @@ class AgentRuntimeTest {
         echoTool(registry)
         val session = FakeAgentSession()
         val runtime = AgentRuntime(DirectApiBackend(transport), registry)
+        val usage = mutableListOf<Int>()
         val result = runtime.run(
             testConfig(), testModel,
             listOf(ChatMessage(role = Role.USER, content = "回答我")),
-            registry.list(), session,
+            registry.list(), session, onContextUsage = { usage += it.messagesTokens },
         )
+        assertEquals(2, usage.size)
+        assertTrue(usage.last() > usage.first())
         assertTrue(result.success, result.error)
         assertEquals("最终答复", result.content)
         assertEquals(2, result.steps)

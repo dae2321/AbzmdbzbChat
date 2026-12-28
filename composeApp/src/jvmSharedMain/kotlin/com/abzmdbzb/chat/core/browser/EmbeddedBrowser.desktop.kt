@@ -1,11 +1,25 @@
 package com.abzmdbzb.chat.core.browser
 
 import com.abzmdbzb.chat.core.tools.BrowserException
+import com.abzmdbzb.chat.core.tools.BrowserTools
 import com.abzmdbzb.chat.core.tools.BrowserSession
 import com.abzmdbzb.chat.core.tools.findBrowserExecutable
 
 /** 桌面端内置浏览器：独立的无头 Chromium 会话，仅服务侧栏面板，不与 Agent 浏览器会话抢占配置目录。 */
 class JvmEmbeddedBrowser : EmbeddedBrowser {
+    private var shared = false
+    override val updates get() = BrowserTools.revision
+    @Synchronized
+    override fun followAgent(enabled: Boolean) { shared = enabled }
+    @Synchronized
+    override fun inspect() = withSession { snapshot(it) }
+
+    @Synchronized
+    override fun pageText(): String {
+        fun read(active: BrowserSession): String =
+            active.evaluate("(document.querySelector('main') || document.body)?.innerText?.slice(0, 8000) || ''", 5000).trim()
+        return if (shared) BrowserTools.panel(::read) else session?.let(::read).orEmpty()
+    }
     private var session: BrowserSession? = null
     private var closingThread: Thread? = null
 
@@ -22,6 +36,7 @@ class JvmEmbeddedBrowser : EmbeddedBrowser {
 
     @Synchronized
     override fun start(width: Int, height: Int): BrowserSnapshot {
+        if (shared) return resize(width, height)
         closingThread?.let { old ->
             if (old.isAlive) runCatching { old.join(3_000) }
             closingThread = null
@@ -90,6 +105,7 @@ class JvmEmbeddedBrowser : EmbeddedBrowser {
     }
 
     private fun withSession(block: (BrowserSession) -> BrowserSnapshot): BrowserSnapshot {
+        if (shared) return BrowserTools.panel(block)
         val active = session ?: return BrowserSnapshot(error = "内置浏览器尚未启动")
         return try {
             block(active)

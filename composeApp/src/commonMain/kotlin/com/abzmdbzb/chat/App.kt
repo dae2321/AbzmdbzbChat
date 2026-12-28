@@ -32,11 +32,12 @@ import com.abzmdbzb.chat.ui.BrandLogo
 import com.abzmdbzb.chat.ui.theme.AppTheme
 
 @Composable
-fun App(onDarkThemeChanged: ((Boolean) -> Unit)? = null) {
+fun App(onDarkThemeChanged: ((Boolean) -> Unit)? = null, providedController: AppController? = null) {
     val scope = rememberCoroutineScope()
-    val controller = remember { AppController(scope) }
+    val ownsController = providedController == null
+    val controller = providedController ?: remember { AppController(scope) }
     DisposableEffect(controller) {
-        onDispose { controller.shutdown() }
+        onDispose { if (ownsController) controller.shutdown() }
     }
     val dark = when (controller.config.settings.themeMode) {
         "dark" -> true

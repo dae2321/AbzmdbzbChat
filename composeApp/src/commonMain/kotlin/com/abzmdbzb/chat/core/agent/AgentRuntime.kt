@@ -22,6 +22,7 @@ import com.abzmdbzb.chat.model.ToolReceipt
 import com.abzmdbzb.chat.model.isVerificationCommand
 import com.abzmdbzb.chat.model.ToolStatus
 import com.abzmdbzb.chat.model.ApprovalDecision
+import com.abzmdbzb.chat.model.ChatMedia
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.ContextUsageSnapshot
 import com.abzmdbzb.chat.model.FileChange
@@ -139,6 +140,7 @@ data class AgentRunResult(
     val steps: Int = 0,
     val toolRuns: Int = 0,
     val compacted: Boolean = false,
+    val needsReview: Boolean = false,
 )
 
 /** Agent 运行时与界面/存储之间的回调：控制器负责把每一步助手消息与工具结果写入会话并刷新 UI。 */
@@ -168,6 +170,7 @@ interface AgentSession {
         durationMs: Long,
         fileChanges: List<FileChange> = emptyList(),
         receipt: ToolReceipt,
+        media: List<ChatMedia> = emptyList(),
     ): ChatMessage
 
     suspend fun beforeToolExecution(call: ToolCallItem, tool: ToolDef, approval: String): String? = null
@@ -218,6 +221,7 @@ class AgentRuntime(
         val images: List<String> = emptyList(),
         val fileChanges: List<FileChange> = emptyList(),
         val receipt: ToolReceipt = ToolReceipt(if (ok) ToolStatus.SUCCESS else ToolStatus.SKIPPED),
+        val media: List<ChatMedia> = emptyList(),
     )
 
     suspend fun run(
@@ -239,18 +243,6 @@ class AgentRuntime(
         val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps, referenceContext)
         val toolSchemaChars = specs.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
         val promptBreakdown = AgentPrompt.breakdown(config, tools, skills, accessMode, maxSteps, referenceContext)
-        onContextUsage(
-            ContextUsageSnapshot.fromChars(
-                systemPromptChars = promptBreakdown.systemChars,
-                toolsChars = promptBreakdown.toolsChars + toolSchemaChars,
-                messagesChars = history.sumOf { it.content.length + it.reasoning.length + it.attachmentContext.length } +
-                    promptBreakdown.referenceChars,
-                connectorsChars = promptBreakdown.connectorsChars,
-                skillsChars = promptBreakdown.skillsChars,
-                limitTokens = contextTokens,
-                model = displayModel,
-            )
-        )
         val effectiveBudgetChars = if (contextBudgetChars > 0) {
             contextBudgetChars
         } else {
@@ -305,6 +297,18 @@ class AgentRuntime(
                 session.onContextCompacted(compacted.removedMessages, compacted.beforeChars, compacted.afterChars)
             }
 
+            onContextUsage(
+                ContextUsageSnapshot.fromChars(
+                    systemPromptChars = promptBreakdown.systemChars,
+                    toolsChars = promptBreakdown.toolsChars + toolSchemaChars,
+                    messagesChars = compacted.afterChars +
+                        promptBreakdown.referenceChars,
+                    connectorsChars = promptBreakdown.connectorsChars,
+                    skillsChars = promptBreakdown.skillsChars,
+                    limitTokens = contextTokens,
+                    model = displayModel,
+                )
+            )
             val assistantId = session.onAssistantStart(displayModel)
             val updates = StreamingReply(
                 publish = { content, reasoning, usage -> session.onAssistantDelta(assistantId, content, reasoning, usage) },
@@ -490,6 +494,14 @@ class AgentRuntime(
                 }
                 val recorded = outcome.copy(receipt = outcome.receipt.copy(approval = approval))
                 emitToolResult(session, llmHistory, p, recorded, (nowMillis() - started).coerceAtLeast(0))
+                if (recorded.receipt.status == ToolStatus.UNKNOWN && tool?.readOnly != true) {
+                    val reason = "工具 ${p.call.name} 执行结果未知，后续操作已暂停。请核对实际状态后继续。"
+                    for (remaining in prepared.drop(index + 1)) {
+                        emitToolResult(session, llmHistory, remaining,
+                            ToolRunOutcome("前一操作结果未知，本次未执行。", false), 0)
+                    }
+                    return AgentRunResult(false, lastContent, lastReasoning, reason, step, toolRuns, anyCompacted, needsReview = true)
+                }
             }
             llmHistory += pendingGuidance
         }
@@ -527,7 +539,7 @@ class AgentRuntime(
             onSuccess = { out: ToolOutput ->
                 val text = truncateToolOutput(out.text, MAX_TOOL_RESULT)
                 val receipt = out.receipt.copy(truncated = out.receipt.truncated || text != out.text)
-                ToolRunOutcome(text, receipt.ok, out.imagesBase64, out.fileChanges, receipt)
+                ToolRunOutcome(text, receipt.ok, out.imagesBase64, out.fileChanges, receipt, out.media)
             },
             onFailure = { cause ->
                 ToolRunOutcome("工具执行失败：${cause.message ?: cause::class.simpleName ?: "未知错误"}", false, receipt = ToolReceipt(ToolStatus.FAILED))
@@ -580,7 +592,7 @@ class AgentRuntime(
     ) {
         val argsJson = p.argsObj.toString()
         val receipt = outcome.receipt.copy(readOnly = p.tool?.readOnly == true)
-        val emitted = session.onToolResult(p.call, argsJson, outcome.text, receipt.ok, elapsedMs, outcome.fileChanges, receipt)
+        val emitted = session.onToolResult(p.call, argsJson, outcome.text, receipt.ok, elapsedMs, outcome.fileChanges, receipt, outcome.media)
         llmHistory.add(
             emitted.copy(
                 role = Role.TOOL,

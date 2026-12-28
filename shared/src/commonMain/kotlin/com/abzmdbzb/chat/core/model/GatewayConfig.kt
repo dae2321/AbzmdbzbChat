@@ -133,6 +133,7 @@ data class AppSettings(
     val gatewayToken: String = "",
     /** 联网搜索：通过免费 Bing 网页搜索检索实时信息，并把结果作为上下文交给模型 */
     val webSearchEnabled: Boolean = false,
+    val duckDuckGoEnabled: Boolean = false,
     /** 跨对话记忆：用嵌入模型在本地索引历史对话与长附件，新提问时自动参考相关片段 */
     val semanticMemoryEnabled: Boolean = true,
     /** 内置索引模型：留空或 auto 交由网关自动选择；也可指定网关上游嵌入模型 ID 或 custom:<id> */

@@ -13,6 +13,8 @@ data class ContextUsageSnapshot(
     val skillsTokens: Int = 0,
     val limitTokens: Int = 0,
     val reportedPromptTokens: Int = 0,
+    /** 最近一次请求命中上游缓存的输入 token 数（上游未返回该字段时为 0）。 */
+    val cachedPromptTokens: Int = 0,
     val model: String = "",
 ) {
     val estimatedTotalTokens: Int
@@ -25,7 +27,18 @@ data class ContextUsageSnapshot(
         get() = if (limitTokens > 0) (totalTokens.toFloat() / limitTokens.toFloat()).coerceIn(0f, 1f) else 0f
 
     val percentText: String
-        get() = "${(ratio * 100f).let { if (it < 10f) "%.1f".format(it) else "%.0f".format(it) }}%"
+        get() = if (limitTokens <= 0) "—" else "%.1f%%".format(ratio * 100f).replace(".0%", "%").replace(",0%", "%")
+
+    /** 缓存命中率：命中缓存的输入 token / 上游上报的输入 token；上游未返回缓存明细时为 null。 */
+    val cacheHitRatio: Float?
+        get() {
+            val prompt = reportedPromptTokens.takeIf { it > 0 } ?: return null
+            if (cachedPromptTokens <= 0) return null
+            return (cachedPromptTokens.toFloat() / prompt.toFloat()).coerceIn(0f, 1f)
+        }
+
+    val cacheHitText: String
+        get() = cacheHitRatio?.let { "%.1f%%".format(it * 100f) } ?: "—"
 
     fun withReported(promptTokens: Int): ContextUsageSnapshot {
         if (promptTokens <= 0) return this
@@ -44,7 +57,7 @@ data class ContextUsageSnapshot(
     }
 
     fun categoryPercent(value: Int): Float =
-        if (totalTokens > 0) (value.toFloat() / totalTokens.toFloat()).coerceIn(0f, 1f) * 100f else 0f
+        if (limitTokens > 0) (value.toFloat() / limitTokens.toFloat()).coerceIn(0f, 1f) * 100f else 0f
 
     companion object {
         const val CHARS_PER_TOKEN = 3

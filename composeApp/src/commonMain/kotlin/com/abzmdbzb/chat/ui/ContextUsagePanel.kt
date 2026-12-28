@@ -1,12 +1,18 @@
 package com.abzmdbzb.chat.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -17,18 +23,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.abzmdbzb.chat.AppController
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.abzmdbzb.chat.model.ContextUsageSnapshot
 import com.abzmdbzb.chat.ui.theme.appSansFont
-import com.abzmdbzb.chat.ui.StudioDialog
+
 
 private val SystemColor = Color(0xFF5B6CF6)
 private val ToolsColor = Color(0xFF2BB673)
@@ -36,38 +49,72 @@ private val MessagesColor = Color(0xFFF59E2B)
 private val ConnectorsColor = Color(0xFFA46BF0)
 private val SkillsColor = Color(0xFFEC5B9A)
 
-/** 输入框中的上下文用量入口：显示最近一次请求占上下文窗口的比例。 */
+/** 输入框中的上下文用量入口：单独圆环显示最近一次请求占比，悬浮显示用量摘要。 */
 @Composable
-internal fun ContextUsageChip(usage: ContextUsageSnapshot?, onClick: () -> Unit) {
+internal fun ContextUsageChip(usage: ContextUsageSnapshot?, expanded: Boolean = false, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val label = usage?.takeIf { it.limitTokens > 0 }?.percentText
-    Row(
-        Modifier.clip(RoundedCornerShape(7.dp))
-            .background(colors.surfaceContainerHigh)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(7.dp).clip(CircleShape).background(
-            if (label == null) colors.outline
-            else if (usage.ratio >= 0.85f) Color(0xFFE05555)
-            else ToolsColor
-        ))
-        Spacer(Modifier.width(5.dp))
-        Text(
-            if (label == null) "上下文用量" else "上下文 $label",
-            fontSize = 11.5.sp,
-            fontFamily = appSansFont(),
-            color = colors.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val density = LocalDensity.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val track = colors.onSurfaceVariant.copy(alpha = 0.32f)
+    val progress = if ((usage?.ratio ?: 0f) >= 0.85f) colors.error else colors.onSurface.copy(alpha = 0.88f)
+    Box {
+        Row(
+            Modifier.clip(CircleShape)
+                .background(colors.onSurfaceVariant.copy(alpha = 0.14f))
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null, onClickLabel = "上下文用量", onClick = onClick)
+                .padding(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Canvas(Modifier.size(20.dp)) {
+                val stroke = Stroke(2.2.dp.toPx())
+                drawCircle(track, style = stroke)
+                val ratio = usage?.ratio ?: 0f
+                if (ratio > 0f) drawArc(progress, -90f, 360f * ratio, false, style = stroke)
+            }
+        }
+        if (hovered && !expanded) {
+            Popup(
+                alignment = Alignment.TopCenter,
+                offset = with(density) { IntOffset(0, (-10).dp.toPx().toInt()) },
+                properties = PopupProperties(focusable = false),
+            ) {
+                val tipBg = colors.inverseSurface
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        contextUsageTooltip(usage),
+                        fontSize = 12.sp,
+                        fontFamily = appSansFont(),
+                        color = colors.inverseOnSurface,
+                        maxLines = 1,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(tipBg)
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                    )
+                    Canvas(Modifier.size(10.dp, 5.dp)) {
+                        drawPath(Path().apply {
+                            moveTo(0f, 0f)
+                            lineTo(size.width, 0f)
+                            lineTo(size.width / 2f, size.height)
+                            close()
+                        }, tipBg)
+                    }
+                }
+            }
+        }
     }
 }
 
-/** Codex 风格上下文用量弹窗：按实际请求构成展示分类占比与进度条。 */
+private fun contextUsageTooltip(usage: ContextUsageSnapshot?): String =
+    if (usage == null || usage.limitTokens <= 0) {
+        "上下文用量 · 暂无数据"
+    } else {
+        "${usage.percentText} · ${usage.totalTokens.tokensText()} / ${usage.limitTokens.tokensText()} 上下文已使用"
+    }
+
+/** 上下文用量弹窗：与 WorkBuddy 一致的构成占比与分类明细。 */
 @Composable
-internal fun ContextUsageDialog(usage: ContextUsageSnapshot?, onDismiss: () -> Unit) {
+internal fun ContextUsageDetails(usage: ContextUsageSnapshot?, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     data class UsageItem(val label: String, val tokens: Int, val color: Color)
     val items = listOf(
@@ -77,21 +124,20 @@ internal fun ContextUsageDialog(usage: ContextUsageSnapshot?, onDismiss: () -> U
         UsageItem("连接器及 MCP", usage?.connectorsTokens ?: 0, ConnectorsColor),
         UsageItem("技能", usage?.skillsTokens ?: 0, SkillsColor),
     )
-    val source = when {
-        usage == null -> "尚无请求，发送消息后显示实际构成"
-        usage.reportedPromptTokens > 0 -> "上游实际用量 ${usage.reportedPromptTokens.tokensText()} · 分类按请求构成估算"
-        else -> "本地估算（3 字符 ≈ 1 token），上游返回用量后自动校准"
-    }
-    StudioDialog(
-        title = "上下文用量",
-        subtitle = usage?.model?.takeIf { it.isNotBlank() },
-        onDismiss = onDismiss,
-        width = 420.dp,
-        footer = {
-            Text(source, fontSize = 11.sp, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
-            StudioButton("关闭", onDismiss, compact = true)
-        },
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        Modifier.width(340.dp)
+            .shadow(14.dp, shape, ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
+            .clip(shape)
+            .background(studioDialogSurface())
+            .border(1.dp, colors.outline.copy(alpha = 0.85f), shape)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("上下文用量", Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+            StudioIconButton(AppIcons.Close, "关闭", onClick = onDismiss, size = 26.dp)
+        }
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
                 usage?.percentText ?: "—",
@@ -115,18 +161,17 @@ internal fun ContextUsageDialog(usage: ContextUsageSnapshot?, onDismiss: () -> U
                 .background(colors.surfaceContainerHigh),
         ) {
             items.forEach { item ->
-                val weight = if (usage != null && usage.totalTokens > 0) {
-                    item.tokens.toFloat() / usage.totalTokens.toFloat()
+                val weight = if (usage != null && usage.limitTokens > 0) {
+                    item.tokens.toFloat() / usage.limitTokens.toFloat()
                 } else 0f
                 if (weight > 0f) {
-                    Box(Modifier.weight(weight).fillMaxWidth().background(item.color))
+                    Box(Modifier.weight(weight).fillMaxHeight().background(item.color))
                 }
             }
             if (usage != null && usage.ratio < 1f) {
                 Box(Modifier.weight(1f - usage.ratio).fillMaxWidth())
             }
         }
-        Spacer(Modifier.height(4.dp))
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items.forEach { item ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -134,7 +179,7 @@ internal fun ContextUsageDialog(usage: ContextUsageSnapshot?, onDismiss: () -> U
                     Spacer(Modifier.width(10.dp))
                     Text(item.label, fontSize = 13.5.sp, color = colors.onSurface, modifier = Modifier.weight(1f))
                     Text(
-                        "%.1f%%".format(usage?.categoryPercent(item.tokens) ?: 0f),
+                        if (usage == null) "—" else if (usage.limitTokens <= 0) item.tokens.tokensText() else "%.1f%%".format(usage.categoryPercent(item.tokens)),
                         fontSize = 12.5.sp,
                         color = colors.onSurfaceVariant,
                         fontFamily = appSansFont(),

@@ -6,6 +6,21 @@ import kotlin.test.assertTrue
 
 class ModelMetaReasoningTest {
     @Test
+    fun distinguishesInputFromOutputAndRespectsExplicitDenial() {
+        val models = ModelMetaParser.parse("""{"data":[
+            {"id":"camera","architecture":{"input_modalities":["text","audio","video"]}},
+            {"id":"producer","modalities":{"input":["text"],"output":["video","audio"]}},
+            {"id":"restricted","input_modalities":["audio","video"],"supports_video_input":false}
+        ]}""")
+        assertEquals(true, models.getValue("camera").audioInput)
+        assertEquals(true, models.getValue("camera").videoInput)
+        assertEquals(false, models.getValue("camera").vision)
+        assertEquals(false, models.getValue("producer").videoInput)
+        assertEquals(false, models.getValue("producer").audioInput)
+        assertEquals(false, models.getValue("restricted").videoInput)
+    }
+
+    @Test
     fun parsesUpstreamContextAndReasoningParameters() {
         val body = """
             {"data":[{

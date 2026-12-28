@@ -46,4 +46,13 @@ class AgentLoopGuardTest {
         assertEquals(one, two)
         assertTrue(one.startsWith("read_file|"))
     }
+
+    @Test
+    fun nestedArgumentOrderIsStableButArrayOrderMatters() {
+        fun key(raw: String) = AgentLoopGuard.signature("write", args(raw))
+        val a = key("""{"items":[{"a":1,"b":2},3]}""")
+        assertEquals(a, key("""{"items":[{"b":2,"a":1},3]}"""))
+        assertTrue(a != key("""{"items":[3,{"b":2,"a":1}]}"""))
+        assertTrue(key("""{"a":1,"b":2}""") != key("""{"a=1,b":2}"""))
+    }
 }

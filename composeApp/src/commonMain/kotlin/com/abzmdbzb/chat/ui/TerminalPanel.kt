@@ -20,6 +20,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
+import com.abzmdbzb.chat.core.terminal.AgentConsole
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -130,6 +132,7 @@ internal class WorkspaceConsole(private val scope: CoroutineScope) {
 
 @Composable
 internal fun TerminalPanel(
+    onQuote: (String) -> Unit,
     console: WorkspaceConsole,
     workingDir: String,
     modifier: Modifier = Modifier,
@@ -145,13 +148,16 @@ internal fun TerminalPanel(
     val focus = remember { FocusRequester() }
     LaunchedEffect(console, workingDir, visible) { console.attach(workingDir, visible) }
     if (!visible) return
-    LaunchedEffect(running) {
-        if (running) {
+    var agent by remember(workingDir) { mutableStateOf(false) }
+    val transcript by AgentConsole.transcript.collectAsState()
+    LaunchedEffect(running, agent) {
+        if (running && !agent) {
             androidx.compose.runtime.withFrameNanos { }
             focus.requestFocus()
         }
     }
-    val outputText = output.joinToString("")
+    val outputText = if (!agent) output.joinToString("") else
+        transcript.takeIf { it.first == workingDir }?.second?.ifBlank { null } ?: "等待智能体执行终端命令"
     LaunchedEffect(outputText, scrollState.maxValue) {
         scrollState.scrollTo(scrollState.maxValue)
     }
@@ -164,7 +170,8 @@ internal fun TerminalPanel(
         ) {
             StatusDot(if (running) colors.primary else colors.outline, size = 7.dp)
             Spacer(Modifier.width(7.dp))
-            Text("终端", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant)
+            StudioButton(if (agent) "返回本地" else "智能体终端", onClick = { agent = !agent }, compact = true)
+            Text(if (agent) "  只读" else "  本地", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant)
             Spacer(Modifier.width(10.dp))
             Text(
                 workingDir, fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.65f),
@@ -174,20 +181,27 @@ internal fun TerminalPanel(
             Text(
                 "清屏", fontSize = 11.sp, color = colors.onSurfaceVariant,
                 modifier = Modifier.clickable {
+                    if (agent) AgentConsole.transcript.compareAndSet(transcript, "" to "") else {
                     output.clear()
                     output.add("已清屏\n")
+                    }
                 }.padding(horizontal = 6.dp, vertical = 4.dp),
             )
             Spacer(Modifier.width(6.dp))
+            if (outputText.isNotBlank() && (!agent || transcript.first == workingDir && transcript.second.isNotBlank())) {
+                StudioButton("引用末尾", onClick = {
+                    onQuote("【终端输出，最近 4000 字符】\n" + outputText.takeLast(4000))
+                }, compact = true)
+            }
             if (onHide != null) StudioButton("隐藏", onClick = onHide, compact = true)
-            StudioIconButton(AppIcons.Close, "结束终端进程", onClick = onClose, size = 27.dp)
+            if (!agent) StudioIconButton(AppIcons.Close, "结束终端进程", onClick = onClose, size = 27.dp)
         }
         Box(
             Modifier.weight(1f).fillMaxWidth().background(colors.surfaceContainerLowest)
                 .padding(horizontal = 18.dp, vertical = 6.dp),
         ) {
             SelectionContainer {
-                Column(Modifier.fillMaxSize().verticalScroll(scrollState)) {
+                Column(Modifier.fillMaxSize().verticalScroll(scrollState).touchDragScroll(scrollState)) {
                     Text(
                         outputText,
                         fontSize = 12.sp, lineHeight = 18.sp, fontFamily = appMonoFont(),
@@ -196,6 +210,7 @@ internal fun TerminalPanel(
                 }
             }
         }
+        if (agent) return@Column
         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.8f)))
         Row(
             Modifier.fillMaxWidth().height(42.dp).padding(horizontal = 18.dp),

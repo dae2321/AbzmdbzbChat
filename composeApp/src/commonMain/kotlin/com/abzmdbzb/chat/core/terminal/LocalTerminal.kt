@@ -12,3 +12,12 @@ interface LocalTerminal {
 }
 
 expect fun createLocalTerminal(): LocalTerminal
+internal object AgentConsole {
+    val transcript = kotlinx.coroutines.flow.MutableStateFlow("" to "")
+
+    fun append(directory: String, text: String) {
+        val previous = transcript.value
+        val prefix = if (previous.first == directory) previous.second else ""
+        transcript.value = directory to (prefix + text).takeLast(64000)
+    }
+}

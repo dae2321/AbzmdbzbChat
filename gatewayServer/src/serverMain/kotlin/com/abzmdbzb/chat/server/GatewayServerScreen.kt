@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,6 +63,7 @@ import com.abzmdbzb.chat.ui.BrandLogo
 import com.abzmdbzb.chat.core.remote.RemoteHealth
 import com.abzmdbzb.chat.ui.ProviderEditorDialog
 import com.abzmdbzb.chat.ui.StatusDot
+import com.abzmdbzb.chat.ui.touchDragScroll
 import com.abzmdbzb.chat.ui.StudioBadge
 import com.abzmdbzb.chat.ui.StudioButton
 import com.abzmdbzb.chat.ui.StudioDivider
@@ -118,8 +120,9 @@ internal fun GatewayManagerScreen(manager: GatewayManager) {
             }
         }
     }
+    val managerScroll = rememberScrollState()
     Box(Modifier.fillMaxSize().background(colors.background), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 1060.dp).fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp)) {
+        Column(Modifier.widthIn(max = 1060.dp).fillMaxSize().verticalScroll(managerScroll).touchDragScroll(managerScroll).padding(28.dp)) {
             StudioPageHeader("本机网关", "后台服务独立运行。关闭窗口不会停止正在进行的对话。") {
                 StudioButton("刷新", ::refresh, enabled = !loading, leadingIcon = AppIcons.Refresh, compact = true)
             }
@@ -219,7 +222,8 @@ fun GatewayServerScreen(
                         "models" -> ServerModelStatusTab(controller)
                         "proxy" -> {
                             val localMgr = remember { GatewayManager(controller.dataDir) }
-                            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp)) {
+                            val proxyScroll = rememberScrollState()
+                            Column(Modifier.fillMaxSize().verticalScroll(proxyScroll).touchDragScroll(proxyScroll).padding(24.dp)) {
                                 GatewayProxyPanel(
                                     loadStatus = { localMgr.proxyStatus() },
                                     saveConfig = { localMgr.saveProxyConfig(it) },
@@ -266,6 +270,7 @@ private fun ServerNav(controller: ServerController, tab: String, onSelect: (Stri
     val colors = MaterialTheme.colorScheme
     val tick = controller.ticker
     val keyCount = remember(tick, controller.config) { controller.engine.allKeyRefs(controller.config).size }
+    val navScroll = rememberScrollState()
 
     Column(Modifier.width(228.dp).fillMaxHeight().background(colors.surfaceContainerLowest).padding(horizontal = 14.dp)) {
         Row(
@@ -306,7 +311,7 @@ private fun ServerNav(controller: ServerController, tab: String, onSelect: (Stri
             )
         }
         Spacer(Modifier.height(18.dp))
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.weight(1f).verticalScroll(navScroll).touchDragScroll(navScroll), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             NAV_GROUPS.forEach { (group, entries) ->
                 if (group != null) {
                     Spacer(Modifier.height(12.dp))
@@ -473,6 +478,7 @@ private fun formatContext(tokens: Int?): String {
 
 @Composable
 private fun ServerOverviewTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val tick = controller.ticker
     val refs = remember(tick, controller.config) { controller.engine.allKeyRefs(controller.config) }
     val now = remember(tick) { nowMillis() }
@@ -485,7 +491,8 @@ private fun ServerOverviewTab(controller: ServerController) {
     val apiUrl = "http://$shownHost:${controller.serverSettings.port}"
 
     LazyColumn(
-        Modifier.fillMaxSize(),
+        Modifier.fillMaxSize().touchDragScroll(listState),
+        state = listState,
         contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -632,6 +639,7 @@ private fun BucketRow(b: BucketSnapshot) {
 
 @Composable
 private fun ServerProvidersTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     var showEditor by remember { mutableStateOf(false) }
@@ -676,7 +684,8 @@ private fun ServerProvidersTab(controller: ServerController) {
             StudioButton("添加渠道", { editing = null; showEditor = true }, primary = true, compact = true, leadingIcon = AppIcons.Add)
         }
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().touchDragScroll(listState),
+            state = listState,
             contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -763,6 +772,7 @@ private fun ServerProvidersTab(controller: ServerController) {
 
 @Composable
 private fun ServerKeysTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val tick = controller.ticker
     val refs = remember(tick, controller.config) { controller.engine.allKeyRefs(controller.config) }
@@ -804,7 +814,8 @@ private fun ServerKeysTab(controller: ServerController) {
             }
         } else {
             LazyColumn(
-                Modifier.fillMaxSize(),
+                Modifier.fillMaxSize().touchDragScroll(listState),
+                state = listState,
                 contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -876,6 +887,7 @@ private fun ServerKeysTab(controller: ServerController) {
 
 @Composable
 private fun ServerModelStatusTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     val bridge = remember { controller.legacy }
@@ -962,7 +974,8 @@ private fun ServerModelStatusTab(controller: ServerController) {
             return@Column
         }
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().touchDragScroll(listState),
+            state = listState,
             contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1117,13 +1130,15 @@ private fun LegacyModelRow(m: LegacyModelStatus) {
 
 @Composable
 private fun ServerAlgorithmsTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val tick = controller.ticker
     val refs = remember(tick, controller.config) { controller.engine.allKeyRefs(controller.config) }
     val now = remember(tick) { nowMillis() }
     val overview = remember(tick, controller.config, now) { controller.engine.scheduler.overview(refs, now) }
     LazyColumn(
-        Modifier.fillMaxSize(),
+        Modifier.fillMaxSize().touchDragScroll(listState),
+        state = listState,
         contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1166,11 +1181,13 @@ private fun AlgorithmRow(a: AlgorithmInfo) {
 
 @Composable
 private fun ServerLogsTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val tick = controller.ticker
     val logs = remember(tick) { controller.engine.scheduler.recentLogs(120) }
     LazyColumn(
-        Modifier.fillMaxSize(),
+        Modifier.fillMaxSize().touchDragScroll(listState),
+        state = listState,
         contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1221,6 +1238,7 @@ private fun ServerLogsTab(controller: ServerController) {
 
 @Composable
 private fun ServerServiceTab(controller: ServerController) {
+    val listState = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val tick = controller.ticker
     val refs = remember(tick, controller.config) { controller.engine.allKeyRefs(controller.config) }
@@ -1239,7 +1257,8 @@ private fun ServerServiceTab(controller: ServerController) {
     var paramMsg by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
-        Modifier.fillMaxSize(),
+        Modifier.fillMaxSize().touchDragScroll(listState),
+        state = listState,
         contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {

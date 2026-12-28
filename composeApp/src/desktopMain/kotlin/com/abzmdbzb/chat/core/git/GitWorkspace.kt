@@ -62,6 +62,24 @@ internal data class GitPatch(
 )
 
 internal class GitWorkspace(private val directory: File, private val executable: File? = findGit()) {
+    fun worktrees(): List<Pair<String, String>> {
+        val result = run(directory, "worktree", "list", "--porcelain", "-z", limit = 1024 * 1024)
+        check(!result.truncated && result.text.endsWith("\u0000\u0000")) { "工作树清单不完整" }
+        return result.text.split("\u0000\u0000").filter { it.isNotBlank() }.map { record ->
+            val fields = record.split('\u0000')
+            val path = fields.first().removePrefix("worktree ")
+            val branch = fields.firstOrNull { it.startsWith("branch ") }?.removePrefix("branch ")?.removePrefix("refs/heads/")
+            val head = fields.firstOrNull { it.startsWith("HEAD ") }?.removePrefix("HEAD ")?.take(9)
+            val label = buildList {
+                add(branch ?: if ("bare" in fields) "裸仓库" else "分离 HEAD")
+                if (head != null && head.any { it != '0' }) add(head)
+                if (fields.any { it.substringBefore(' ') == "locked" }) add("已锁定")
+                if (fields.any { it.substringBefore(' ') == "prunable" }) add("可清理")
+            }
+            path to label.joinToString(" · ")
+        }
+    }
+
     fun status(): GitSnapshot {
         check(directory.isDirectory) { "工作区目录不存在，请先选择本地项目。" }
         val location = run(directory, "rev-parse", "--show-toplevel", "--absolute-git-dir").text.trimEnd('\n', '\r').lines()

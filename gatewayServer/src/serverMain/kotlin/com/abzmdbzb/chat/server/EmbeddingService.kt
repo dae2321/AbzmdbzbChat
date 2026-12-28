@@ -58,16 +58,7 @@ class EmbeddingService(private val engine: GatewayEngine) {
                 if (prefix.isNotEmpty() && !model.startsWith(prefix)) prefix + model else model
             }
         }
-        val cached = cacheMutex.withLock {
-            if (autoRoutes.isNotEmpty() && nowMillis() - autoDiscoveredAt < 600_000L) autoRoutes else emptyList()
-        }
-        val discovered = if (cached.isNotEmpty()) cached else discover(config).also { pair ->
-            if (pair.first.isNotEmpty()) cacheMutex.withLock {
-                autoRoutes = pair.first
-                autoAliases = pair.second
-                autoDiscoveredAt = nowMillis()
-            }
-        }.first
+        val discovered = discover(config, catalogOnly = true).first
         return (declared + discovered.map { it.modelId }).distinct()
     }
 
@@ -91,19 +82,7 @@ class EmbeddingService(private val engine: GatewayEngine) {
                 if (outcome != null) return Result.success(outcome)
             }
             // 显式模型允许别名 / 大小写 / 省略前缀 / 单字符偏差：用已发现的嵌入模型做统一解析
-            val cached = cacheMutex.withLock {
-                if (autoRoutes.isEmpty()) null else autoRoutes to autoAliases
-            }
-            val discoveredPair = cached ?: run {
-                val pair = discover(config)
-                cacheMutex.withLock {
-                    autoRoutes = pair.first
-                    autoAliases = pair.second
-                    autoDiscoveredAt = nowMillis()
-                }
-                pair
-            }
-            val (routes, aliases) = discoveredPair
+            val (routes, aliases) = discover(config, catalogOnly = true)
             val availableIds = routes.map { it.modelId }.distinct()
             val validation = ModelValidator.validate(cleanModel, availableIds, aliases)
             val resolvedRoute = validation.exactId?.takeIf { validation.valid }
@@ -217,12 +196,12 @@ class EmbeddingService(private val engine: GatewayEngine) {
     }
 
     /** 并发发现各渠道的嵌入模型；每个渠道最多实际探测 2 个候选，避免对无效模型反复发请求。 */
-    private suspend fun discover(config: GatewayConfig): Pair<List<Route>, Map<String, List<String>>> {
+    private suspend fun discover(config: GatewayConfig, catalogOnly: Boolean = false): Pair<List<Route>, Map<String, List<String>>> {
         val list = providers(config)
         if (list.isEmpty()) return emptyList<Route>() to emptyMap()
         val parts = coroutineScope {
             list.map { provider ->
-                async { discoverProvider(provider) }
+                async { discoverProvider(provider, catalogOnly) }
             }.awaitAll()
         }
         val routes = parts.flatMap { it.routes }.sortedByDescending { scoreEmbeddingCandidate(it.modelId) }
@@ -235,7 +214,7 @@ class EmbeddingService(private val engine: GatewayEngine) {
         return routes to aliases.mapValues { (_, v) -> v.distinct() }
     }
 
-    private suspend fun discoverProvider(provider: ProviderConfig): ProviderDiscovery {
+    private suspend fun discoverProvider(provider: ProviderConfig, catalogOnly: Boolean): ProviderDiscovery {
         val keys = provider.keys.filter { it.enabled && it.apiKey.isNotBlank() }.sortedByDescending { it.weight }
         val key = keys.firstOrNull() ?: return ProviderDiscovery(emptyList(), emptyMap())
         val body = engine.fetchUpstreamModelsBody(provider, key, timeoutMs = 4_000L).getOrNull()
@@ -252,9 +231,19 @@ class EmbeddingService(private val engine: GatewayEngine) {
             .sortedByDescending { scoreEmbeddingCandidate(it.second) }
             .map { it.first }
             .distinctBy { it.wireModel }
-            .take(2)
 
-        for (route in candidates) {
+        fun aliasesFor(route: Route): List<String> {
+            val meta = parsedMeta[route.wireModel]
+                ?: parsedMeta[route.modelId]
+                ?: parsedMeta.entries.firstOrNull { normalizeEmbeddingId(it.key.substringAfterLast('/')) == normalizeEmbeddingId(route.wireModel) }?.value
+            return meta?.aliases.orEmpty().map { alias ->
+                val a = alias.trim()
+                if (prefix.isNotEmpty() && !a.startsWith(prefix)) prefix + a else a
+            }.filter { it.isNotBlank() && it != route.modelId }.distinct()
+        }
+        if (catalogOnly) return ProviderDiscovery(candidates, candidates.associate { it.modelId to aliasesFor(it) })
+
+        for (route in candidates.take(2)) {
             for (probeKey in keys.take(2)) {
                 val attempt = engine.embed(
                     provider = provider,
@@ -265,13 +254,7 @@ class EmbeddingService(private val engine: GatewayEngine) {
                     timeoutMs = 12_000L,
                 )
                 if (attempt.success) {
-                    val meta = parsedMeta[route.wireModel]
-                        ?: parsedMeta[route.modelId]
-                        ?: parsedMeta.entries.firstOrNull { normalizeEmbeddingId(it.key.substringAfterLast('/')) == normalizeEmbeddingId(route.wireModel) }?.value
-                    val aliases = meta?.aliases.orEmpty().map { alias ->
-                        val a = alias.trim()
-                        if (prefix.isNotEmpty() && !a.startsWith(prefix)) prefix + a else a
-                    }.filter { it.isNotBlank() && it != route.modelId }.distinct()
+                    val aliases = aliasesFor(route)
                     return ProviderDiscovery(listOf(route), if (aliases.isEmpty()) emptyMap() else mapOf(route.modelId to aliases))
                 }
                 val retryable = attempt.statusCode == 0 || attempt.statusCode == 401 || attempt.statusCode == 403 ||

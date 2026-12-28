@@ -37,7 +37,7 @@ class DesktopToolsTest {
     fun registersDesktopToolsWithApprovalFlags() {
         assertEquals(
             setOf(
-                "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "terminal_run", "web_fetch", "load_skill",
+                "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "terminal_run", "web_search", "web_fetch", "load_skill",
                 "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_eval",
                 "browser_scroll", "browser_screenshot", "browser_close",
                 "computer_screenshot", "computer_windows", "computer_scroll", "computer_clipboard_get",
@@ -193,6 +193,7 @@ class DesktopToolsTest {
             <html><head><style>.x{color:red}</style><script>alert('bad')</script></head>
             <body><h1>标题</h1><p>Hello &amp; World</p><ul><li>一</li><li>二</li></ul></body></html>
         """.trimIndent()
+        assertEquals("正文", DesktopTools.stripHtml("<nav>导航</nav><main><aside>推荐</aside><p>正文</p></main><footer>版权</footer>"))
         val text = DesktopTools.stripHtml(html)
         assertTrue(text.contains("标题"), text)
         assertTrue(text.contains("Hello & World"), text)

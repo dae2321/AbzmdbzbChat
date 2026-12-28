@@ -57,7 +57,7 @@ fun DiffBlock(change: FileChange, modifier: Modifier = Modifier, maxHeight: Dp =
             .background(colors.surfaceContainerLow)
             .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
             .heightIn(max = maxHeight)
-            .verticalScroll(scroll)
+            .verticalScroll(scroll).touchDragScroll(scroll)
             .padding(vertical = 6.dp),
     ) {
         lines.forEach { line ->

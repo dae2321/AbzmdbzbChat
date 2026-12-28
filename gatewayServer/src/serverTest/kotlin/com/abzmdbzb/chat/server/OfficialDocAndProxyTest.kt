@@ -30,6 +30,29 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class OfficialDocAndProxyTest {
+    @Test fun adaptiveRoutesShareNodesButIsolateOutcomes() {
+        val rank = NodeRank()
+        val options = mapOf("a" to 100L, "b" to 120L)
+        fun pick(m: String) = rank.pick(m, options, 100L)
+        check(pick("m") == "a")
+        rank.begin("a")
+        check(pick("m") == "b")
+        rank.end("a")
+        rank.sample("m", "a", 900L, 100L)
+        check(pick("m") == "b")
+        check(pick("other") == "a")
+        check(rank.pick("m", options, 4000000L) == "a")
+        check(rank.pick("m", emptyMap(), 100L) == null)
+    }
+
+    @Test fun probeRequiresPayload() {
+        check(!probeOutput("""data: {"choices":[{"delta":{"role":"assistant"}}]}"""))
+        check(!probeOutput("""{"error":{"message":"failed"}}"""))
+        check(!probeOutput("data: [DONE]"))
+        check(probeOutput("""data: {"choices":[{"delta":{"reasoning_content":"x"}}]}"""))
+        check(probeOutput("""{"choices":[{"message":{"content":"ok"}}]}"""))
+    }
+
     @Test
     fun nimOpenApiSchemaExtractsTiersSwitchBudgetAndMaxTokens(): Unit {
         val html = """

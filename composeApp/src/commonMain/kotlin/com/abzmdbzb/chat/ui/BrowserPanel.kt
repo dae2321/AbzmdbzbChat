@@ -67,6 +67,7 @@ import kotlinx.coroutines.withContext
  */
 @Composable
 fun BrowserPanel(
+    onQuote: (String) -> Unit,
     modifier: Modifier = Modifier,
     onClose: () -> Unit,
 ) {
@@ -82,6 +83,7 @@ fun BrowserPanel(
     var loading by remember { mutableStateOf(true) }
     var started by remember { mutableStateOf(false) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
+    var shared by remember { mutableStateOf(false) }
     val pendingScroll = remember { doubleArrayOf(0.0) }
     val scrollJob = remember { arrayOfNulls<Job>(1) }
 
@@ -158,6 +160,12 @@ fun BrowserPanel(
         }
     }
 
+    LaunchedEffect(shared, started) {
+        if (shared && started) browser.updates?.collect {
+            perform(updateAddress = address == pageUrl || address.isBlank(), showLoading = false) { browser.inspect() }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose { browser.close() }
     }
@@ -167,10 +175,20 @@ fun BrowserPanel(
             Modifier.fillMaxWidth().height(36.dp).padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(AppIcons.Globe, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+            if (browser.updates != null) StudioButton(if (shared) "切回个人" else "查看智能体", onClick = {
+                if (started && !loading) scope.launch {
+                    val target = !shared
+                    bitmap = null
+                    perform {
+                        browser.followAgent(target)
+                        browser.start(viewport.width.coerceAtLeast(320), viewport.height.coerceAtLeast(240))
+                    }
+                    shared = target
+                }
+            }, compact = true)
             Spacer(Modifier.width(7.dp))
             Text(
-                "内置浏览器",
+                if (shared) "智能体可读写" else "个人浏览器",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = colors.onSurfaceVariant,
@@ -192,6 +210,27 @@ fun BrowserPanel(
                 Text("加载中…", fontSize = 10.5.sp, color = colors.onSurfaceVariant.copy(alpha = 0.7f))
                 Spacer(Modifier.width(4.dp))
             }
+            if (started && !loading) StudioButton("引用正文", onClick = {
+                scope.launch {
+                    mutex.withLock {
+                        loading = true
+                        try {
+                            val text = withContext(Dispatchers.IO) { browser.pageText() }
+                            if (text.isBlank()) error = "当前网页没有可引用的正文"
+                            else {
+                                error = null
+                                onQuote("【网页资料，正文最多 8000 字符】\n$text")
+                            }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (failure: Exception) {
+                            error = failure.message ?: "网页正文读取失败"
+                        } finally {
+                            loading = false
+                        }
+                    }
+                }
+            }, compact = true)
             StudioIconButton(AppIcons.Close, "关闭内置浏览器", onClick = onClose, size = 26.dp)
         }
 

@@ -111,6 +111,8 @@ data class RemoteModelInfo(
     /** 上游声明的别名列表（请求别名时网关会解析为当前规范 ID） */
     val aliases: List<String> = emptyList(),
     val maxInputTokens: Int? = null,
+    val nativeVideo: Boolean = false,
+    val nativeAudio: Boolean? = null,
 )
 
 @Serializable
@@ -118,6 +120,7 @@ data class RemoteModelsResponse(
     val models: List<RemoteModelInfo> = emptyList(),
     val defaultModel: String = "",
     val serviceDefaults: Boolean = false,
+    val readOnlyEmbeddingCatalog: Boolean = false,
 )
 
 /** 图片 / 视频生成模型信息（与对话模型分开展示、分开选择）。 */

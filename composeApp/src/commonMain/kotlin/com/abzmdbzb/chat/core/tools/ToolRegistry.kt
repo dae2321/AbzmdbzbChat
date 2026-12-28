@@ -1,5 +1,6 @@
 package com.abzmdbzb.chat.core.tools
 
+import com.abzmdbzb.chat.model.ChatMedia
 import com.abzmdbzb.chat.model.FileChange
 import com.abzmdbzb.chat.model.ToolReceipt
 import com.abzmdbzb.chat.model.ToolStatus
@@ -22,12 +23,14 @@ data class ToolDef(
     val richHandler: ((JsonObject) -> ToolOutput)? = null,
 )
 
-/** 一次工具执行的完整结果：文本 + 可选的内联图片（base64）与文件改动记录。 */
+/** 一次工具执行的完整结果：文本 + 可选的内联图片（base64）、生成的图片/视频与文件改动记录。 */
 data class ToolOutput(
     val text: String,
     val imagesBase64: List<String> = emptyList(),
     val fileChanges: List<FileChange> = emptyList(),
     val receipt: ToolReceipt = ToolReceipt(ToolStatus.RETURNED),
+    /** 生图/生视频工具产出的媒体，会作为工具消息的一部分展示并随会话保存。 */
+    val media: List<ChatMedia> = emptyList(),
 )
 
 /** 工具注册表服务（服务名 `tools`）。工具本身由插件注册，卸载插件自动注销。 */

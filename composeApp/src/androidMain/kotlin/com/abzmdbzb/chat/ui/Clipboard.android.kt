@@ -163,7 +163,10 @@ private fun readContentAttachment(context: Context, uri: Uri): PastedAttachment?
     val looksImage = ext in IMAGE_EXTENSIONS || mime.startsWith("image/")
     val looksDoc = ext in DOCUMENT_EXTENSIONS || mime == "application/pdf" ||
         mime.contains("officedocument") || mime.contains("wordprocessingml") || mime.contains("spreadsheetml") || mime.contains("presentationml")
+    val video = ext == "mp4" || mime == "video/mp4"
+    val audio = ext in setOf("mp3", "wav") || mime in setOf("audio/mpeg", "audio/wav")
     val maxRead = when {
+        video || audio -> 4_500_000
         looksImage -> 32 * 1024 * 1024
         looksDoc -> 24 * 1024 * 1024
         else -> 2 * 1024 * 1024
@@ -177,6 +180,12 @@ private fun readContentAttachment(context: Context, uri: Uri): PastedAttachment?
         return imageAttachment(safeName, bytes, size)
     }
 
+    if (video || audio) {
+        val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return if (video) PastedAttachment(safeName, "video/mp4", size, kind = "video", videoBase64 = encoded)
+        else PastedAttachment(safeName, if (ext == "wav" || mime == "audio/wav") "audio/wav" else "audio/mpeg",
+            size, kind = "audio", audioBase64 = encoded)
+    }
     val isDocLike = looksDoc || DocumentTextExtractor.isTextLike(safeName, bytes)
     if (isDocLike) {
         val doc = DocumentTextExtractor.extract(safeName, bytes, 60_000)

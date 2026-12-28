@@ -635,6 +635,8 @@ class GatewayAutomation(private val controller: ServerController) {
             tools = meta.tools ?: tools,
             streaming = meta.streaming ?: streaming,
             vision = meta.vision ?: vision,
+            audioInput = meta.audioInput ?: audioInput,
+            videoInput = meta.videoInput ?: videoInput,
             reasoning = meta.reasoning ?: reasoning,
             reasoningSpec = detailed ?: previous ?: meta.reasoningSpec,
             aliases = aliasesFromProvider.ifEmpty { aliases },

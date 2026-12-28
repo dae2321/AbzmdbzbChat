@@ -13,6 +13,10 @@ data class BrowserSnapshot(
  * 在侧栏内渲染页面截图并转发点击、滚轮与导航操作。Android 端不支持。
  */
 interface EmbeddedBrowser {
+    val updates: kotlinx.coroutines.flow.StateFlow<Long>? get() = null
+    fun followAgent(enabled: Boolean) {}
+    fun inspect(): BrowserSnapshot = BrowserSnapshot()
+    fun pageText(): String = ""
     val supported: Boolean
     fun start(width: Int, height: Int): BrowserSnapshot
     fun navigate(rawUrl: String): BrowserSnapshot

@@ -23,6 +23,8 @@ data class UsageInfo(
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
     val totalTokens: Int = 0,
+    /** 输入中命中上游缓存的 token 数（OpenAI prompt_tokens_details.cached_tokens / Anthropic cache_read_input_tokens 等）；上游未返回时为 0。 */
+    val cachedTokens: Int = 0,
 )
 
 /** 用户随消息附加的图片或文件（图片以 PNG base64 保存在对话中，供视觉模型与历史回看）。 */
@@ -37,6 +39,8 @@ data class ChatAttachment(
     val imageBase64: String = "",
     /** 音频附件 base64：原生支持音频输入的模型（如 omni 系列）会直接收到 input_audio，不走内置转写。 */
     val audioBase64: String = "",
+    val videoBase64: String = "",
+    val videoTargetModel: String = "",
 )
 
 /** 生成式媒体结果（图片 / 视频）：图片以 base64 内嵌，视频保留网关文件路径与上游兜底 URL。 */
@@ -92,6 +96,7 @@ data class ChatMessage(
     val runId: String = "",
     val stepId: String = "",
     val attachmentReference: String = "",
+    val searchLinks: List<String> = emptyList(),
     val requestId: String = "",
     val attemptId: String = "",
     val attempts: Int = 0,

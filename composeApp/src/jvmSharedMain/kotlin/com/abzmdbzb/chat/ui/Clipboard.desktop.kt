@@ -71,6 +71,11 @@ private fun readFileAttachment(file: File): PastedAttachment? {
         val image = runCatching { ImageIO.read(file) }.getOrNull()
         if (image != null) return imageToAttachment(image, file.name, file.absolutePath, size)
     }
+    if (ext == "mp4" && size in 1L..4_500_000L) {
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        return PastedAttachment(file.name, "video/mp4", size, file.absolutePath, "video",
+            videoBase64 = Base64.getEncoder().encodeToString(bytes))
+    }
     if (ext in AUDIO_EXTENSIONS && size <= MAX_AUDIO_BYTES) {
         val bytes = runCatching { file.readBytes() }.getOrNull()
         if (bytes != null && bytes.isNotEmpty()) {

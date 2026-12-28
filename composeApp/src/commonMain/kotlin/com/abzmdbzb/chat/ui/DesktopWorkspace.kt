@@ -201,6 +201,8 @@ internal fun DesktopHeader(
                         DropdownMenuItem(text = { Text(if (conv.archived) "取消归档" else "归档对话") },
                             onClick = { menu = false; controller.archiveConversation(conv.id, !conv.archived) })
                         StudioDivider()
+                        DropdownMenuItem(text = { Text("会话统计悬浮窗") }, leadingIcon = { Icon(AppIcons.Pin, null, Modifier.size(16.dp)) },
+                            onClick = { menu = false; StatsFloatState.visible = !StatsFloatState.visible })
                         DropdownMenuItem(text = { Text("键盘快捷键") }, onClick = { menu = false; view.shortcuts = true })
                     }
                 }
@@ -212,7 +214,7 @@ internal fun DesktopHeader(
                 view.toggle(DesktopSidePanel.GIT)
             }
             WorkspaceAction(AppIcons.Terminal, "终端", view.terminal, labels, view::toggleTerminal)
-            WorkspaceAction(AppIcons.Overview, "任务", view.pane in listOf(DesktopSidePanel.OVERVIEW, DesktopSidePanel.CHANGES), labels) {
+            WorkspaceAction(AppIcons.Overview, "摘要", view.pane in listOf(DesktopSidePanel.OVERVIEW, DesktopSidePanel.CHANGES), labels) {
                 view.toggle(DesktopSidePanel.OVERVIEW)
             }
             WorkspaceAction(AppIcons.Globe, "浏览器", view.pane == DesktopSidePanel.BROWSER, labels = false) {

@@ -561,7 +561,8 @@ fun StudioDialog(
                     }
                     StudioDivider()
                     val body = Modifier.fillMaxWidth().weight(1f, fill = false)
-                    Column(modifier = (if (contentScrollable) body.verticalScroll(rememberScrollState()) else body)
+                    val bodyScroll = rememberScrollState()
+                    Column(modifier = (if (contentScrollable) body.verticalScroll(bodyScroll).touchDragScroll(bodyScroll) else body)
                         .padding(horizontal = 20.dp, vertical = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(13.dp), content = content)
                     StudioDivider()
@@ -636,8 +637,9 @@ fun StudioDialog(
                 StudioDivider()
 
                 // 内容
+                val dialogScroll = rememberScrollState()
                 val contentModifier = Modifier.fillMaxWidth().weight(1f, fill = false).let { m ->
-                    if (contentScrollable) m.verticalScroll(rememberScrollState()) else m
+                    if (contentScrollable) m.verticalScroll(dialogScroll).touchDragScroll(dialogScroll) else m
                 }
                 Column(
                     modifier = contentModifier.padding(horizontal = 22.dp, vertical = 18.dp),

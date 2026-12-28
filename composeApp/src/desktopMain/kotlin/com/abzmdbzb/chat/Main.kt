@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,15 +45,22 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import com.abzmdbzb.chat.core.app.SingleInstance
+import com.abzmdbzb.chat.core.store.platformDataDir
+import com.abzmdbzb.chat.ui.AppIcons
 import com.abzmdbzb.chat.ui.BrandLogo
 import com.abzmdbzb.chat.ui.GitPanel
 import com.abzmdbzb.chat.ui.LocalDesktopGit
 import com.abzmdbzb.chat.ui.LocalExplorer
 import com.abzmdbzb.chat.ui.ProjectFilesPanel
+import com.abzmdbzb.chat.ui.StatsFloatState
+import com.abzmdbzb.chat.ui.StatsFloatWindowContent
+import com.abzmdbzb.chat.ui.StudioIconButton
 import com.abzmdbzb.chat.ui.theme.AppTheme
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.Frame
+import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Rectangle
@@ -60,12 +68,23 @@ import java.awt.Toolkit
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.image.BufferedImage
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
 import javax.imageio.stream.MemoryCacheImageInputStream
 import kotlin.math.roundToInt
 
 fun main() {
+    val mainWindowRef = AtomicReference<java.awt.Window?>(null)
+    val singleInstance = SingleInstance.acquire(File(platformDataDir(), "client-ui.lock")) {
+        mainWindowRef.get()?.let { SingleInstance.bringToFront(it) }
+    }
+    if (singleInstance == null) return
+    try {
     application {
+        val appScope = rememberCoroutineScope()
+        val controller = remember { AppController(appScope) }
+        DisposableEffect(controller) { onDispose { controller.shutdown() } }
         val screen = Toolkit.getDefaultToolkit().screenSize
         val targetWdp = minOf(1440f, screen.width * 0.92f)
         val targetHdp = minOf(900f, screen.height * 0.86f)
@@ -79,6 +98,10 @@ fun main() {
         )
         val windowState = rememberWindowState(position = position, width = targetW, height = targetH)
         var isMaximized by remember { mutableStateOf(false) }
+        var normalBounds by remember { mutableStateOf<Rectangle?>(null) }
+        var mainBounds by remember { mutableStateOf<Rectangle?>(null) }
+        val initialDark = isSystemInDarkTheme()
+        var darkTheme by remember { mutableStateOf(initialDark) }
 
         Window(
             onCloseRequest = ::exitApplication,
@@ -89,33 +112,50 @@ fun main() {
             state = windowState,
         ) {
             DisposableEffect(window) {
+                mainWindowRef.set(window)
                 window.iconImage = createBrandWindowIcon()
+                mainBounds = window.bounds
                 // AWT 的 minimumSize 使用桌面逻辑坐标；此处与 dp 一致，不能再乘系统缩放。
                 window.minimumSize = Dimension(
                     minW.value.roundToInt().coerceAtMost(screen.width),
                     minH.value.roundToInt().coerceAtMost(screen.height),
                 )
+                // 无边框窗口用 MAXIMIZED_BOTH 会盖住 Windows 任务栏；系统级最大化也限制在工作区内。
+                window.maximizedBounds = screenWorkArea(window)
                 val listener = object : ComponentAdapter() {
                     override fun componentResized(e: ComponentEvent?) {
-                        isMaximized = (window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+                        val osMaximized = (window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+                        isMaximized = osMaximized || window.bounds == screenWorkArea(window)
+                        mainBounds = window.bounds
+                    }
+
+                    override fun componentMoved(e: ComponentEvent?) {
+                        mainBounds = window.bounds
                     }
                 }
                 window.addComponentListener(listener)
-                onDispose { window.removeComponentListener(listener) }
+                onDispose {
+                    if (mainWindowRef.get() === window) mainWindowRef.set(null)
+                    window.removeComponentListener(listener)
+                }
             }
 
             fun toggleMaximize() {
+                val area = screenWorkArea(window)
                 if (isMaximized || (window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH) {
                     window.extendedState = Frame.NORMAL
+                    normalBounds?.let { window.bounds = it }
                     isMaximized = false
                 } else {
-                    window.extendedState = Frame.MAXIMIZED_BOTH
+                    normalBounds = window.bounds
+                    window.extendedState = Frame.NORMAL
+                    window.bounds = area
                     isMaximized = true
                 }
             }
 
             val initialDark = isSystemInDarkTheme()
-            var darkTheme by remember { mutableStateOf(initialDark) }
+            // darkTheme 由 application 作用域持有，主窗口与统计悬浮窗共用同一主题
 
             AppTheme(darkTheme = darkTheme, desktopClient = true) {
                 val colors = MaterialTheme.colorScheme
@@ -159,7 +199,7 @@ fun main() {
                         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.8f)))
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             CompositionLocalProvider(LocalDesktopGit provides GitPanel, LocalExplorer provides ProjectFilesPanel) {
-                                App(onDarkThemeChanged = { darkTheme = it })
+                                App(onDarkThemeChanged = { darkTheme = it }, providedController = controller)
                             }
                         }
                     }
@@ -172,11 +212,92 @@ fun main() {
                 }
             }
         }
+
+        if (StatsFloatState.visible) {
+            val anchor = mainBounds
+            val floatPosition = remember {
+                val width = 340f
+                val x = if (anchor != null) anchor.x + anchor.width - width - 28f else screen.width - width - 28f
+                val y = if (anchor != null) anchor.y + 88f else 88f
+                WindowPosition.Absolute(x.coerceAtLeast(0f).dp, y.coerceAtLeast(0f).dp)
+            }
+            val floatState = rememberWindowState(position = floatPosition, width = 340.dp, height = 424.dp)
+            Window(
+                onCloseRequest = { StatsFloatState.visible = false },
+                title = "会话统计",
+                undecorated = true,
+                transparent = false,
+                resizable = false,
+                alwaysOnTop = StatsFloatState.pinned,
+                state = floatState,
+            ) {
+                AppTheme(darkTheme = darkTheme, desktopClient = true) {
+                    val colors = MaterialTheme.colorScheme
+                    Column(Modifier.fillMaxSize().background(colors.background)) {
+                        Row(
+                            Modifier.fillMaxWidth().height(38.dp)
+                                .pointerInput(window) {
+                                    detectDragGestures(
+                                        onDragStart = { dragOrigins.remove(window) },
+                                        onDragEnd = { dragOrigins.remove(window) },
+                                        onDragCancel = { dragOrigins.remove(window) },
+                                    ) { change, _ ->
+                                        change.consume()
+                                        val mouse = MouseInfo.getPointerInfo()?.location ?: return@detectDragGestures
+                                        window.location = dragWindowToCursor(window, mouse)
+                                    }
+                                }
+                                .padding(start = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BrandLogo(size = 14.dp)
+                            Spacer(Modifier.width(7.dp))
+                            Text("会话统计", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant)
+                            Spacer(Modifier.weight(1f))
+                            StudioIconButton(
+                                AppIcons.Pin,
+                                if (StatsFloatState.pinned) "取消置顶" else "置顶",
+                                onClick = { StatsFloatState.pinned = !StatsFloatState.pinned },
+                                active = StatsFloatState.pinned,
+                                size = 28.dp,
+                            )
+                            ChromeWindowButton(kind = "min", colors.onSurfaceVariant, colors.surfaceContainerHigh, Color.White) {
+                                window.extendedState = Frame.ICONIFIED
+                            }
+                            ChromeWindowButton(kind = "close", colors.onSurfaceVariant, Color(0xFFE81123), Color.White) {
+                                StatsFloatState.visible = false
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.8f)))
+                        Box(Modifier.fillMaxSize()) {
+                            StatsFloatWindowContent(controller)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    } finally {
+        singleInstance.close()
     }
 }
 
 /** 记录拖拽起点屏幕坐标与窗口左上角，避免拖拽过程抖动累积。 */
 private val dragOrigins = java.util.WeakHashMap<Frame, Pair<Point, Point>>()
+
+/** 当前窗口所在显示器的工作区（屏幕范围扣除任务栏/停靠栏），最大化时保证任务栏仍可见。 */
+private fun screenWorkArea(window: Frame): Rectangle {
+    val gc = window.graphicsConfiguration
+        ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
+    val bounds = gc.bounds
+    val insets = Toolkit.getDefaultToolkit().getScreenInsets(gc)
+    return Rectangle(
+        bounds.x + insets.left,
+        bounds.y + insets.top,
+        (bounds.width - insets.left - insets.right).coerceAtLeast(1),
+        (bounds.height - insets.top - insets.bottom).coerceAtLeast(1),
+    )
+}
 
 private fun dragWindowToCursor(window: Frame, mouse: Point): Point {
     val (startMouse, startWin) = dragOrigins[window] ?: run {

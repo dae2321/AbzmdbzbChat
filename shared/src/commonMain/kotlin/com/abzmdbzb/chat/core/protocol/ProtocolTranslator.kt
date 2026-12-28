@@ -73,6 +73,7 @@ class StreamParseState {
     var sawDone: Boolean = false
     var finished: Boolean = false
     var anthropicInputTokens: Int = 0
+    var anthropicCachedTokens: Int = 0
     /** Gemini / Ollama 的工具调用没有 index 字段，用自增序号区分 */
     var toolSeq: Int = 0
 }
@@ -160,7 +161,11 @@ object ProtocolTranslator {
                             put("role", m.role.openAiName())
                             val userImages = userImageBase64(m)
                             val userAudios = userAudioAttachments(m)
-                            if (m.role == Role.USER && (userImages.isNotEmpty() || userAudios.isNotEmpty())) {
+                            val userVideos = m.attachments.filter { it.kind == "video" && it.videoBase64.isNotBlank() &&
+                                (model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" ||
+                                    (it.videoTargetModel.isNotBlank() && (it.videoTargetModel == model || it.videoTargetModel.endsWith("/$model"))))
+                            }
+                            if (m.role == Role.USER && (userImages.isNotEmpty() || userAudios.isNotEmpty() || userVideos.isNotEmpty())) {
                                 putJsonArray("content") {
                                     val text = modelContent(m)
                                     if (text.isNotBlank()) addJsonObject {
@@ -174,6 +179,12 @@ object ProtocolTranslator {
                                         }
                                     }
                                     // 原生支持音频输入的模型（如 omni 系列）直接接收 input_audio，不做本地转写
+                                    userVideos.forEach { video ->
+                                        addJsonObject {
+                                            put("type", "video_url")
+                                            putJsonObject("video_url") { put("url", "data:video/mp4;base64,${video.videoBase64}") }
+                                        }
+                                    }
                                     userAudios.forEach { audio ->
                                         addJsonObject {
                                             put("type", "input_audio")
@@ -712,7 +723,8 @@ object ProtocolTranslator {
             }
             "message_start" -> {
                 val usage = obj["message"]?.let { it as? JsonObject }?.get("usage")?.let { it as? JsonObject }
-                state.anthropicInputTokens = usage?.int("input_tokens") ?: 0
+                state.anthropicInputTokens = usage?.anthropicPromptTokens() ?: 0
+                state.anthropicCachedTokens = usage?.anthropicCachedTokens() ?: 0
                 emptyList()
             }
             "message_delta" -> {
@@ -728,7 +740,7 @@ object ProtocolTranslator {
                 listOf(
                     ChatDelta(
                         finishReason = finish,
-                        usage = UsageInfo(state.anthropicInputTokens, out, state.anthropicInputTokens + out),
+                        usage = UsageInfo(state.anthropicInputTokens, out, state.anthropicInputTokens + out, state.anthropicCachedTokens),
                     )
                 )
             }
@@ -785,9 +797,7 @@ object ProtocolTranslator {
             "", "FINISH_REASON_UNSPECIFIED" -> null
             else -> raw.lowercase()
         }
-        val usage = obj["usageMetadata"]?.let { it as? JsonObject }?.let {
-            UsageInfo(it.int("promptTokenCount"), it.int("candidatesTokenCount"), it.int("totalTokenCount"))
-        }
+        val usage = obj["usageMetadata"]?.let { it as? JsonObject }?.toUsage()
         if (content.isEmpty() && reasoning.isEmpty() && finish == null && usage == null && toolDeltas.isEmpty()) return emptyList()
         return listOf(ChatDelta(content.toString(), reasoning.toString(), finish, usage, toolDeltas))
     }
@@ -853,8 +863,6 @@ object ProtocolTranslator {
                     }
                 }
                 val u = obj["usage"]?.let { it as? JsonObject }
-                val inTok = u?.int("input_tokens") ?: 0
-                val outTok = u?.int("output_tokens") ?: 0
                 ChatDelta(
                     content = content.toString(),
                     reasoning = reasoning.toString(),
@@ -863,7 +871,7 @@ object ProtocolTranslator {
                         "tool_use" -> "tool_calls"
                         else -> "stop"
                     },
-                    usage = UsageInfo(inTok, outTok, inTok + outTok),
+                    usage = u?.toUsage(),
                 )
             }
             ProtocolType.GEMINI -> {
@@ -882,7 +890,7 @@ object ProtocolTranslator {
                     content = content.toString(),
                     reasoning = reasoning.toString(),
                     finishReason = if (cand?.str("finishReason") == "MAX_TOKENS") "length" else "stop",
-                    usage = um?.let { UsageInfo(it.int("promptTokenCount"), it.int("candidatesTokenCount"), it.int("totalTokenCount")) },
+                    usage = um?.toUsage(),
                 )
             }
             ProtocolType.OLLAMA -> {
@@ -1072,9 +1080,35 @@ private fun JsonObject.str(key: String): String =
 private fun JsonObject.int(key: String): Int =
     (this[key] as? JsonPrimitive)?.intOrNull ?: 0
 
+/** Anthropic 的 input_tokens 不含缓存读取/写入，上下文实际输入需合并 cache_read_input_tokens 与 cache_creation_input_tokens。 */
+private fun JsonObject.anthropicPromptTokens(): Int =
+    int("input_tokens") + int("cache_read_input_tokens") + int("cache_creation_input_tokens")
+
+private fun JsonObject.anthropicCachedTokens(): Int = int("cache_read_input_tokens")
+
+/**
+ * 解析上游用量：兼容 OpenAI（prompt_tokens / prompt_tokens_details.cached_tokens / prompt_cache_hit_tokens）、
+ * Anthropic（input_tokens + 缓存读写 / cache_read_input_tokens）、Gemini（promptTokenCount / cachedContentTokenCount）。
+ */
 private fun JsonObject.toUsage(): UsageInfo {
-    val p = int("prompt_tokens").takeIf { it > 0 } ?: int("input_tokens")
-    val c = int("completion_tokens").takeIf { it > 0 } ?: int("output_tokens")
-    val t = int("total_tokens").takeIf { it > 0 } ?: (p + c)
-    return UsageInfo(p, c, t)
+    val cacheRead = int("cache_read_input_tokens")
+    val cacheWrite = int("cache_creation_input_tokens")
+    val prompt = int("prompt_tokens").takeIf { it > 0 } ?: run {
+        val input = int("input_tokens")
+        if (input > 0 || cacheRead > 0 || cacheWrite > 0) input + cacheRead + cacheWrite else int("promptTokenCount")
+    }
+    val completion = int("completion_tokens").takeIf { it > 0 }
+        ?: int("output_tokens").takeIf { it > 0 }
+        ?: int("candidatesTokenCount")
+    val total = int("total_tokens").takeIf { it > 0 } ?: (prompt + completion)
+    val promptDetails = this["prompt_tokens_details"] as? JsonObject
+    val inputDetails = this["input_tokens_details"] as? JsonObject
+    val cached = maxOf(
+        promptDetails?.int("cached_tokens") ?: 0,
+        inputDetails?.int("cached_tokens") ?: 0,
+        int("prompt_cache_hit_tokens"),
+        cacheRead,
+        int("cachedContentTokenCount"),
+    ).coerceIn(0, prompt.coerceAtLeast(0))
+    return UsageInfo(prompt, completion, total, cached)
 }
