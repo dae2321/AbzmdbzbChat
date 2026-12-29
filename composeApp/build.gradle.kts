@@ -66,8 +66,8 @@ android {
         applicationId = "com.abzmdbzb.chat"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = libs.versions.androidTargetSdk.get().toInt()
-        versionCode = 26
-        versionName = "1.8.0"
+        versionCode = 27
+        versionName = "1.8.1"
     }
 
     packaging {
@@ -100,7 +100,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "YunRuan"
-            packageVersion = "1.8.0"
+            packageVersion = "1.8.1"
             description = "YunRuan - remote gateway multi-model desktop client"
             vendor = "YunRuan"
             windows {
