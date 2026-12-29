@@ -17,6 +17,7 @@ class UpdateInstallScriptTest {
             null, "1234", "C:\\Users\\a b\\updates\\YunRuan-setup.exe",
             "C:\\Users\\a b\\App", "C:\\Temp\\u1", "YunRuan.exe", "exe",
         ) as String
+        assertTrue(setup.contains("chcp 65001 >nul"), setup)
         assertTrue(setup.contains("set \"APPPID=1234\""), setup)
         assertTrue(setup.contains("tasklist /FI \"PID eq %APPPID%\""), setup)
         assertTrue(setup.contains("start \"\" /wait \"%TARGET%\" /S"), setup)

@@ -83,7 +83,7 @@ fun main() {
     try {
     application {
         val appScope = rememberCoroutineScope()
-        val controller = remember { AppController(appScope) }
+        val controller = remember { AppController(appScope).apply { pirtenBackend = DesktopPirtenBackend() } }
         DisposableEffect(controller) { onDispose { controller.shutdown() } }
         val screen = Toolkit.getDefaultToolkit().screenSize
         val targetWdp = minOf(1440f, screen.width * 0.92f)

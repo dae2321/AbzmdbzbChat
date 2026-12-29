@@ -51,7 +51,7 @@ import com.abzmdbzb.chat.ui.theme.AppColors
 import com.abzmdbzb.chat.ui.theme.appMonoFont
 
 /**
- * 设置页「模型」分区：内置 YunRuan 网关 + 客户端直连第三方模型服务。
+ * 设置页「模型」分区：内置 YunRun 网关 + 客户端直连第三方模型服务。
  */
 @Composable
 fun ModelsTab(controller: AppController) {
@@ -117,7 +117,7 @@ fun ModelsTab(controller: AppController) {
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "YunRuan" + if (online) " · ${controller.remoteModels.size} 个可用模型" else if (checking) " · 正在连接" else "",
+                    "YunRun" + if (online) " · ${controller.remoteModels.size} 个可用模型" else if (checking) " · 正在连接" else "",
                     fontSize = 11.5.sp, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )

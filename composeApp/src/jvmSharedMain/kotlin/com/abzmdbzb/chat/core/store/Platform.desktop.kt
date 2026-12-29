@@ -138,20 +138,45 @@ actual fun openDownloadedUpdate(path: String): Result<Unit> = runCatching {
     }
 }
 
-/** 当前运行程序所在目录（jpackage 启动器优先，其次当前进程可执行文件所在目录）。 */
+/** 当前运行程序所在目录（jpackage 启动器优先，其次当前进程可执行文件所在目录；若从 runtime/bin 启动则回溯到应用根目录）。 */
 private fun desktopAppDir(): File? {
     val appPath = System.getProperty("jpackage.app-path")?.takeIf { it.isNotBlank() }
     if (appPath != null) return File(appPath).absoluteFile.parentFile
     val command = runCatching { ProcessHandle.current().info().command().orElse("") }.getOrDefault("")
-    if (command.isNotBlank()) return File(command).absoluteFile.parentFile
-    return null
+    if (command.isBlank()) return null
+    val binDir = File(command).absoluteFile.parentFile ?: return null
+    val parent = binDir.parentFile
+    if (binDir.name.equals("bin", ignoreCase = true) && parent?.name.equals("runtime", ignoreCase = true)) {
+        return parent?.parentFile ?: binDir
+    }
+    return binDir
 }
+
+private fun windowsRegistryInstallDir(): String? = runCatching {
+    val proc = ProcessBuilder("reg", "query", "HKCU\\Software\\YunRuan", "/v", "InstallDir")
+        .redirectErrorStream(true)
+        .start()
+    val out = proc.inputStream.bufferedReader().readText()
+    if (proc.waitFor() != 0) return null
+    out.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.startsWith("InstallDir", ignoreCase = true) }
+        ?.split(Regex("\\s{2,}|\\t"))
+        ?.lastOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
+}.getOrNull()
 
 actual fun isInstalledDesktopApp(): Boolean {
     if (platformName() != "windows") return false
     val dir = desktopAppDir() ?: return false
     // NSIS 安装包会把 uninstall.exe 写入安装目录；免安装 ZIP 解压目录没有该文件
-    return File(dir, "uninstall.exe").isFile
+    if (File(dir, "uninstall.exe").isFile) return true
+    // 兜底：比对 NSIS 写入的注册表 InstallDir 与当前运行目录
+    val regDir = windowsRegistryInstallDir() ?: return false
+    return runCatching {
+        File(regDir).canonicalPath.equals(dir.canonicalPath, ignoreCase = true)
+    }.getOrDefault(false)
 }
 
 actual fun installDownloadedUpdate(path: String): Result<Unit> = runCatching {
@@ -180,7 +205,7 @@ actual fun installDownloadedUpdate(path: String): Result<Unit> = runCatching {
                     exeName = exeName,
                     mode = mode,
                 ),
-                Charsets.US_ASCII,
+                Charsets.UTF_8,
             )
             val pb = ProcessBuilder("cmd.exe", "/c", script.absolutePath)
             pb.directory(tmpDir)
@@ -196,6 +221,7 @@ actual fun installDownloadedUpdate(path: String): Result<Unit> = runCatching {
 /** 更新辅助脚本：等当前进程退出后静默安装/解压覆盖，再重新启动客户端。路径直接写入脚本避免命令行引号问题。 */
 private fun windowsUpdateScript(pid: String, target: String, appDir: String, workDir: String, exeName: String, mode: String): String = listOf(
     "@echo off",
+    "chcp 65001 >nul",
     "setlocal",
     "set \"APPPID=$pid\"",
     "set \"TARGET=$target\"",

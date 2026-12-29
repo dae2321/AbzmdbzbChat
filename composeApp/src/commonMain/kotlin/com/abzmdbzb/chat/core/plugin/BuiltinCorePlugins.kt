@@ -24,6 +24,7 @@ fun builtinCorePlugins(
     includeTools: Boolean = true,
     supplementSearch: () -> Boolean = { false },
     mediaGenerationHost: MediaGenerationHost? = null,
+    extraTools: List<com.abzmdbzb.chat.core.tools.ToolDef> = emptyList(),
 ): List<Plugin> {
     val plugins = ArrayList<Plugin>()
     plugins += FunctionPlugin(
@@ -51,7 +52,7 @@ fun builtinCorePlugins(
     ) { ctx, _ ->
         val registry = ctx.require<ToolRegistry>("tools")
         val tools = BuiltinTools.all + platformToolDefs(supplementSearch) { AgentWorkspace.effectiveRoot } +
-            (mediaGenerationHost?.let { platformMediaToolDefs(it) }.orEmpty())
+            (mediaGenerationHost?.let { platformMediaToolDefs(it) }.orEmpty()) + extraTools
         for (tool in tools) {
             val dispose = registry.register(tool)
             ctx.onDispose("tool:${tool.name}") { dispose() }

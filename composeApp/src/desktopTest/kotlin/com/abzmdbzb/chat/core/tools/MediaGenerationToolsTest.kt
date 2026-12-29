@@ -85,6 +85,8 @@ class MediaGenerationToolsTest {
         assertTrue(!tools.first { it.name == "generate_image" }.readOnly)
         assertTrue(tools.first { it.name == "generate_image" }.parameters.toString().contains("aspect_ratio"))
         assertTrue(tools.first { it.name == "generate_video" }.parameters.toString().contains("seconds"))
+        assertTrue(tools.first { it.name == "generate_image" }.description.contains("设置中指定"))
+        assertTrue(tools.first { it.name == "generate_video" }.description.contains("设置中指定"))
 
         val registry = ToolRegistry()
         tools.forEach { registry.register(it) }
@@ -92,6 +94,7 @@ class MediaGenerationToolsTest {
         assertTrue(listed.contains("img-2（Test）"), listed)
         assertTrue(listed.contains("1:1、16:9、9:16"), listed)
         assertTrue(listed.contains("4–10 秒"), listed)
+        assertTrue(listed.contains("当前默认模型：图片=img-2，视频=vid-1"), listed)
     }
 
     @Test

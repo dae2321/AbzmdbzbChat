@@ -844,12 +844,20 @@ class GatewayHttpServer(
     private fun handleEmbeddingModels(ex: HttpExchange) {
         if (ex.requestMethod != "GET") return methodNotAllowed(ex, "GET")
         if (!authorized(ex)) return sendJson(ex, 401, """{"error":{"message":"访问令牌无效或缺失","type":"authentication_error"}}""")
-        val models = runBlocking { controller.embedding.discoveredModels(controller.config) }
+        val catalog = runBlocking { controller.embedding.discoveredModels(controller.config) }
         val body = buildJsonObject {
-            put("models", buildJsonArray { models.forEach { add(it) } })
+            put("models", buildJsonArray { catalog.available.forEach { add(it) } })
             putJsonArray("builtin") {
                 add("auto")
-                models.forEach { add(it) }
+                catalog.available.forEach { add(it) }
+            }
+            putJsonArray("unavailable") {
+                catalog.unavailable.forEach { (m, reason) ->
+                    addJsonObject {
+                        put("model", m)
+                        put("reason", reason)
+                    }
+                }
             }
         }.toString()
         sendJson(ex, 200, body)
@@ -857,14 +865,16 @@ class GatewayHttpServer(
 
     /**
      * POST /v1/embeddings、/api/embeddings：
-     * 请求体兼容 OpenAI 格式（model 可留空或填 auto，input 支持字符串或字符串数组，可选 dimensions）；
-     * 网关自动选择可用的上游嵌入模型（当前为 AMD Radeon 的 Qwen3-Embedding-8B），并返回 OpenAI 格式向量。
+     * 请求体兼容 OpenAI 格式（model 可留空或填 auto；input 支持字符串或字符串数组，图片嵌入可传 data:image URI；
+     * 可选 dimensions、input_type（query/passage，NIM 检索模型用）、modality（text/image/text_image，多模态嵌入用））。
+     * 显式模型严格按上游归属路由（nvidia/ 发 NIM、amd/ 发 AMD），失败返回该渠道真实错误；auto 时并发实测各渠道嵌入模型择优。
      */
     private fun handleEmbeddings(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendJson(ex, 401, """{"error":{"message":"访问令牌无效或缺失","type":"authentication_error"}}""")
         val raw = readBody(ex)
-        if (raw.length > 300_000) {
+        val hasImageData = "\"data:image/" in raw
+        if (raw.length > (if (hasImageData) 20_000_000 else 300_000)) {
             return sendJson(ex, 413, """{"error":{"message":"请求体过大","type":"invalid_request_error"}}""")
         }
         val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
@@ -892,8 +902,16 @@ class GatewayHttpServer(
             return sendJson(ex, 400, """{"error":{"message":"当前仅支持 encoding_format=float","type":"invalid_request_error"}}""")
         }
         val dimensions = root["dimensions"]?.jsonPrimitive?.intOrNull?.takeIf { it in 1..16384 }
+        val inputType = root["input_type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (inputType != null && inputType !in setOf("query", "passage")) {
+            return sendJson(ex, 400, """{"error":{"message":"input_type 只能是 query 或 passage","type":"invalid_request_error"}}""")
+        }
+        val modality = root["modality"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (modality != null && modality !in setOf("text", "image", "text_image")) {
+            return sendJson(ex, 400, """{"error":{"message":"modality 只能是 text、image 或 text_image","type":"invalid_request_error"}}""")
+        }
 
-        val result = runBlocking { controller.embedding.embed(controller.config, model, inputs, dimensions) }
+        val result = runBlocking { controller.embedding.embed(controller.config, model, inputs, dimensions, inputType, modality) }
         result.fold(
             onSuccess = { outcome ->
                 val promptTokens = (inputs.sumOf { it.length } / 3).coerceAtLeast(1)

@@ -277,7 +277,13 @@ class ModelProxyOptimizer(
                         .filter { it.value >= 2 && it.key !in skipped && !isNodeFailed(model, it.key, now) }
                         .take(5).forEach { options[it.key] = 6000L }
                 }
-                val name = rank.pick(model, options, now) ?: return null
+                val name = rank.pick(model, options, now)
+                if (name == null) {
+                    // 全部历史节点都在冷却或尚未测出可用节点：触发一次后台重测，
+                    // 避免后续重试一直回落到默认直连（可能正是故障路径）而反复首段超时。
+                    scheduleFailureOptimize(model)
+                    return null
+                }
                 val index = if (name == "DIRECT") -1 else
                     (MihomoProxyManager.MODEL_SLOTS - 1 downTo 0).firstOrNull { it !in slotOwners && it !in leased }
                         ?: return null
@@ -856,14 +862,18 @@ class ModelProxyOptimizer(
         val p = modelProvider(modelId) ?: return
         val ch = LegacyBridge.officialChannel(p) ?: return
         if (ch != "nvidia" && ch != "amd") return
-        if (s.modelOverrides[modelId] in setOf("node", "direct") || (ch == "nvidia" && s.policyMode == "per_model" && proxyManager.isRunning)) return
+        if (s.modelOverrides[modelId] in setOf("node", "direct")) return
+        // per_model 模式由 routeForAttempt 为每次重试独立选路并冷却失败节点，
+        // 不能由 handleModelFailure 直接 bindModelToNode 覆盖自动选路；但仍需触发
+        // 后台重测，避免所有节点冷却后连续多次首段超时而无恢复动作。
+        val perModelAuto = ch == "nvidia" && s.policyMode == "per_model" && proxyManager.isRunning
         val lower = errorText.lowercase()
         val isNetFail = statusCode == 0 || statusCode in 500..599 ||
             listOf("超时", "timeout", "timed out", "network", "连接", "connection", "ssl").any { lower.contains(it) }
         if (!isNetFail) return
         val now = nowMillis()
         val current = synchronized(lock) { assignments[modelId] }
-        if (current != null && !current.isDirect && current.slot >= 0 &&
+        if (!perModelAuto && current != null && !current.isDirect && current.slot >= 0 &&
             current.nodeName.isNotBlank() && current.nodeName != "DIRECT"
         ) {
             markNodeFailed(modelId, current.nodeName, now)
@@ -877,6 +887,12 @@ class ModelProxyOptimizer(
                 return
             }
         }
+        scheduleFailureOptimize(modelId)
+    }
+
+    /** 请求失败或无可用节点时，按模型维度节流触发后台重新择优。 */
+    private fun scheduleFailureOptimize(modelId: String) {
+        val now = nowMillis()
         val runNow = synchronized(lock) {
             val last = lastFailureOptimizeAt[modelId] ?: 0L
             if (now - last < 180_000L) {

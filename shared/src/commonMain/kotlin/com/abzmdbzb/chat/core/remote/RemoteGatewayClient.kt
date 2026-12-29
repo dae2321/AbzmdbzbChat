@@ -323,7 +323,7 @@ class RemoteGatewayClient(
                     url = "$url/api/embedding-models",
                     method = "GET",
                     headers = headers(token),
-                    readTimeoutMs = 8_000,
+                    readTimeoutMs = 45_000,
                 )
             )
             if (res.code == 404) return Result.success(emptyList())

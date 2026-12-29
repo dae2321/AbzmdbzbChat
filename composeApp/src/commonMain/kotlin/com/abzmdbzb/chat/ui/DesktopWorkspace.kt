@@ -116,7 +116,7 @@ internal fun WorkspaceAction(
     Row(
         Modifier.height(31.dp).clip(RoundedCornerShape(7.dp))
             .background(when {
-                active -> colors.primaryContainer
+                active -> colors.surfaceContainerHigh
                 hovered -> colors.surfaceContainer
                 else -> Color.Transparent
             })
@@ -125,8 +125,9 @@ internal fun WorkspaceAction(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, if (labels) null else text, Modifier.size(16.dp), tint = tint)
-        if (labels) Text(text, modifier = Modifier.padding(start = 6.dp), fontSize = 12.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = tint, maxLines = 1)
+        if (labels) Text(text, modifier = Modifier.padding(start = 6.dp), fontSize = 12.5.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = tint, maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -136,16 +137,16 @@ internal fun NavItem(icon: ImageVector, title: String, key: String, onClick: () 
     val hovered by interaction.collectIsHoveredAsState()
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().height(37.dp).clip(RoundedCornerShape(8.dp))
+        Modifier.fillMaxWidth().height(35.dp).clip(RoundedCornerShape(8.dp))
             .background(if (hovered) colors.surfaceContainerHigh else Color.Transparent)
             .hoverable(interaction).clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(17.dp), tint = colors.onSurface)
-        Text(title, Modifier.weight(1f).padding(start = 11.dp), fontSize = 13.sp, fontWeight = FontWeight.Medium,
+        Icon(icon, null, Modifier.size(17.dp), tint = if (hovered) colors.onSurface else colors.onSurfaceVariant)
+        Text(title, Modifier.weight(1f).padding(start = 11.dp), fontSize = 13.sp,
             color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(key, color = colors.onSurfaceVariant, fontFamily = appMonoFont(), fontSize = 10.5.sp)
+        if (key.isNotBlank()) Text(key, color = colors.onSurfaceVariant, fontFamily = appMonoFont(), fontSize = 11.sp, maxLines = 1)
     }
 }
 
@@ -160,9 +161,9 @@ internal fun DesktopHeader(
     var projectMenu by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val labels = maxWidth >= 810.dp
-        val showPath = maxWidth >= 645.dp
-        Row(Modifier.fillMaxWidth().height(51.dp).padding(horizontal = 12.dp),
+        val labels = maxWidth >= 840.dp
+        val showPath = maxWidth >= 560.dp
+        Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = if (maxWidth < 480.dp) 6.dp else 14.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
             StudioIconButton(AppIcons.Menu, "项目与对话  Ctrl+B", onClick = openSidebar, size = 31.dp)
             if (showPath) {
@@ -222,7 +223,6 @@ internal fun DesktopHeader(
             }
         }
     }
-    StudioDivider()
 }
 
 @Composable

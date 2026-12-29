@@ -372,7 +372,8 @@ class GatewayEngine(
 
     /**
      * 调用 OpenAI 兼容上游的 /embeddings 接口。
-     * dimensions 会在上游不支持时自动去掉后重试一次；模型 ID 按渠道配置剥离前缀。
+     * dimensions 会在上游不支持时自动去掉后重试一次；inputType / modality 按上游文档透传（NIM 的 query/passage、text/image 等）；
+     * 若上游明确拒绝 input_type 或 modality 参数（HTTP 400 且错误信息点名该字段），自动去掉对应字段重试；模型 ID 按渠道配置剥离前缀。
      */
     suspend fun embed(
         provider: ProviderConfig,
@@ -381,6 +382,8 @@ class GatewayEngine(
         inputs: List<String>,
         dimensions: Int? = null,
         timeoutMs: Long = 30_000L,
+        inputType: String? = null,
+        modality: String? = null,
     ): EmbeddingAttempt {
         if (inputs.isEmpty()) return EmbeddingAttempt(false, error = "嵌入输入不能为空")
         if (provider.protocol != ProtocolType.OPENAI) {
@@ -397,11 +400,13 @@ class GatewayEngine(
             put("Accept", "application/json")
             if (key.apiKey.isNotBlank()) put("Authorization", "Bearer ${key.apiKey.trim()}")
         }
-        fun requestBody(useDimensions: Boolean): String = buildJsonObject {
+        fun requestBody(useDimensions: Boolean, useInputType: Boolean, useModality: Boolean): String = buildJsonObject {
             put("model", wireModel)
             putJsonArray("input") { inputs.forEach { add(it) } }
             put("encoding_format", "float")
             if (useDimensions && dimensions != null && dimensions > 0) put("dimensions", dimensions)
+            if (useInputType && !inputType.isNullOrBlank()) put("input_type", inputType.trim())
+            if (useModality && !modality.isNullOrBlank()) put("modality", modality.trim())
         }.toString()
 
         fun parse(body: String): EmbeddingAttempt {
@@ -426,13 +431,31 @@ class GatewayEngine(
 
         return try {
             var useDims = dimensions != null && dimensions > 0
+            var useInputType = !inputType.isNullOrBlank()
+            var useModality = !modality.isNullOrBlank()
             var res = transportFor(provider).execute(
-                HttpRequest(url = url, method = "POST", headers = headers, body = requestBody(useDims), readTimeoutMs = timeoutMs)
+                HttpRequest(url = url, method = "POST", headers = headers, body = requestBody(useDims, useInputType, useModality), readTimeoutMs = timeoutMs)
             )
-            if (!res.isSuccessful && res.code == 400 && useDims) {
-                useDims = false
+            // 上游 400 时按报错点名的参数依次剥离重试（最多重试 3 次）
+            repeat(3) {
+                if (res.isSuccessful || res.code != 400) return@repeat
+                val lowerBody = res.body.lowercase()
+                var dropped = false
+                if (useDims && "dimensions" in lowerBody) {
+                    useDims = false
+                    dropped = true
+                }
+                if (useInputType && "input_type" in lowerBody) {
+                    useInputType = false
+                    dropped = true
+                }
+                if (useModality && "modality" in lowerBody) {
+                    useModality = false
+                    dropped = true
+                }
+                if (!dropped) return@repeat
                 res = transportFor(provider).execute(
-                    HttpRequest(url = url, method = "POST", headers = headers, body = requestBody(false), readTimeoutMs = timeoutMs)
+                    HttpRequest(url = url, method = "POST", headers = headers, body = requestBody(useDims, useInputType, useModality), readTimeoutMs = timeoutMs)
                 )
             }
             if (!res.isSuccessful) {

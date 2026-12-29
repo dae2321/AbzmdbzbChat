@@ -28,21 +28,21 @@ object MediaGenerationTools {
 
     private fun listModels(host: MediaGenerationHost) = ToolDef(
         name = "list_media_models",
-        description = "查看网关当前可用的图片生成模型、视频生成模型，以及每个模型支持的宽高比、画质/清晰度和视频时长范围。需要指定模型或参数、或想确认模型能力时先调用本工具；普通生成可省略，直接使用默认模型和默认参数。",
+        description = "查看网关当前可用的图片生成模型、视频生成模型，以及每个模型支持的宽高比、画质/清晰度、视频时长范围和当前生效的默认模型。需要切换模型或确认某个模型能力时调用；普通生成可省略，直接使用默认模型，参数由你自行决定。",
         parameters = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {}
         },
         handler = {
             val catalog = runBlocking { host.mediaCatalog() }
-            formatCatalog(catalog)
+            formatCatalog(catalog, host)
         },
         readOnly = true,
     )
 
     private fun generateImage(host: MediaGenerationHost) = ToolDef(
         name = "generate_image",
-        description = "生成图片并直接显示在对话中。用户要求画图、生图、制作海报/封面/插画/头像/表情包，或要求修改重画某张图片时调用。你必须理解用户意图，把需求改写成完整、具体的图片提示词（主体、构图、场景、风格、光线、配色、材质、文字要求等），并自行决定合适的模型、宽高比和画质；不要把提示词甩给用户手动生成。需要指定 model 或非默认 aspect_ratio/size 时，先调用 list_media_models 查看可用值；省略则使用默认值。调用成功后根据工具返回结果简洁说明，不要虚构未生成的内容。",
+        description = "生成图片并直接显示在对话中。用户要求画图、生图、制作海报/封面/插画/头像/表情包，或要求修改重画某张图片时调用。你必须理解用户意图，把需求改写成完整、具体的图片提示词（主体、构图、场景、风格、光线、配色、材质、文字要求等），并根据用户需求自行决定画面比例（aspect_ratio）和画质（size）。默认使用设置中指定的图片模型；只有用户明确要求其他模型，或默认模型不支持所需比例/画质时，才先调用 list_media_models 并传 model，否则不要传 model。调用成功后根据工具返回结果简洁说明，不要虚构未生成的内容。",
         parameters = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {
@@ -52,15 +52,15 @@ object MediaGenerationTools {
                 }
                 putJsonObject("model") {
                     put("type", "string")
-                    put("description", "图片模型 ID（可选）。可用值见 list_media_models；省略使用默认图片模型。")
+                    put("description", "图片模型 ID（可选）。默认使用设置中指定的图片模型；仅当用户明确要求其他模型或默认模型不支持所需参数时填写，可用值先查 list_media_models。")
                 }
                 putJsonObject("aspect_ratio") {
                     put("type", "string")
-                    put("description", "画面宽高比（可选），例如 1:1、16:9、9:16、3:4、4:3；必须在所选模型支持列表内，省略用默认值。")
+                    put("description", "画面宽高比（可选），根据用户需求自行设置，例如 1:1、16:9、9:16、3:4、4:3；必须在所选模型支持列表内，省略用模型默认值。")
                 }
                 putJsonObject("size") {
                     put("type", "string")
-                    put("description", "画质/分辨率档位（可选），例如 1K、2K、3K、4K；必须在所选模型支持列表内，省略用默认值。")
+                    put("description", "画质/分辨率档位（可选），根据用户需求自行设置，例如 1K、2K、3K、4K；必须在所选模型支持列表内，省略用模型默认值。")
                 }
             }
             put("required", buildJsonArray { add(JsonPrimitive("prompt")) })
@@ -109,7 +109,7 @@ object MediaGenerationTools {
 
     private fun generateVideo(host: MediaGenerationHost) = ToolDef(
         name = "generate_video",
-        description = "生成视频并直接显示在对话中（异步任务，可能等待数十秒到数分钟）。用户要求制作视频、短视频、动画、动态镜头或让某场景动起来时调用。你必须理解用户意图，把需求改写成完整、具体的视频提示词（主体与动作、场景、镜头运动、光线、风格、节奏等），并自行决定合适的模型、宽高比、清晰度和时长；不要把提示词甩给用户手动生成。需要指定 model 或非默认参数时，先调用 list_media_models 查看可用值；省略则使用默认值。调用成功后根据工具返回结果简洁说明，不要虚构未生成的内容。",
+        description = "生成视频并直接显示在对话中（异步任务，可能等待数十秒到数分钟）。用户要求制作视频、短视频、动画、动态镜头或让某场景动起来时调用。你必须理解用户意图，把需求改写成完整、具体的视频提示词（主体与动作、场景、镜头运动、光线、风格、节奏等），并根据用户需求自行决定画面比例（aspect_ratio）、清晰度（size）和视频时长（seconds）。默认使用设置中指定的视频模型；只有用户明确要求其他模型，或默认模型不支持所需时长/清晰度/比例时，才先调用 list_media_models 并传 model，否则不要传 model。调用成功后根据工具返回结果简洁说明，不要虚构未生成的内容。",
         parameters = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {
@@ -119,19 +119,19 @@ object MediaGenerationTools {
                 }
                 putJsonObject("model") {
                     put("type", "string")
-                    put("description", "视频模型 ID（可选）。可用值见 list_media_models；省略使用默认视频模型。")
+                    put("description", "视频模型 ID（可选）。默认使用设置中指定的视频模型；仅当用户明确要求其他模型或默认模型不支持所需参数时填写，可用值先查 list_media_models。")
                 }
                 putJsonObject("aspect_ratio") {
                     put("type", "string")
-                    put("description", "画面宽高比（可选），例如 16:9、9:16、1:1；必须在所选模型支持列表内，省略用默认值。")
+                    put("description", "画面宽高比（可选），根据用户需求自行设置，例如 16:9、9:16、1:1；必须在所选模型支持列表内，省略用模型默认值。")
                 }
                 putJsonObject("size") {
                     put("type", "string")
-                    put("description", "清晰度（可选），例如 720P、1080P、1K、2K；必须在所选模型支持列表内，省略用默认值。")
+                    put("description", "清晰度（可选），根据用户需求自行设置，例如 720P、1080P、1K、2K；必须在所选模型支持列表内，省略用模型默认值。")
                 }
                 putJsonObject("seconds") {
                     put("type", "integer")
-                    put("description", "视频时长（秒，可选）。必须在所选模型支持的最短/最长时长内，省略用默认值；超出范围会按模型上限/下限调整。")
+                    put("description", "视频时长（秒，可选），根据用户需求自行设置；必须在所选模型支持的最短/最长时长内，超出范围会按模型上限/下限调整，省略用模型默认值。")
                 }
             }
             put("required", buildJsonArray { add(JsonPrimitive("prompt")) })
@@ -238,7 +238,7 @@ object MediaGenerationTools {
         return options.firstOrNull() ?: fallback
     }
 
-    private fun formatCatalog(catalog: RemoteMediaModelsResponse): String {
+    private fun formatCatalog(catalog: RemoteMediaModelsResponse, host: MediaGenerationHost): String {
         if (catalog.models.isEmpty()) {
             throw IllegalStateException("网关暂未提供图片或视频生成模型，请确认服务端已配置生成渠道并已联网")
         }
@@ -262,7 +262,11 @@ object MediaGenerationTools {
                     appendLine("- ${modelLine(m)}")
                 }
             }
-            append("默认模型：图片=${catalog.defaultImageModel.ifBlank { "（目录首个）" }}，视频=${catalog.defaultVideoModel.ifBlank { "（目录首个）" }}")
+            val imageDefault = host.defaultsFor("image", catalog).model
+                .ifBlank { catalog.defaultImageModel.ifBlank { "（目录首个）" } }
+            val videoDefault = host.defaultsFor("video", catalog).model
+                .ifBlank { catalog.defaultVideoModel.ifBlank { "（目录首个）" } }
+            append("当前默认模型：图片=$imageDefault，视频=$videoDefault")
         }
     }
 

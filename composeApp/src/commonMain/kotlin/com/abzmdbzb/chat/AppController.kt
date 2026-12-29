@@ -6,8 +6,24 @@ import androidx.compose.runtime.setValue
 import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.chat.MobileChatPolicy
+import com.abzmdbzb.chat.core.agent.AgentRunResult
 import com.abzmdbzb.chat.core.agent.AgentRuntime
+import com.abzmdbzb.chat.core.agent.SmallModelResolution
+import com.abzmdbzb.chat.core.agent.SmallModelResolver
 import com.abzmdbzb.chat.core.agent.StreamingReply
+import com.abzmdbzb.chat.core.agent.SubagentHost
+import com.abzmdbzb.chat.core.agent.SubagentPolicy
+import com.abzmdbzb.chat.core.agent.SubagentRunInfo
+import com.abzmdbzb.chat.core.agent.SubagentRunInput
+import com.abzmdbzb.chat.core.agent.SubagentRunStatus
+import com.abzmdbzb.chat.core.agent.SubagentRunner
+import com.abzmdbzb.chat.core.agent.ToolRiskPolicy
+import com.abzmdbzb.chat.core.agent.subagentToolDef
+import com.abzmdbzb.chat.core.index.CodebaseHybridSearch
+import com.abzmdbzb.chat.core.index.CodebaseIndexData
+import com.abzmdbzb.chat.core.index.CodebaseIndexer
+import com.abzmdbzb.chat.core.index.CodebaseIndexStore
+import com.abzmdbzb.chat.core.index.codebaseSearchToolDef
 import com.abzmdbzb.chat.core.remote.StreamPhase
 import com.abzmdbzb.chat.core.remote.StreamProgress
 import com.abzmdbzb.chat.core.model.AgentModelPolicy
@@ -53,6 +69,8 @@ import com.abzmdbzb.chat.core.remote.RemoteVideoRequest
 import com.abzmdbzb.chat.core.skill.SkillCatalog
 import com.abzmdbzb.chat.core.model.newId
 import com.abzmdbzb.chat.core.remote.DirectApiBackend
+import com.abzmdbzb.chat.core.remote.PirtenBackend
+import com.abzmdbzb.chat.model.PirtenSession
 import com.abzmdbzb.chat.core.remote.RemoteHealth
 import com.abzmdbzb.chat.core.remote.RemoteGatewayClient
 import com.abzmdbzb.chat.core.remote.RemoteModelInfo
@@ -85,11 +103,15 @@ import com.abzmdbzb.chat.core.store.fileExists
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
+import com.abzmdbzb.chat.core.tools.BuiltinTools
 import com.abzmdbzb.chat.core.tools.MediaGenerationDefaults
 import com.abzmdbzb.chat.core.tools.MediaGenerationHost
 import com.abzmdbzb.chat.core.tools.MediaImageToolRequest
 import com.abzmdbzb.chat.core.tools.MediaVideoToolRequest
 import com.abzmdbzb.chat.core.tools.ToolDef
+import com.abzmdbzb.chat.core.tools.ToolOutput
+import com.abzmdbzb.chat.core.tools.ToolRegistry
+import com.abzmdbzb.chat.core.tools.platformToolDefs
 import com.abzmdbzb.chat.core.tools.previewFileChange
 import com.abzmdbzb.chat.core.tools.restoreFileChange
 import com.abzmdbzb.chat.model.ApprovalDecision
@@ -136,7 +158,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.io.encoding.Base64
@@ -243,11 +269,18 @@ private const val MEMORY_RECALL_MIN_SCORE = 0.42f
 class AppController internal constructor(private val scope: CoroutineScope, val workspaceMode: Boolean) {
     constructor(scope: CoroutineScope) : this(scope, isDesktopPlatform)
 
+    private val subagentTool: ToolDef by lazy { subagentToolDef { args -> executeSubagentTool(args) } }
+
+    private val codebaseSearchTool: ToolDef by lazy {
+        codebaseSearchToolDef { q, p, l -> runBlocking { performCodebaseSearch(q, p, l, null) } }
+    }
+
     val pluginManager = PluginManager(
         builtinCorePlugins(
             includeTools = workspaceMode,
             supplementSearch = { config.settings.duckDuckGoEnabled },
             mediaGenerationHost = if (workspaceMode) ControllerMediaGenerationHost() else null,
+            extraTools = if (workspaceMode) listOf(subagentTool, codebaseSearchTool) else emptyList(),
         ) + builtinUiPlugins()
     )
 
@@ -257,6 +290,43 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     private val remoteGateway = RemoteGatewayClient(gatewayHttp)
     private val builtInModels = RemoteGatewayClient(gatewayHttp, serviceDefaults = true)
     private val directApiBackend = DirectApiBackend(createHttpTransport())
+    internal var pirtenBackend: PirtenBackend? = null
+    private val pirtenKeys = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    val pirtenActive: Boolean get() = store.activeId.startsWith("pirten_")
+    val pirtenConnected: Boolean get() = pirtenActive && store.activeId in pirtenKeys
+
+    fun openPirten(key: String, create: Boolean) {
+        if (!workspaceMode || key.isBlank() || key.trim().any { it.isWhitespace() }) {
+            notice = "请在桌面端填写有效的 Pirten 密钥"
+            return
+        }
+        if (!create && !pirtenActive) return
+        val conv = if (create) emptyConversation(activeWorkspaceId(), PirtenBackend.MODEL).copy(
+            id = newId("pirten"), model = PirtenBackend.MODEL, title = "Pirten 编程",
+            pirten = PirtenSession(activeWorkspace().path.trim()),
+        ) else activeConversation()
+        if (create && conv.pirten?.directory.isNullOrBlank()) {
+            notice = "请先选择可公开的个人项目目录"
+            return
+        }
+        if (create) {
+            val next = store.copy(conversations = listOf(conv) + store.conversations, activeId = conv.id)
+            if (conversationStore.save(next).isFailure) {
+                notice = "无法保存 Pirten 新会话"
+                return
+            }
+            store = next
+        }
+        pirtenKeys[conv.id] = key.trim()
+        notice = null
+    }
+
+    fun disconnectPirten() {
+        if (!pirtenActive) return
+        pirtenKeys.remove(store.activeId)
+        if (generatingConversationId == store.activeId) stopGeneration()
+        notice = "已移除本会话的临时密钥"
+    }
     private val webSearchClient = BingWebSearchClient(createHttpTransport())
     private val pluginHttp = createHttpTransport()
     private val pluginMarketplace = PluginMarketplace(pluginHttp)
@@ -431,6 +501,9 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     private var memoryEntries: List<MemoryEntry> = emptyList()
     private var memoryLoaded = false
     private var memoryIndexJob: Job? = null
+    private val titleJobs = mutableMapOf<String, Job>()
+    private val manualTitleConvIds = mutableSetOf<String>()
+    private val autoTitleConvIds = mutableSetOf<String>()
     private val pendingMemoryIndexConvIds = LinkedHashSet<String>()
     private var initialMemoryScanStarted = false
     private val queryEmbeddingCache = LinkedHashMap<String, FloatArray>()
@@ -876,7 +949,7 @@ fun archivedConversations(): List<Conversation> =
     private fun chatModel(agent: AgentConfig?, fallback: String = selectedModel): String =
         agent?.model?.trim().orEmpty().ifBlank { fallback.trim() }
 
-    val activeChatModel: String get() = chatModel(chatAgent(activeConversation()))
+    val activeChatModel: String get() = if (pirtenActive) PirtenBackend.MODEL else chatModel(chatAgent(activeConversation()))
 
     fun chooseModel(model: String) {
         selectedModel = model.ifBlank { serviceDefaultModel }
@@ -964,12 +1037,11 @@ fun archivedConversations(): List<Conversation> =
             ?: list.first()
     }
 
-    fun chooseMediaModel(modelId: String) {
-        val model = mediaModels.firstOrNull { it.id == modelId } ?: return
+    private fun settingsWithMediaModel(model: RemoteMediaModel, explicit: Boolean): AppSettings {
         val settings = config.settings
-        val next = if (model.kind == "image") {
+        return if (model.kind == "image") {
             settings.copy(
-                imageModel = model.id,
+                imageModel = if (explicit) model.id else "",
                 imageAspectRatio = settings.imageAspectRatio.takeIf { it in model.aspectRatios }
                     ?: model.defaultAspectRatio.ifBlank { model.aspectRatios.firstOrNull().orEmpty() },
                 imageSize = settings.imageSize.takeIf { it in model.sizes }
@@ -977,13 +1049,35 @@ fun archivedConversations(): List<Conversation> =
             )
         } else {
             settings.copy(
-                videoModel = model.id,
+                videoModel = if (explicit) model.id else "",
                 videoAspectRatio = settings.videoAspectRatio.takeIf { it in model.aspectRatios }
                     ?: model.defaultAspectRatio.ifBlank { model.aspectRatios.firstOrNull().orEmpty() },
                 videoSize = settings.videoSize.takeIf { it in model.sizes }
                     ?: model.defaultSize.ifBlank { model.sizes.firstOrNull().orEmpty() },
                 videoSeconds = clampSeconds(settings.videoSeconds, model),
             )
+        }
+    }
+
+    fun chooseMediaModel(modelId: String) {
+        val model = mediaModels.firstOrNull { it.id == modelId } ?: return
+        updateSettings(settingsWithMediaModel(model, explicit = true))
+        tick()
+    }
+
+    /** 取消指定模型，恢复使用网关当前默认模型（模型不可用时仍自动回退）。 */
+    fun useGatewayDefaultMediaModel(kind: String) {
+        val image = kind == "image"
+        val list = availableMediaModels(if (image) "image" else "video")
+        val preferred = if (image) defaultImageModel else defaultVideoModel
+        val target = list.firstOrNull { it.id == preferred } ?: list.firstOrNull()
+        val settings = config.settings
+        val next = if (target != null) {
+            settingsWithMediaModel(target, explicit = false)
+        } else if (image) {
+            settings.copy(imageModel = "")
+        } else {
+            settings.copy(videoModel = "")
         }
         updateSettings(next)
         tick()
@@ -1232,6 +1326,10 @@ fun archivedConversations(): List<Conversation> =
     }
 
     internal fun forkConversation(messageId: String) {
+        if (pirtenActive) {
+            notice = "Pirten 会话不复制历史，请新建独立任务"
+            return
+        }
         if (!workspaceMode) return
         val branch = activeConversation().branchAt(messageId)
         if (branch == null) {
@@ -1247,6 +1345,10 @@ fun archivedConversations(): List<Conversation> =
 
     /** 移除指定用户提问及其之后的全部消息与对应运行记录；返回被移除的提问。 */
     private fun truncateFromMessage(convId: String, msgId: String): ChatMessage? {
+        if (convId.startsWith("pirten_")) {
+            notice = "Codex 原生线程保留历史，请直接追加更正"
+            return null
+        }
         val conv = store.conversations.firstOrNull { it.id == convId } ?: return null
         val index = conv.messages.indexOfFirst { it.id == msgId && it.role == Role.USER && !it.guidance }
         if (index < 0) return null
@@ -1297,6 +1399,10 @@ fun archivedConversations(): List<Conversation> =
 
     /** 删除指定用户提问及其同一轮的后续助手/工具消息，保留更早的对话。 */
     fun deleteUserMessage(convId: String, msgId: String): Boolean {
+        if (convId.startsWith("pirten_")) {
+            notice = "无法单独删除 Codex 原生线程中的一轮，请直接追加更正"
+            return false
+        }
         if (generatingConversationId == convId) {
             notice = "正在生成，请先停止后再删除"
             return false
@@ -1361,6 +1467,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     fun deleteConversation(id: String) {
+        pirtenKeys.remove(id)
         val activeDeleted = store.activeId == id
         if (generatingConversationId == id) stopGeneration()
         drafts.remove(id)
@@ -1390,6 +1497,8 @@ fun archivedConversations(): List<Conversation> =
 
     fun renameConversation(id: String, title: String) {
         val newTitle = title.trim().ifBlank { "新对话" }
+        manualTitleConvIds.add(id)
+        synchronized(titleJobs) { titleJobs.remove(id)?.cancel() }
         store = store.copy(conversations = store.conversations.map {
             if (it.id == id) it.copy(title = newTitle, updatedAt = nowMillis()) else it
         })
@@ -1621,6 +1730,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     private suspend fun indexConversationMemory(convId: String) {
+        if (convId.startsWith("pirten_")) return
         ensureMemoryLoaded()
         val conv = store.conversations.firstOrNull { it.id == convId }
         val existingById = memoryEntries.filter { it.conversationId == convId }.associateBy { it.id }
@@ -1993,10 +2103,10 @@ fun archivedConversations(): List<Conversation> =
 
     private fun queuedTarget(conv: Conversation, media: String = ""): QueueTarget {
         val agent = if (media.isEmpty()) chatAgent(conv) else null
-        val key = if (media.isEmpty()) chatModel(agent)
+        val key = if (conv.id.startsWith("pirten_")) PirtenBackend.MODEL else if (media.isEmpty()) chatModel(agent)
             else effectiveMediaModel(media)?.id.orEmpty()
         val providerId = if (media.isEmpty()) parseDirectModelKey(key)?.first else null
-        val url = if (providerId == null) config.settings.gatewayUrl
+        val url = if (conv.id.startsWith("pirten_")) PirtenBackend.URL else if (providerId == null) config.settings.gatewayUrl
             else config.directProviders.firstOrNull { it.id == providerId }?.baseUrl.orEmpty()
         return QueueTarget(
             model = key, endpoint = url,
@@ -2015,6 +2125,72 @@ fun archivedConversations(): List<Conversation> =
         activate: Boolean = true,
     ): SendResult = startMessage(raw, pastedAttachments, targetConversationId, activate)
 
+    private fun startPirten(conv: Conversation, text: String, activate: Boolean): SendResult {
+        val runner = pirtenBackend ?: return SendResult.REJECTED
+        val token = pirtenKeys[conv.id] ?: return SendResult.REJECTED
+        val session = conv.pirten ?: PirtenSession(workspaceFor(conv).path.trim())
+        val user = ChatMessage(role = Role.USER, content = text)
+        val reply = ChatMessage(role = Role.ASSISTANT, model = "Pirten / ${PirtenBackend.MODEL}", generationStartedAtMs = nowMillis())
+        val updated = conv.copy(messages = conv.messages + user + reply, updatedAt = nowMillis(), pirten = session,
+            title = if (conv.messages.isEmpty()) text.lineSequence().first().take(24) else conv.title)
+        if (!admitConversation(updated, activate)) return SendResult.REJECTED
+        val readOnly = config.settings.agentAccessMode == AgentAccessMode.READ_ONLY
+        generationStartedAtMs = reply.generationStartedAtMs
+        generatingConversationId = conv.id
+        generatingMessageId = reply.id
+        generationStatus = "正在连接本机 Codex CLI"
+        guidanceAvailable = false
+        chatJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var failure: String? = null
+            try {
+                yield()
+                runner.run(conv.id, session, token, text, readOnly, persist = { state ->
+                    val current = store.conversations.firstOrNull { it.id == conv.id } ?: throw CancellationException()
+                    check(admitConversation(current.copy(pirten = state), false)) { "会话检查点保存失败，已暂停" }
+                }, render = { content, status, usage ->
+                    generationStatus = status
+                    updateMessage(conv.id, reply.id, false) {
+                        it.copy(content = content, usage = usage ?: it.usage,
+                            generationDurationMs = (nowMillis() - reply.generationStartedAtMs).coerceAtLeast(1L))
+                    }
+                }, approve = { name, details ->
+                    val request = PendingToolApproval(newId("codex"), name, "Codex CLI 请求本次授权", details,
+                        workspace = session.directory, model = reply.model, goal = text, deferred = CompletableDeferred())
+                    pendingApproval = request
+                    try {
+                        request.deferred.await() == ApprovalDecision.ALLOW_ONCE &&
+                            generatingConversationId == conv.id && pirtenKeys[conv.id] == token &&
+                            workspaceFor(updated).path.trim() == session.directory &&
+                            config.settings.agentAccessMode != AgentAccessMode.READ_ONLY
+                    } finally {
+                        if (pendingApproval?.id == request.id) pendingApproval = null
+                    }
+                })
+            } catch (e: CancellationException) {
+                failure = "已停止 Codex 任务，保留当前对话"
+                throw e
+            } catch (e: Exception) {
+                failure = if (e is IllegalStateException) e.message?.replace(token, "[已隐藏]") ?: "Codex 任务中断"
+                    else "无法连接本机 Codex CLI，请检查安装、项目权限和独立配置。未切换上游。"
+            } finally {
+                updateMessage(conv.id, reply.id, true) {
+                    it.copy(error = failure, generationStartedAtMs = 0L, generationDurationMs = nowMillis() - reply.generationStartedAtMs)
+                }
+                if (failure != null) {
+                    notice = failure
+                    if (queuedMessages.isNotEmpty()) queuePaused = true
+                }
+                generatingMessageId = null
+                generatingConversationId = null
+                generationStartedAtMs = 0L
+                generationStatus = ""
+                stopping = false
+                dispatchNextQueuedMessage()
+            }
+        }
+        return SendResult.ACCEPTED
+    }
+
     private fun startMessage(
         raw: String,
         pastedAttachments: List<PastedAttachment> = emptyList(),
@@ -2031,6 +2207,24 @@ fun archivedConversations(): List<Conversation> =
         val conv = if (targetConversationId != null) {
             store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
         } else activeConversation()
+        val pirten = conv.id.startsWith("pirten_")
+        if (pirten) {
+            val reason = when {
+                !desktopUi || conv.id !in pirtenKeys -> "请从侧栏「Pirten 编程」为本会话填写临时密钥"
+                pirtenBackend == null -> "当前平台未接入本机 Codex CLI"
+                text.contains(pirtenKeys.getValue(conv.id)) || PirtenBackend.secret.containsMatchIn(text) -> "消息可能含有密钥，已阻止发送"
+                conv.pirten != null && conv.pirten.directory != workspaceFor(conv).path.trim() -> "请恢复此 Codex 会话原来的项目目录"
+                workspaceFor(conv).path.isBlank() -> "请先选择可公开的个人项目目录"
+                conv.runs.any { it.workspaceDir != workspaceFor(conv).path.trim() } -> "项目目录已变更，请恢复原目录或新建 Pirten 会话"
+                attachments.isNotEmpty() -> "Pirten 仅接收文字，请使用项目内的本地文件工具"
+                original != null -> "Pirten 不重复发送历史提问，请直接补充任务"
+                else -> null
+            }
+            if (reason != null) {
+                notice = reason
+                return SendResult.REJECTED
+            }
+        }
         if (!desktopUi && (attachments.any { it.kind !in setOf("image", "text", "audio", "video") } ||
                 pastedAttachments.any { it.kind == "text" && it.textContent.isBlank() })) {
             notice = "无法读取这个附件。请选择图片或能提取文字的文档。"
@@ -2054,6 +2248,7 @@ fun archivedConversations(): List<Conversation> =
             )
             return SendResult.QUEUED
         }
+        if (pirten) return startPirten(conv, text, activate)
         val agent = chatAgent(conv)
         // 桌面端：智能体提示词优先，其后追加用户自定义系统提示词；
         // 移动端为豆包式纯对话：明确声明无 Agent/工具能力，避免旧会话历史诱导模型自称具备本地工具。
@@ -2266,8 +2461,10 @@ fun archivedConversations(): List<Conversation> =
                             )
                         },
                     )
-                    if (run.success) session.finish()
-                    else finalizeStopped(updated.id, if (run.needsReview) TaskStage.REVIEW else TaskStage.FAILED, run.error ?: "任务未完成")
+                    if (run.success) {
+                        session.finish()
+                        maybeGenerateConversationTitle(updated.id, isFirstUser, title, text, model, run.content)
+                    } else finalizeStopped(updated.id, if (run.needsReview) TaskStage.REVIEW else TaskStage.FAILED, run.error ?: "任务未完成")
                 } catch (ce: CancellationException) {
                     finalizeStopped(updated.id, TaskStage.CANCELLED, "已停止生成")
                 } catch (t: Throwable) {
@@ -2392,6 +2589,9 @@ fun archivedConversations(): List<Conversation> =
                         generationStartedAtMs = 0L,
                     )
                 }
+                if (result.success) {
+                    maybeGenerateConversationTitle(updated.id, isFirstUser, title, text, model, result.content)
+                }
             } catch (ce: CancellationException) {
                 updateMessage(updated.id, assistantMsg.id, persist = true) { m ->
                     m.copy(
@@ -2458,22 +2658,17 @@ fun archivedConversations(): List<Conversation> =
                 ?: list.firstOrNull { it.id == preferredId }
                 ?: list.firstOrNull()
                 ?: return MediaGenerationDefaults()
-            fun pick(requested: String, options: List<String>, modelDefault: String, fallback: String): String {
+            fun pick(options: List<String>, modelDefault: String, fallback: String): String {
                 val allowed = options.filter { it.isNotBlank() }
-                fun inOptions(value: String) = value.isNotBlank() && (allowed.isEmpty() || allowed.any { it.equals(value, true) })
-                val chosen = requested.takeIf { inOptions(it) } ?: modelDefault.takeIf { inOptions(it) } ?: allowed.firstOrNull().orEmpty()
+                val chosen = modelDefault.takeIf {
+                    it.isNotBlank() && (allowed.isEmpty() || allowed.any { o -> o.equals(it, true) })
+                } ?: allowed.firstOrNull().orEmpty()
                 if (chosen.isBlank()) return fallback
                 return allowed.firstOrNull { it.equals(chosen, true) } ?: chosen
             }
-            val ratio = pick(
-                if (kind == "image") settings.imageAspectRatio else settings.videoAspectRatio,
-                model.aspectRatios, model.defaultAspectRatio, if (kind == "image") "1:1" else "16:9",
-            )
-            val size = pick(
-                if (kind == "image") settings.imageSize else settings.videoSize,
-                model.sizes, model.defaultSize, if (kind == "image") "1K" else "720P",
-            )
-            val seconds = if (kind == "video") clampSeconds(settings.videoSeconds.takeIf { it > 0 } ?: 5, model) else 0
+            val ratio = pick(model.aspectRatios, model.defaultAspectRatio, if (kind == "image") "1:1" else "16:9")
+            val size = pick(model.sizes, model.defaultSize, if (kind == "image") "1K" else "720P")
+            val seconds = if (kind == "video") clampSeconds(5, model) else 0
             return MediaGenerationDefaults(model.id, ratio, size, seconds)
         }
 
@@ -2626,6 +2821,7 @@ fun archivedConversations(): List<Conversation> =
         val conv = if (targetConversationId != null) {
             store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
         } else activeConversation()
+        if (conv.id.startsWith("pirten_")) return SendResult.REJECTED
         if (generatingConversationId != null) {
             if (queuedMessages.size >= 20) {
                 notice = "排队消息已达上限（20 条），请等待当前回复完成"
@@ -2938,6 +3134,10 @@ fun archivedConversations(): List<Conversation> =
     }
 
     fun sendGuidance(raw: String, pastedAttachments: List<PastedAttachment> = emptyList()): SendResult {
+        if (pirtenActive && pastedAttachments.isNotEmpty()) {
+            notice = "Pirten 仅接收文字引导"
+            return SendResult.REJECTED
+        }
         val text = raw.trim()
         if (text.isEmpty() && pastedAttachments.isEmpty()) return SendResult.REJECTED
         val conv = activeConversation()
@@ -3003,8 +3203,10 @@ fun archivedConversations(): List<Conversation> =
         queuePaused = queuedMessages.isNotEmpty()
         if (queuePaused) notice = "已暂停排队，待发送消息已保留"
         guidanceAvailable = false
+        val stoppedConvId = generatingConversationId
         chatJob?.cancel()
         rejectPendingApproval()
+        if (stoppedConvId != null) subagentHost.cancelForConversation(stoppedConvId)
     }
 
     /** 打开对话产物中的本地文件（未能打开时在提示条里说明原因）。 */
@@ -3048,6 +3250,737 @@ fun archivedConversations(): List<Conversation> =
         val newConv = conv.copy(messages = conv.messages + msg, updatedAt = nowMillis())
         store = store.copy(conversations = store.conversations.map { if (it.id == convId) newConv else it })
         if (persist) conversationStore.save(store).onFailure { notice = "会话未能保存。${it.message.orEmpty()}" }
+    }
+
+    // ------------------------------------------------------------------
+    // 子智能体（#32）与代码库索引（#33）
+    // ------------------------------------------------------------------
+
+    var subagentRuns by mutableStateOf<List<SubagentRunInfo>>(emptyList())
+        private set
+
+    var codeIndexBuilding by mutableStateOf(false)
+        private set
+    var codeIndexStatus by mutableStateOf("")
+        private set
+    var codeIndexFileCount by mutableStateOf(0)
+        private set
+    var codeIndexChunkCount by mutableStateOf(0)
+        private set
+
+    private var codeIndexJob: Job? = null
+    private val codeIndexMutex = Mutex()
+    private val approvalMutex = Mutex()
+    private val codeIndexCacheLock = Any()
+    private val codeIndexCache = LinkedHashMap<String, CodebaseIndexData>()
+    private val codeIndexLastBuiltAt = HashMap<String, Long>()
+    private val subagentExtraLock = Any()
+    private val subagentTranscripts = LinkedHashMap<String, List<ChatMessage>>()
+    private val subagentFileChanges = LinkedHashMap<String, List<FileChange>>()
+
+    private val subagentRunner = object : SubagentRunner {
+        override suspend fun run(
+            run: SubagentRunInfo,
+            agent: AgentConfig,
+            accessMode: AgentAccessMode,
+            report: (progress: String, toolCountDelta: Int) -> Unit,
+        ): AgentRunResult = runSubagentChild(run, agent, accessMode, report)
+    }
+
+    private val subagentHost: SubagentHost by lazy {
+        SubagentHost(
+            parentScope = scope,
+            maxConcurrent = 4,
+            currentGlobalAccessMode = { config.settings.agentAccessMode },
+            runner = subagentRunner,
+            onRunsChanged = { list -> subagentRuns = list },
+            onBackgroundResult = { info -> deliverSubagentBackgroundResult(info) },
+        )
+    }
+
+    fun subagentTranscript(runId: String): List<ChatMessage> = synchronized(subagentExtraLock) {
+        subagentTranscripts[runId].orEmpty()
+    }
+
+    fun cancelSubagent(runId: String): Boolean = subagentHost.cancel(runId, "用户已取消子任务")
+
+    private fun executeSubagentTool(args: JsonObject): ToolOutput {
+        val task = (args["task"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull.orEmpty().trim()
+        val typeInput = (args["agent_type"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+            ?: (args["type"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+            ?: (args["agent"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+            ?: "general"
+        val background = (args["run_in_background"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            ?.equals("true", ignoreCase = true) == true
+
+        val session = activeAgentSession
+        val conv = if (session != null) store.conversations.firstOrNull { it.id == session.convId } else activeConversation()
+        val workspaceDir = session?.task?.workspaceDir?.ifBlank { null }
+            ?: conv?.let { workspaceFor(it).path.trim().ifBlank { effectiveWorkspaceDir() } }
+            ?: effectiveWorkspaceDir()
+        val parentConvId = session?.convId ?: conv?.id.orEmpty()
+        val parentMode = session?.task?.accessMode?.let { name -> AgentAccessMode.entries.firstOrNull { it.name == name } }
+            ?: config.settings.agentAccessMode
+        val parentModel = session?.task?.model?.ifBlank { null } ?: chatModel(conv?.let { chatAgent(it) })
+        val parentCallId = activeTools.lastOrNull { it.toolName == "subagent" }?.callId.orEmpty()
+
+        val handle = subagentHost.launch(
+            SubagentRunInput(
+                task = task,
+                typeInput = typeInput,
+                parentConversationId = parentConvId,
+                parentToolCallId = parentCallId,
+                workspaceDir = workspaceDir,
+                parentModel = parentModel,
+                parentAccessMode = parentMode,
+                parentJob = chatJob.takeIf { it?.isActive == true },
+            ),
+            customAgents = agents(),
+            background = background,
+        )
+        if (!handle.success) {
+            return ToolOutput(text = "启动子智能体失败：${handle.error.orEmpty()}", receipt = ToolReceipt(ToolStatus.FAILED, readOnly = true))
+        }
+
+        if (background) {
+            val info = handle.run!!
+            return ToolOutput(
+                text = "已启动后台子智能体（id=${handle.runId}，类型 ${info.typeName}）。它会独立并行工作，完成后结果自动回传当前会话；你可以先继续处理其他部分。",
+                receipt = ToolReceipt(ToolStatus.RETURNED, readOnly = true),
+            )
+        }
+
+        val finalInfo = try {
+            runBlocking { handle.awaitResult() }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            null
+        } ?: subagentHost.getRun(handle.runId)
+
+        val files = synchronized(subagentExtraLock) { subagentFileChanges[handle.runId].orEmpty() }
+        return when (finalInfo?.status) {
+            SubagentRunStatus.COMPLETED -> ToolOutput(
+                text = "子智能体（${finalInfo.typeName}）已完成任务并返回结果：\n\n${finalInfo.result}",
+                fileChanges = files,
+                receipt = ToolReceipt(ToolStatus.RETURNED, readOnly = true),
+            )
+            SubagentRunStatus.CANCELLED -> ToolOutput(
+                text = "子智能体（${finalInfo.typeName}）已取消。",
+                receipt = ToolReceipt(ToolStatus.CANCELLED, readOnly = true),
+            )
+            else -> ToolOutput(
+                text = "子智能体（${finalInfo?.typeName ?: typeInput}）执行未完成：${finalInfo?.error ?: "未知原因"}\n部分输出：${finalInfo?.result.orEmpty().take(1500)}",
+                fileChanges = files,
+                receipt = ToolReceipt(ToolStatus.FAILED, readOnly = true),
+            )
+        }
+    }
+
+    private suspend fun runSubagentChild(
+        run: SubagentRunInfo,
+        agent: AgentConfig,
+        accessMode: AgentAccessMode,
+        report: (progress: String, toolCountDelta: Int) -> Unit,
+    ): AgentRunResult {
+        val modelKey = agent.model.trim().ifBlank { run.model }
+        val target = resolveModelTarget(modelKey)
+            ?: return AgentRunResult(success = false, error = "子智能体模型服务不可用：$modelKey")
+        val registryAndTools = buildSubagentToolRegistry(run.typeId, accessMode, run.workspaceDir)
+        val registry = registryAndTools.first
+        val tools = registryAndTools.second
+        val modelMeta = modelInfo(target.model)
+        val systemPrompt = SubagentPolicy.buildSystemPrompt(agent, run.workspaceDir)
+        val childSettings = config.settings.copy(systemPrompt = systemPrompt)
+        val runSettings = if (target.backend === builtInModels) childSettings
+            else AgentModelPolicy.applyForAgent(childSettings, target.model, modelMeta)
+        val childCfg = config.copy(settings = runSettings)
+        val session = SubagentChildSession(run, accessMode, report)
+        try {
+            val skills = runCatching {
+                withContext(Dispatchers.Default) { SkillCatalog.discover(run.workspaceDir, config.settings.skillsDir) }
+            }.getOrDefault(emptyList())
+            report("开始子任务推理", 0)
+            val runtime = AgentRuntime(
+                engine = target.backend,
+                registry = registry,
+                maxSteps = 30,
+                contextTokens = modelMeta?.contextLength?.takeIf { it > 0 } ?: 0,
+            )
+            return runtime.run(
+                config = childCfg,
+                model = target.model,
+                history = listOf(ChatMessage(role = Role.USER, content = run.task, runId = run.id)),
+                tools = tools,
+                session = session,
+                skills = skills,
+                accessMode = accessMode,
+                displayModel = target.displayModel,
+                maxOutputTokens = modelMeta?.maxOutputTokens?.takeIf { it > 0 },
+            )
+        } finally {
+            synchronized(subagentExtraLock) {
+                subagentTranscripts[run.id] = session.snapshotMessages()
+                subagentFileChanges[run.id] = session.fileChanges.toList()
+                while (subagentTranscripts.size > 40) {
+                    val oldest = subagentTranscripts.keys.first()
+                    subagentTranscripts.remove(oldest)
+                    subagentFileChanges.remove(oldest)
+                }
+            }
+        }
+    }
+
+    private fun buildSubagentToolRegistry(
+        typeId: String,
+        accessMode: AgentAccessMode,
+        workspaceDir: String,
+    ): Pair<ToolRegistry, List<ToolDef>> {
+        val registry = ToolRegistry()
+        val boundCodeSearch = codebaseSearchToolDef { q, p, l ->
+            runBlocking { performCodebaseSearch(q, p, l, workspaceDir) }
+        }
+        val base = BuiltinTools.all +
+            platformToolDefs(supplementSearch = { config.settings.duckDuckGoEnabled }, workspaceDir = { workspaceDir }) +
+            listOf(boundCodeSearch)
+        val baseNames = base.map { it.name }.toSet()
+        val extras = pluginManager.toolRegistry?.list().orEmpty().filter {
+            it.name != "subagent" && it.name !in baseNames && (accessMode != AgentAccessMode.READ_ONLY || it.readOnly)
+        }
+        val filtered = SubagentPolicy.filterTools(typeId, accessMode, base + extras)
+            .filter { it.name != "subagent" }
+            .distinctBy { it.name }
+        for (tool in filtered) registry.register(tool)
+        return registry to filtered
+    }
+
+    private inner class SubagentChildSession(
+        private val runInfo: SubagentRunInfo,
+        private val childAccessMode: AgentAccessMode,
+        private val report: (progress: String, toolCountDelta: Int) -> Unit,
+    ) : AgentSession {
+        private val lock = Any()
+        private val messages = ArrayList<ChatMessage>()
+        private var stepId = ""
+        private var approvedTool = ""
+        val fileChanges = mutableListOf<FileChange>()
+
+        fun snapshotMessages(): List<ChatMessage> = synchronized(lock) { messages.toList() }
+
+        override suspend fun onAssistantStart(model: String): String {
+            val id = newId("substep")
+            stepId = id
+            approvedTool = ""
+            report("模型推理中", 0)
+            synchronized(lock) {
+                messages += ChatMessage(id = id, stepId = id, runId = runInfo.id, role = Role.ASSISTANT, model = model)
+            }
+            return id
+        }
+
+        override suspend fun onStepResponse(messageId: String, result: com.abzmdbzb.chat.core.engine.ChatResult) {
+            val actual = result.model.takeIf { it.isNotBlank() && parseDirectModelKey(runInfo.model) == null }
+            if (actual != null) {
+                synchronized(lock) {
+                    val idx = messages.indexOfFirst { it.id == messageId }
+                    if (idx >= 0) messages[idx] = messages[idx].copy(model = actual)
+                }
+            }
+        }
+
+        override suspend fun onAssistantDelta(messageId: String, content: String, reasoning: String, usage: UsageInfo?) {
+            synchronized(lock) {
+                val idx = messages.indexOfFirst { it.id == messageId }
+                if (idx >= 0) messages[idx] = messages[idx].copy(content = content, reasoning = reasoning, usage = usage ?: messages[idx].usage)
+            }
+        }
+
+        override suspend fun onAssistantDone(
+            messageId: String,
+            content: String,
+            reasoning: String,
+            toolCalls: List<ToolCallItem>,
+            finishReason: String?,
+            usage: UsageInfo?,
+            error: String?,
+        ) {
+            synchronized(lock) {
+                val idx = messages.indexOfFirst { it.id == messageId }
+                if (idx >= 0) {
+                    messages[idx] = messages[idx].copy(
+                        content = content.ifEmpty { messages[idx].content },
+                        reasoning = reasoning.ifEmpty { messages[idx].reasoning },
+                        toolCalls = toolCalls,
+                        usage = usage ?: messages[idx].usage,
+                        error = error,
+                    )
+                }
+            }
+        }
+
+        override suspend fun onToolStart(call: ToolCallItem, argsJson: String) {
+            approvedTool = ""
+            report("正在执行 ${call.name}", 1)
+        }
+
+        override suspend fun onToolResult(
+            call: ToolCallItem,
+            argsJson: String,
+            result: String,
+            ok: Boolean,
+            durationMs: Long,
+            fileChanges: List<FileChange>,
+            receipt: ToolReceipt,
+            media: List<ChatMedia>,
+        ): ChatMessage {
+            if (fileChanges.isNotEmpty()) synchronized(lock) { this.fileChanges.addAll(fileChanges) }
+            report("已完成 ${call.name}", 0)
+            val msg = ChatMessage(
+                role = Role.TOOL, runId = runInfo.id, stepId = stepId,
+                content = result, toolCallId = call.id, toolName = call.name, toolArgs = argsJson,
+                toolOk = ok, toolReceipt = receipt, toolDurationMs = durationMs,
+                fileChanges = fileChanges, media = media,
+            )
+            synchronized(lock) { messages += msg }
+            return msg
+        }
+
+        override suspend fun beforeToolExecution(call: ToolCallItem, tool: ToolDef, approval: String): String? {
+            currentCoroutineContext().ensureActive()
+            val effective = SubagentPolicy.minMode(childAccessMode, config.settings.agentAccessMode)
+            return when {
+                !config.settings.agentEnabled -> "Agent 功能已关闭，子智能体停止执行。"
+                store.conversations.none { it.id == runInfo.parentConversationId } -> "父会话已不存在，子智能体停止执行。"
+                effective == AgentAccessMode.READ_ONLY && !tool.readOnly -> "当前权限为只读，子智能体不可执行 ${tool.name}。"
+                effective != AgentAccessMode.AUTO && tool.requiresApproval && approvedTool != tool.name ->
+                    "子智能体工具授权未确认，未执行 ${tool.name}。"
+                else -> null
+            }
+        }
+
+        override suspend fun requestApproval(tool: ToolDef, args: JsonObject): Boolean =
+            requestApprovalDecision(tool, args) != ApprovalDecision.REJECT
+
+        override suspend fun requestApprovalDecision(tool: ToolDef, args: JsonObject): ApprovalDecision {
+            val effective = SubagentPolicy.minMode(childAccessMode, config.settings.agentAccessMode)
+            val decision = requestSubagentApproval(
+                runInfo = runInfo,
+                tool = tool,
+                args = args,
+                workspaceDir = runInfo.workspaceDir,
+                effectiveMode = effective,
+            )
+            if (decision != ApprovalDecision.REJECT) approvedTool = tool.name
+            return decision
+        }
+    }
+
+    private suspend fun requestSubagentApproval(
+        runInfo: SubagentRunInfo,
+        tool: ToolDef,
+        args: JsonObject,
+        workspaceDir: String,
+        effectiveMode: AgentAccessMode,
+    ): ApprovalDecision {
+        if (!config.settings.agentEnabled || effectiveMode == AgentAccessMode.READ_ONLY) return ApprovalDecision.REJECT
+        val conv = store.conversations.firstOrNull { it.id == runInfo.parentConversationId }
+        if (tool.name in config.settings.alwaysAllowTools || tool.name in conv?.approvedTools.orEmpty()) {
+            return if (tool.name in config.settings.alwaysAllowTools) ApprovalDecision.ALLOW_ALWAYS else ApprovalDecision.ALLOW_CONVERSATION
+        }
+        if (effectiveMode == AgentAccessMode.AUTO) return ApprovalDecision.ALLOW_ONCE
+        if (effectiveMode == AgentAccessMode.REVIEW &&
+            !ToolRiskPolicy.requiresUserConfirmation(tool.name, args, workspaceDir)
+        ) {
+            val reviewed = reviewSubagentToolCall(runInfo, tool, args, workspaceDir)
+            if (reviewed == ApprovalDecision.ALLOW_ONCE) return reviewed
+        }
+
+        approvalMutex.lock()
+        try {
+            val liveMode = SubagentPolicy.minMode(runInfo.accessMode, config.settings.agentAccessMode)
+            if (liveMode == AgentAccessMode.READ_ONLY) return ApprovalDecision.REJECT
+            if (liveMode == AgentAccessMode.AUTO) return ApprovalDecision.ALLOW_ONCE
+            val preview = previewFileChange(tool.name, args, workspaceDir)
+            val approval = PendingToolApproval(
+                id = newId("appr"),
+                toolName = tool.name,
+                description = tool.description,
+                args = args.toString(),
+                diffPreview = preview,
+                workspace = workspaceDir,
+                model = modelLabel(runInfo.model),
+                goal = "[子智能体 ${runInfo.typeName}] ${runInfo.task.take(180)}",
+                deferred = CompletableDeferred(),
+            )
+            pendingApproval = approval
+            val decision = try {
+                approval.deferred.await()
+            } finally {
+                if (pendingApproval?.id == approval.id) pendingApproval = null
+            }
+            currentCoroutineContext().ensureActive()
+            when (decision) {
+                ApprovalDecision.ALLOW_CONVERSATION -> {
+                    val current = store.conversations.firstOrNull { it.id == runInfo.parentConversationId }
+                    if (current != null && tool.name !in current.approvedTools) {
+                        val updated = current.copy(approvedTools = current.approvedTools + tool.name)
+                        val next = store.copy(conversations = store.conversations.map { if (it.id == current.id) updated else it })
+                        store = next
+                        conversationStore.save(next)
+                    }
+                }
+                ApprovalDecision.ALLOW_ALWAYS -> {
+                    if (tool.name !in config.settings.alwaysAllowTools) {
+                        updateSettings(config.settings.copy(alwaysAllowTools = config.settings.alwaysAllowTools + tool.name))
+                    }
+                }
+                else -> Unit
+            }
+            return decision
+        } finally {
+            approvalMutex.unlock()
+        }
+    }
+
+    private suspend fun reviewSubagentToolCall(
+        runInfo: SubagentRunInfo,
+        tool: ToolDef,
+        args: JsonObject,
+        workspaceDir: String,
+    ): ApprovalDecision? {
+        val prompt = buildString {
+            append("你是本地 Agent 的操作审查员。只根据以下事实判断这次子智能体工具调用是否属于低风险、且符合任务目标。\n")
+            append("工作目录：$workspaceDir\n")
+            append("子任务目标：").append(runInfo.task.take(300)).append('\n')
+            append("工具：${tool.name}\n说明：${tool.description.take(300)}\n参数：${args.toString().take(1200)}\n")
+            append("规则：工作区外写入、删除、破坏性命令、联网下载执行、提交表单或操控鼠标键盘一律不允许。")
+            append("只输出严格 JSON：{\"allow\":true} 或 {\"allow\":false}，不要解释。")
+        }
+        val smallTarget = resolveSmallModelTarget(runInfo.model)
+        val result = withTimeoutOrNull(12_000L) {
+            (smallTarget?.first ?: remoteGateway).chat(
+                config = config,
+                model = smallTarget?.second ?: runInfo.model,
+                messages = listOf(ChatMessage(role = Role.USER, content = prompt)),
+                systemPrompt = "你是谨慎的本地操作审查员，只输出 JSON。",
+                temperature = 0f,
+                maxTokens = 40,
+            )
+        } ?: return null
+        if (!result.success) return null
+        val answer = result.content
+        val allow = Regex("\"allow\"\\s*:\\s*true", RegexOption.IGNORE_CASE).containsMatchIn(answer) &&
+            !Regex("\"allow\"\\s*:\\s*false", RegexOption.IGNORE_CASE).containsMatchIn(answer)
+        return if (allow) ApprovalDecision.ALLOW_ONCE else null
+    }
+
+    private suspend fun deliverSubagentBackgroundResult(runInfo: SubagentRunInfo) {
+        if (!runInfo.background) return
+        val summary = if (runInfo.status == SubagentRunStatus.COMPLETED) {
+            "后台子智能体（${runInfo.typeName}）已完成任务。\n\n任务：${runInfo.task.take(200)}\n\n结果：\n${runInfo.result.ifBlank { "（子智能体未返回文本）" }}"
+        } else {
+            "后台子智能体（${runInfo.typeName}）未正常完成（${runInfo.error ?: runInfo.status.name}）。\n\n任务：${runInfo.task.take(160)}\n\n已产出内容：\n${runInfo.result.take(1000)}"
+        }
+        val session = activeAgentSession
+        if (session != null && session.convId == runInfo.parentConversationId &&
+            generatingConversationId == runInfo.parentConversationId
+        ) {
+            val msg = ChatMessage(role = Role.USER, content = summary, guidance = true, runId = session.task.id)
+            val conv = store.conversations.firstOrNull { it.id == runInfo.parentConversationId } ?: return
+            val next = store.copy(conversations = store.conversations.map {
+                if (it.id == conv.id) it.copy(messages = it.messages + msg, updatedAt = nowMillis()) else it
+            })
+            store = next
+            conversationStore.save(next)
+            session.enqueueGuidance(msg)
+            notice = "后台子智能体已回传结果，将纳入当前任务下一步"
+        } else {
+            val msg = ChatMessage(role = Role.ASSISTANT, content = summary, model = runInfo.model)
+            val conv = store.conversations.firstOrNull { it.id == runInfo.parentConversationId } ?: return
+            val next = store.copy(conversations = store.conversations.map {
+                if (it.id == conv.id) it.copy(messages = it.messages + msg, updatedAt = nowMillis()) else it
+            })
+            store = next
+            conversationStore.save(next)
+            notice = if (runInfo.status == SubagentRunStatus.COMPLETED) "后台子智能体已完成，结果已回传到会话" else "后台子智能体未完成，已回传详情"
+        }
+    }
+
+    private fun currentCodebaseWorkspaceDir(): String =
+        activeWorkspace().path.trim().ifBlank {
+            workspaceFor(activeConversation()).path.trim().ifBlank { effectiveWorkspaceDir() }
+        }
+
+    fun codebaseWorkspaceDir(): String = currentCodebaseWorkspaceDir()
+
+    fun refreshCodebaseIndexStats() {
+        val dir = currentCodebaseWorkspaceDir()
+        if (dir.isBlank()) return
+        scope.launch(Dispatchers.Default) {
+            val data = loadCachedCodeIndex(dir)
+            codeIndexFileCount = data.fileCount
+            codeIndexChunkCount = data.chunks.size
+            if (!codeIndexBuilding && codeIndexStatus.isBlank()) {
+                codeIndexStatus = if (data.chunks.isEmpty()) "尚未为当前工作区构建代码索引" else "已索引 ${data.fileCount} 个文件、${data.chunks.size} 个片段"
+            }
+        }
+    }
+
+    fun buildCodebaseIndex(forceRebuild: Boolean = false) {
+        if (!workspaceMode) return
+        if (codeIndexJob?.isActive == true) {
+            notice = "代码库索引正在构建中…"
+            return
+        }
+        val dir = currentCodebaseWorkspaceDir()
+        if (dir.isBlank()) {
+            codeIndexStatus = "请先设置当前工作区目录"
+            return
+        }
+        codeIndexBuilding = true
+        codeIndexStatus = "正在扫描并分块工作区代码…"
+        codeIndexJob = scope.launch {
+            codeIndexMutex.lock()
+            try {
+                val data = withContext(Dispatchers.Default) {
+                    buildCodebaseIndexInternal(dir, forceRebuild, allowUnembedded = false) { total, embedded ->
+                        codeIndexStatus = "正在构建向量索引：已处理 $embedded / $total 个片段（已复用未变化片段缓存）"
+                    }
+                }
+                codeIndexFileCount = data.fileCount
+                codeIndexChunkCount = data.chunks.size
+                codeIndexStatus = "索引完成：${data.fileCount} 个文件，${data.chunks.size} 个代码片段（可混合语义+关键词检索）"
+            } catch (ce: CancellationException) {
+                codeIndexStatus = "代码库索引构建已取消"
+                throw ce
+            } catch (t: Throwable) {
+                codeIndexStatus = "索引构建失败：${t.message ?: "未知错误"}"
+                notice = codeIndexStatus
+            } finally {
+                codeIndexMutex.unlock()
+                codeIndexBuilding = false
+            }
+        }
+    }
+
+    fun rebuildCodebaseIndex() = buildCodebaseIndex(forceRebuild = true)
+
+    fun clearCodebaseIndex() {
+        codeIndexJob?.cancel()
+        codeIndexJob = null
+        codeIndexBuilding = false
+        val dir = currentCodebaseWorkspaceDir()
+        synchronized(codeIndexCacheLock) {
+            codeIndexCache.remove(dir)
+            codeIndexLastBuiltAt.remove(dir)
+        }
+        runBlocking(Dispatchers.Default) {
+            runCatching { CodebaseIndexStore(dir, platformDataDir()).clear() }
+        }
+        codeIndexFileCount = 0
+        codeIndexChunkCount = 0
+        codeIndexStatus = "已清除当前工作区的代码库索引"
+        notice = "已清除当前工作区的代码库索引"
+    }
+
+    private fun cacheCodeIndex(dir: String, data: CodebaseIndexData) {
+        synchronized(codeIndexCacheLock) {
+            codeIndexCache.remove(dir)
+            codeIndexCache[dir] = data
+            while (codeIndexCache.size > 2) codeIndexCache.remove(codeIndexCache.keys.first())
+            codeIndexLastBuiltAt[dir] = nowMillis()
+        }
+    }
+
+    private suspend fun loadCachedCodeIndex(dir: String): CodebaseIndexData {
+        synchronized(codeIndexCacheLock) { codeIndexCache[dir] }?.let { return it }
+        val loaded = withContext(Dispatchers.Default) { CodebaseIndexStore(dir, platformDataDir()).load() }
+        synchronized(codeIndexCacheLock) {
+            codeIndexCache[dir] = loaded
+            while (codeIndexCache.size > 2) codeIndexCache.remove(codeIndexCache.keys.first())
+        }
+        return loaded
+    }
+
+    private suspend fun buildCodebaseIndexInternal(
+        dir: String,
+        forceRebuild: Boolean,
+        allowUnembedded: Boolean,
+        onProgress: (total: Int, embedded: Int) -> Unit,
+    ): CodebaseIndexData {
+        val store = CodebaseIndexStore(dir, platformDataDir())
+        val previous = if (forceRebuild) null else loadCachedCodeIndex(dir)
+        val data = CodebaseIndexer.build(
+            workspaceDir = dir,
+            scope = indexScope(),
+            previous = previous,
+            embed = { inputs -> embedTexts(inputs) },
+            allowUnembedded = allowUnembedded,
+            onProgress = onProgress,
+        )
+        withContext(Dispatchers.Default) { store.save(data) }
+        cacheCodeIndex(dir, data)
+        return data
+    }
+
+    private suspend fun performCodebaseSearch(
+        query: String,
+        pathFilter: String?,
+        limit: Int,
+        workspaceOverride: String?,
+    ): String {
+        val dir = (workspaceOverride?.trim().orEmpty().ifBlank { currentCodebaseWorkspaceDir() })
+            .ifBlank { effectiveWorkspaceDir() }
+        return codeIndexMutex.withLockResult {
+            val store = CodebaseIndexStore(dir, platformDataDir())
+            val lastBuilt = synchronized(codeIndexCacheLock) { codeIndexLastBuiltAt[dir] } ?: 0L
+            var data: CodebaseIndexData = loadCachedCodeIndex(dir)
+            val fresh = nowMillis() - lastBuilt < 30_000L && data.chunks.isNotEmpty() && data.scope == indexScope()
+            var degradedNote = ""
+            if (!fresh) {
+                try {
+                    data = buildCodebaseIndexInternal(dir, forceRebuild = false, allowUnembedded = true) { _, _ -> }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    degradedNote = "\n（增量索引刷新失败：${t.message ?: "未知错误"}，使用已有索引检索。）"
+                }
+            }
+            val scopeChanged = data.scope != indexScope()
+            if (data.chunks.isEmpty()) {
+                return@withLockResult "工作区代码索引为空（目录：$dir）。可在设置中构建索引，或先用 list_dir / read_file 查看目录。"
+            }
+            val hasVectors = data.chunks.any { it.vector.isNotBlank() && !scopeChanged }
+            val queryVector = if (hasVectors && indexAvailable()) {
+                runCatching { embedTexts(listOf(query)).getOrNull()?.firstOrNull() }.getOrNull()
+            } else null
+            if (queryVector == null && !hasVectors) {
+                degradedNote += "\n（当前仅有本地关键词索引，语义向量不可用或尚未构建；可在设置中重建索引。）"
+            }
+            val hits = CodebaseHybridSearch.search(
+                query = query,
+                queryVector = queryVector,
+                chunks = data.chunks,
+                limit = limit,
+                pathFilter = pathFilter,
+            )
+            if (hits.isEmpty()) {
+                return@withLockResult "代码库索引中未找到与「${query.take(80)}」匹配的代码片段（目录：$dir）。可换用符号名、函数名或更具体的关键词重试，或配合 read_file 阅读已知文件。$degradedNote"
+            }
+            if (dir == currentCodebaseWorkspaceDir()) {
+                codeIndexFileCount = data.fileCount
+                codeIndexChunkCount = data.chunks.size
+            }
+            val sb = StringBuilder()
+            sb.append("代码库混合检索（").append(dir).append("）：命中 ").append(hits.size).append(" 个片段，相关度由高到低：")
+            sb.append(degradedNote).append("\n")
+            val sbLenLimit = 14_000
+            for ((index, hit) in hits.withIndex()) {
+                val section = buildString {
+                    append("### ").append(index + 1).append(". ").append(hit.path)
+                        .append(':').append(hit.startLine).append('-').append(hit.endLine)
+                        .append("（相关度 ").append(kotlin.math.round(hit.score * 100f) / 100f).append("）\n")
+                    append("````kotlin\n").append(hit.text.take(2400)).append("\n````\n\n")
+                }
+                if (sb.length + section.length > sbLenLimit) break
+                sb.append(section)
+            }
+            sb.toString().trimEnd()
+        }
+    }
+
+    private suspend fun <T> Mutex.withLockResult(action: suspend () -> T): T {
+        lock()
+        try {
+            return action()
+        } finally {
+            unlock()
+        }
+    }
+
+    private class ResolvedModelTarget(
+        val backend: ChatBackend,
+        val model: String,
+        val displayModel: String,
+    )
+
+    private fun resolveModelTarget(modelKey: String): ResolvedModelTarget? {
+        val key = modelKey.trim()
+        if (key.isEmpty()) return null
+        val directPair = parseDirectModelKey(key)
+        return if (directPair != null) {
+            val provider = config.directProviders.firstOrNull { it.id == directPair.first && it.enabled } ?: return null
+            val providerName = provider.name.trim().ifBlank { "第三方服务" }
+            ResolvedModelTarget(directApiBackend, key, "$providerName / ${directPair.second}")
+        } else {
+            val backend = if (catalog.serviceDefaults) builtInModels else remoteGateway
+            ResolvedModelTarget(backend, key, key)
+        }
+    }
+
+    /** 解析轻量辅助模型目标：显式指定 → 设置覆盖 → 同渠道轻量档 → 会话模型兜底，并映射到对应后端。 */
+    fun resolveSmallModelTarget(sessionModel: String, explicit: String = ""): Pair<ChatBackend, String>? {
+        val candidates = availableModelOptions()
+        val resolution = SmallModelResolver.resolve(config.settings, sessionModel, candidates, explicit)
+        val target = resolveModelTarget(resolution.key) ?: resolveModelTarget(sessionModel)
+            ?: candidates.firstOrNull()?.let { resolveModelTarget(it.key) }
+        return target?.let { it.backend to it.model }
+    }
+
+    private fun maybeGenerateConversationTitle(
+        convId: String,
+        isFirstUser: Boolean,
+        placeholderTitle: String,
+        userText: String,
+        sessionModel: String,
+        assistantSnippet: String,
+    ) {
+        if (!isFirstUser || sessionModel.isBlank()) return
+        val resolution = SmallModelResolver.resolve(config.settings, sessionModel, availableModelOptions())
+        if (resolution.source == SmallModelResolution.Source.SESSION_FALLBACK) return
+        synchronized(titleJobs) {
+            if (convId in autoTitleConvIds || convId in manualTitleConvIds || titleJobs.containsKey(convId)) return
+            val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+            if (conv.title != placeholderTitle) return
+            val job = scope.launch {
+                try {
+                    val target = resolveModelTarget(resolution.key) ?: return@launch
+                    val prompt = buildString {
+                        append("请根据下面的首轮对话生成一个简短、贴切的会话标题。\n")
+                        append("只输出标题本身，不要引号、书名号、结尾标点或任何解释。\n\n")
+                        append("用户：").append(userText.take(500)).append('\n')
+                        if (assistantSnippet.isNotBlank()) append("助手：").append(assistantSnippet.take(300))
+                    }
+                    val result = withTimeoutOrNull(15_000L) {
+                        target.backend.chat(
+                            config = config,
+                            model = target.model,
+                            messages = listOf(ChatMessage(role = Role.USER, content = prompt)),
+                            systemPrompt = "你是会话标题生成器，只输出不超过 16 个字（或 8 个英文单词）的纯文本标题。",
+                            temperature = 0.3f,
+                            maxTokens = 64,
+                        )
+                    } ?: return@launch
+                    if (!result.success) return@launch
+                    val clean = SmallModelResolver.sanitizeTitle(result.content)
+                    if (clean.isBlank()) return@launch
+                    val current = store.conversations.firstOrNull { it.id == convId } ?: return@launch
+                    if (convId in manualTitleConvIds || current.title != placeholderTitle) return@launch
+                    val next = store.copy(conversations = store.conversations.map {
+                        if (it.id == convId) it.copy(title = clean) else it
+                    })
+                    store = next
+                    conversationStore.save(next)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // 标题美化失败时保留本地截断标题，不影响对话。
+                } finally {
+                    synchronized(titleJobs) { titleJobs.remove(convId) }
+                }
+            }
+            titleJobs[convId] = job
+        }
     }
 
     /** Agent 会话回调：把每一步助手输出、工具调用、工具结果、计划与改动记录落到当前会话里并驱动 UI。 */
@@ -3277,10 +4210,11 @@ fun archivedConversations(): List<Conversation> =
                 append("规则：工作区外写入、删除、破坏性命令、联网下载执行、提交表单或操控鼠标键盘一律不允许。")
                 append("只输出严格 JSON：{\"allow\":true} 或 {\"allow\":false}，不要解释。")
             }
+            val smallTarget = resolveSmallModelTarget(task.model)
             val result = withTimeoutOrNull(12_000L) {
-                reviewBackend.chat(
+                (smallTarget?.first ?: reviewBackend).chat(
                     config = config,
-                    model = task.model,
+                    model = smallTarget?.second ?: task.model,
                     messages = listOf(ChatMessage(role = Role.USER, content = prompt)),
                     systemPrompt = "你是谨慎的本地操作审查员，只输出 JSON。",
                     temperature = 0f,
@@ -3537,6 +4471,7 @@ fun archivedConversations(): List<Conversation> =
 
     /** 应用退出时关闭 MCP 子进程与连接。 */
     fun shutdown() {
+        pirtenKeys.clear()
         embeddingCatalogJob?.cancel()
         gatewayRefreshJob?.cancel()
         chatJob?.cancel()
@@ -3548,6 +4483,12 @@ fun archivedConversations(): List<Conversation> =
         if (workspaceMode) runCatching { mcpRuntime.shutdown() }
         mediaRefreshJob?.cancel()
         memoryIndexJob?.cancel()
+        codeIndexJob?.cancel()
+        subagentHost.shutdown()
+        synchronized(titleJobs) {
+            titleJobs.values.forEach { it.cancel() }
+            titleJobs.clear()
+        }
     }
 
     // ------------------------------------------------------------------

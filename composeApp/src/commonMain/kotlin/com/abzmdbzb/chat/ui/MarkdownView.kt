@@ -286,13 +286,14 @@ private fun highlightCode(code: String, fg: Color, keywordColor: Color, stringCo
 private fun CodeBlockView(lang: String, code: String) {
     val colors = MaterialTheme.colorScheme
     val dark = LocalDarkTheme.current
-    val bg = if (dark) Color(0xFF15130F) else Color(0xFFF1EEE7)
-    val fg = if (dark) Color(0xFFE4DFD4) else Color(0xFF28251F)
+    val desktop = LocalWorkspaceView.current != null
+    val bg = if (desktop) colors.surfaceContainerLow else if (dark) Color(0xFF15130F) else Color(0xFFF1EEE7)
+    val fg = if (desktop) colors.onSurface else if (dark) Color(0xFFE4DFD4) else Color(0xFF28251F)
     val kw = if (dark) Color(0xFF90B0CC) else Color(0xFF2F5175)
     val str = if (dark) Color(0xFF8FC7A2) else Color(0xFF2D6A4F)
-    val cmt = if (dark) Color(0xFF8B857A) else Color(0xFF857E73)
+    val cmt = if (desktop) colors.onSurfaceVariant else if (dark) Color(0xFF8B857A) else Color(0xFF857E73)
     val plainLang = lang.lowercase() !in setOf("text", "txt", "plaintext", "log", "output", "diff")
-    val highlighted = remember(code, dark, lang) {
+    val highlighted = remember(code, dark, lang, desktop) {
         if (plainLang && code.length < 40_000) highlightCode(code, fg, kw, str, cmt)
         else androidx.compose.ui.text.AnnotatedString(code)
     }
@@ -306,11 +307,11 @@ private fun CodeBlockView(lang: String, code: String) {
                 modifier = Modifier.weight(1f))
             CopyChip(text = code, compact = true)
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
+        if (!desktop) Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.7f)))
         val codeScroll = rememberScrollState()
         Box(Modifier.fillMaxWidth().horizontalScroll(codeScroll).touchDragScrollHorizontal(codeScroll)) {
             Text(
-                highlighted, fontSize = 12.5.sp, lineHeight = 20.sp, fontFamily = appMonoFont(),
+                highlighted, fontSize = if (desktop) 13.sp else 12.5.sp, lineHeight = 20.sp, fontFamily = appMonoFont(),
                 color = fg, modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
             )
         }

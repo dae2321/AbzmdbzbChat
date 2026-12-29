@@ -138,6 +138,8 @@ data class AppSettings(
     val semanticMemoryEnabled: Boolean = true,
     /** 内置索引模型：留空或 auto 交由网关自动选择；也可指定网关上游嵌入模型 ID 或 custom:<id> */
     val indexModel: String = "",
+    /** 轻量辅助模型：用于会话标题生成与「代我审批」审查；留空自动选择同渠道轻量模型 */
+    val smallModel: String = "",
     /** 用户自行添加的第三方索引 / 嵌入模型服务（OpenAI 兼容 /embeddings） */
     val embeddingProviders: List<EmbeddingProviderConfig> = emptyList(),
     /** 全局兜底思考程度：auto / off / none / minimal / low / medium / high / xhigh / max */

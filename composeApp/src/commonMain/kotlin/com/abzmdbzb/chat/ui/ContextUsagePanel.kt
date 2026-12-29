@@ -43,11 +43,11 @@ import com.abzmdbzb.chat.model.ContextUsageSnapshot
 import com.abzmdbzb.chat.ui.theme.appSansFont
 
 
-private val SystemColor = Color(0xFF5B6CF6)
-private val ToolsColor = Color(0xFF2BB673)
-private val MessagesColor = Color(0xFFF59E2B)
-private val ConnectorsColor = Color(0xFFA46BF0)
-private val SkillsColor = Color(0xFFEC5B9A)
+private val SystemColor = Color(0xFF6B8FAD)
+private val ToolsColor = Color(0xFF7E9C82)
+private val MessagesColor = Color(0xFFB59B6D)
+private val ConnectorsColor = Color(0xFF8C86A3)
+private val SkillsColor = Color(0xFF9E7B78)
 
 /** 输入框中的上下文用量入口：单独圆环显示最近一次请求占比，悬浮显示用量摘要。 */
 @Composable

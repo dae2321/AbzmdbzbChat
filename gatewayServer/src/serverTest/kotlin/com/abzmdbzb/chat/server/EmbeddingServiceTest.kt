@@ -22,6 +22,8 @@ private class FakeEmbeddingTransport : HttpTransport {
     val requests = CopyOnWriteArrayList<HttpRequest>()
     @Volatile var rejectDimensions = false
     @Volatile var failFirstEmbeddingCandidate = false
+    @Volatile var nvidiaModelsJson: String? = null
+    val modelErrors = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, String>>()
 
     override fun stream(request: HttpRequest): Flow<String> = emptyFlow()
 
@@ -31,6 +33,7 @@ private class FakeEmbeddingTransport : HttpTransport {
             val body = when {
                 request.url.contains("amd.example") ->
                     """{"object":"list","data":[{"id":"DeepSeek-V4-Flash"},{"id":"embed-a"},{"id":"embed-b"},{"id":"Qwen3-Embedding-8B","aliases":["Qwen3-Embedding-8B-0925"]}]}"""
+                nvidiaModelsJson != null -> nvidiaModelsJson!!
                 else ->
                     """{"object":"list","data":[{"id":"chat-model"}]}"""
             }
@@ -39,6 +42,9 @@ private class FakeEmbeddingTransport : HttpTransport {
         if (request.method == "POST" && request.url.endsWith("/embeddings")) {
             val body = request.body.orEmpty()
             val model = Regex("\"model\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1).orEmpty()
+            modelErrors[model]?.let { (code, msg) ->
+                return HttpResult(code, """{"error":{"message":"$msg"}}""")
+            }
             if (failFirstEmbeddingCandidate && model != "Qwen3-Embedding-8B") {
                 return HttpResult(410, """{"error":{"message":"gone"}}""")
             }
@@ -106,12 +112,72 @@ class EmbeddingServiceTest {
     }
 
     @Test
-    fun catalogListsEveryEmbeddingWithoutInference() = runBlocking {
+    fun catalogReturnsOnlyVerifiedModelsAndReportsUnavailable() = runBlocking {
         val transport = FakeEmbeddingTransport()
+        transport.modelErrors["embed-b"] = 410 to "gone"
         val service = EmbeddingService(GatewayEngine(transport))
         val cfg = config(listOf(provider("amd", "AMD", "https://amd.example/v1", stripPrefix = "amd/")))
-        assertEquals(setOf("amd/Qwen3-Embedding-8B", "amd/embed-a", "amd/embed-b"), service.discoveredModels(cfg).toSet())
-        assertEquals(listOf("GET"), transport.requests.map { it.method })
+        val catalog = service.discoveredModels(cfg)
+        assertEquals(setOf("amd/Qwen3-Embedding-8B", "amd/embed-a"), catalog.available.toSet())
+        assertEquals(listOf("amd/embed-b"), catalog.unavailable.map { it.first })
+        assertTrue(catalog.unavailable.first().second.contains("410"))
+        assertTrue(transport.requests.any { it.method == "POST" && it.url.endsWith("/embeddings") })
+    }
+
+    @Test
+    fun nvidiaModelNeverFallsBackToAmdAndReturnsRealUpstreamError() = runBlocking {
+        val transport = FakeEmbeddingTransport()
+        transport.modelErrors["nvidia/nemotron-3.5-embed-1b"] = 400 to "DEGRADED function cannot be invoked"
+        val service = EmbeddingService(GatewayEngine(transport))
+        val cfg = config(
+            listOf(
+                provider("nvidia", "NVIDIA NIM", "https://nvidia.example/v1", stripPrefix = ""),
+                provider("amd", "AMD Radeon", "https://amd.example/radeon/api/v1", stripPrefix = "amd/"),
+            )
+        )
+        val result = service.embed(cfg, "nvidia/nemotron-3.5-embed-1b", listOf("hello"))
+        assertTrue(result.isFailure)
+        val msg = result.exceptionOrNull()?.message.orEmpty()
+        assertTrue("NVIDIA NIM" in msg && "DEGRADED" in msg, "应返回 NIM 真实错误，实际为：$msg")
+        val embedUrls = transport.requests.filter { it.url.endsWith("/embeddings") }.map { it.url }
+        assertTrue(embedUrls.isNotEmpty() && embedUrls.all { it.startsWith("https://nvidia.example/") }, "不得把 nvidia/ 模型发给 AMD，实际：$embedUrls")
+    }
+
+    @Test
+    fun inputTypeAndModalityArePassedThroughAndRetriedIfRejected() = runBlocking {
+        val transport = FakeEmbeddingTransport()
+        val service = EmbeddingService(GatewayEngine(transport))
+        val cfg = config(listOf(provider("nvidia", "NVIDIA NIM", "https://nvidia.example/v1", stripPrefix = "")))
+        val img = "data:image/png;base64,AAAA"
+        val ok = service.embed(cfg, "nvidia/vl-embed", listOf(img), inputType = "passage", modality = "image")
+        assertTrue(ok.isSuccess, "嵌入应成功：${ok.exceptionOrNull()?.message}")
+        val req = transport.requests.last { it.url.endsWith("/embeddings") }.body.orEmpty()
+        assertTrue("\"input_type\":\"passage\"" in req && "\"modality\":\"image\"" in req, "应透传 NIM 参数，实际 body=$req")
+
+        // -query 后缀解析为 input_type=query，且 wire model 必须去掉后缀（NIM 托管端点对带后缀 model 返回 404）
+        transport.requests.clear()
+        val okQuery = service.embed(cfg, "nvidia/nemotron-3.5-embed-1b-query", listOf("q"))
+        assertTrue(okQuery.isSuccess, "-query 直连路由应成功：${okQuery.exceptionOrNull()?.message}")
+        val qBody = transport.requests.last { it.url.endsWith("/embeddings") }.body.orEmpty()
+        assertTrue("\"model\":\"nvidia/nemotron-3.5-embed-1b\"" in qBody, "wire model 不应带 -query 后缀：$qBody")
+        assertTrue("\"input_type\":\"query\"" in qBody, "应发送 input_type=query：$qBody")
+
+        val okPassage = service.embed(cfg, "nvidia/llama-3.2-nv-embedqa-1b-v1-passage", listOf("p"))
+        assertTrue(okPassage.isSuccess)
+        val pBody = transport.requests.last { it.url.endsWith("/embeddings") }.body.orEmpty()
+        assertTrue("\"model\":\"nvidia/llama-3.2-nv-embedqa-1b-v1\"" in pBody && "\"input_type\":\"passage\"" in pBody, pBody)
+    }
+
+    @Test
+    fun autoDiscoveryKeepsAllUsableCandidatesNotJustFirst() = runBlocking {
+        val transport = FakeEmbeddingTransport()
+        transport.nvidiaModelsJson = """{"object":"list","data":[{"id":"nvidia/embed-good-1"},{"id":"nvidia/embed-bad"},{"id":"nvidia/embed-good-2"}]}"""
+        transport.modelErrors["nvidia/embed-bad"] = 404 to "Not found"
+        val service = EmbeddingService(GatewayEngine(transport))
+        val cfg = config(listOf(provider("nvidia", "NVIDIA NIM", "https://nvidia.example/v1", stripPrefix = "")))
+        val catalog = service.discoveredModels(cfg)
+        assertTrue("nvidia/embed-good-1" in catalog.available && "nvidia/embed-good-2" in catalog.available)
+        assertTrue("nvidia/embed-bad" !in catalog.available)
     }
 
     @Test

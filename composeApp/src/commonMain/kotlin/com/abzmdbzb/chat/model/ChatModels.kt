@@ -23,6 +23,16 @@ data class Conversation(
     /** 本对话内已允许免确认执行的工具名 */
     val approvedTools: List<String> = emptyList(),
     val runs: List<TaskRun> = emptyList(),
+    val pirten: PirtenSession? = null,
+)
+
+@Serializable
+data class PirtenSession(
+    val directory: String,
+    val threadId: String = "",
+    val calls: Int = 0,
+    val inputTokens: Int = 0,
+    val handoff: String = "",
 )
 
 @Serializable

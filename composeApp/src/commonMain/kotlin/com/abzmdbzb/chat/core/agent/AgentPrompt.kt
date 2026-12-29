@@ -87,6 +87,18 @@ object AgentPrompt {
             } else {
                 append("当前没有可用的本地工具，请基于上下文直接回答，不要假装调用过工具。\n")
             }
+            if ("subagent" in toolNames) {
+                append(
+                    "\nsubagent 规则：可把边界清晰、可独立完成的子任务（代码探索、资料核对、独立模块实现）交给 subagent；" +
+                        "explore 适合只读检索代码，general 适合独立修改或执行。子任务描述必须自包含；简单任务直接自己完成，不要滥用子智能体。\n"
+                )
+            }
+            if ("codebase_search" in toolNames) {
+                append(
+                    "\ncodebase_search 规则：不知道具体文件位置但记得功能、概念或部分符号名时，优先用 codebase_search 做语义+关键词混合检索；" +
+                        "命中后用 read_file 核对上下文再修改，不要仅凭片段猜测未展示的代码。\n"
+                )
+            }
             if ("update_plan" in toolNames) {
                 append(
                     "\n计划规则：预计需要 3 步以上、改多个文件或运行命令的复杂任务，先调用 update_plan 列出 3-6 个可验证的步骤；" +
@@ -102,9 +114,9 @@ object AgentPrompt {
             if ("generate_image" in toolNames || "generate_video" in toolNames) {
                 append(
                     "\n媒体生成规则：用户要求生成、绘制、制作图片/海报/封面/插画/头像/表情包或视频/动画/动态场景时，" +
-                        "直接调用 generate_image 或 generate_video，由你理解用户意图并把需求改写成完整、具体的生成提示词，" +
-                        "同时自行决定合适的模型、宽高比、画质/清晰度和视频时长，不要把提示词或参数选择抛回给用户。" +
-                        "需要指定模型或非默认参数时，先调用 list_media_models 查看可用模型与取值范围；不需要指定时直接用默认值，不必额外查询。" +
+                        "直接调用 generate_image 或 generate_video，由你理解用户意图并把需求改写成完整、具体的生成提示词。" +
+                        "默认使用设置中指定的图片/视频模型；画面比例、画质/清晰度和视频时长由你根据用户需求自行决定并通过工具参数设置，不要向用户反问或甩回参数选择。" +
+                        "只有用户明确要求其他模型，或当前默认模型不支持所需比例、画质/清晰度或时长时，才先调用 list_media_models 查看可用模型与范围并传入 model 或调整参数，不要无故改换默认模型。" +
                         "生成结果会自动显示在对话中；工具失败时根据错误信息调整参数或模型后重试，成功后按工具返回的实际结果简洁说明，不要编造未生成的画面。\n"
                 )
             }

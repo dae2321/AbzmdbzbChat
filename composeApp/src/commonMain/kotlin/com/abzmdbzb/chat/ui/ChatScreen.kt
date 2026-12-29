@@ -1,6 +1,21 @@
 package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.PopupPositionProvider
+import kotlin.math.roundToInt
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -117,6 +132,7 @@ import com.abzmdbzb.chat.ActiveToolRun
 import com.abzmdbzb.chat.GATEWAY_NOT_SENT
 import com.abzmdbzb.chat.GatewayConnectionState
 import com.abzmdbzb.chat.PendingToolApproval
+import com.abzmdbzb.chat.core.agent.SubagentRunStatus
 import com.abzmdbzb.chat.core.model.AgentAccessMode
 import com.abzmdbzb.chat.core.model.ModelMetaFormat
 import com.abzmdbzb.chat.core.model.WorkspaceConfig
@@ -224,6 +240,8 @@ internal interface DesktopGitView {
 
 internal val LocalDesktopGit = staticCompositionLocalOf<DesktopGitView?> { null }
 
+private val desktopThreadWidth = 800.dp
+
 @Composable
 private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
     val colors = MaterialTheme.colorScheme
@@ -311,7 +329,7 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
             val overlay = maxWidth < 920.dp
             val drawer = maxWidth < 870.dp || (pane != null && maxWidth < 1240.dp)
             SideEffect { panelOverlay = overlay; drawerMode = drawer; if (!drawer) view.drawer = false }
-            val rail = if (drawer || !view.sidebar) 0.dp else (maxWidth * 0.15f).coerceIn(212.dp, 272.dp)
+            val rail = if (drawer || !view.sidebar) 0.dp else (maxWidth * 0.19f).coerceIn(228.dp, 272.dp)
             val inner = maxWidth - rail
             val wanted = if (pane == DesktopSidePanel.GIT) inner * .54f else if (pane == DesktopSidePanel.OVERVIEW) inner * .23f else inner * .42f
             val right = if (overlay) (inner - 40.dp).coerceIn(1.dp, 720.dp)
@@ -337,12 +355,13 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
                     Box(Modifier.width(rail - 1.dp).fillMaxHeight().background(colors.surfaceContainerLowest)) {
                         SidebarContent(controller, onOpenPalette = { view.palette = true })
                     }
-                    Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = 0.6f)))
                 }
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     DesktopHeader(controller, conv, view, toggleSidebar, { renaming = true }, { chooseProject(controller) })
                     Row(Modifier.fillMaxWidth().weight(1f)) {
                         BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                            val gutter = if (maxWidth < 560.dp) 14.dp else 24.dp
                             val terminalMax = (maxHeight - 220.dp).coerceAtLeast(132.dp)
                             val terminalHeight = view.terminalSize.coerceIn(132.dp, terminalMax)
                             Column(Modifier.fillMaxSize()) {
@@ -353,15 +372,16 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
                                     if (controller.generatingConversationId != null && !running) BackgroundTaskBanner(controller)
                                     val blank = conv.messages.isEmpty() && conv.currentRun() == null && controller.queuedMessagesFor(conv.id).isEmpty()
                                     if (blank) {
-                                        DesktopEmptyState(controller, Modifier.weight(1f), draft,
+                                        DesktopEmptyState(controller, Modifier.weight(1f).padding(horizontal = gutter), draft,
                                             { showModelPicker = true })
                                     } else {
-                                        MessageList(controller, conv, Modifier.weight(1f))
+                                        MessageList(controller, conv, Modifier.weight(1f), gutter)
                                         if (running && controller.activeTools.isNotEmpty()) ActiveToolBar(controller.activeTools)
+                                        SubagentStatusBar(controller, conv.id)
                                         if (conv.plan.isNotEmpty()) {
-                                            Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                                            Box(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 4.dp),
                                                 contentAlignment = Alignment.Center) {
-                                                PlanPanel(conv.plan, Modifier.widthIn(max = 872.dp).fillMaxWidth())
+                                                PlanPanel(conv.plan, Modifier.widthIn(max = desktopThreadWidth).fillMaxWidth())
                                             }
                                         }
                                         QueuedMessagesPanel(controller, conv.id)
@@ -370,6 +390,7 @@ private fun DesktopChatLayout(controller: AppController, conv: Conversation) {
                                         }
                                         key(conv.id) {
                                             DesktopComposer(controller, running, draft,
+                                                modifier = Modifier.padding(horizontal = gutter).padding(top = 8.dp, bottom = 18.dp),
                                                 onOpenModels = { showModelPicker = true })
                                         }
                                     }
@@ -511,7 +532,7 @@ private fun QueuedMessagesPanel(controller: AppController, conversationId: Strin
             contentAlignment = Alignment.Center,
         ) {
             Column(
-                Modifier.widthIn(max = 872.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                Modifier.widthIn(max = if (desktop) desktopThreadWidth else 872.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
                     .background(colors.surfaceContainerLow)
                     .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
                     .padding(start = 12.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
@@ -591,7 +612,7 @@ private fun ActiveToolBar(tools: List<ActiveToolRun>) {
     if (tools.isEmpty()) return
     Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
         Row(
-            Modifier.widthIn(max = 872.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            Modifier.widthIn(max = desktopThreadWidth).fillMaxWidth().clip(RoundedCornerShape(10.dp))
                 .background(colors.surfaceContainerLow)
                 .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -632,6 +653,46 @@ private fun ActiveToolBar(tools: List<ActiveToolRun>) {
     }
 }
 
+@Composable
+private fun SubagentStatusBar(controller: AppController, conversationId: String) {
+    val colors = MaterialTheme.colorScheme
+    val runningSubagents = controller.subagentRuns.filter {
+        it.parentConversationId == conversationId && it.status == SubagentRunStatus.RUNNING
+    }
+    if (runningSubagents.isEmpty()) return
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        runningSubagents.take(4).forEach { run ->
+            Row(
+                Modifier.widthIn(max = desktopThreadWidth).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceContainerLow)
+                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TypingDots(alpha = 0.85f, label = "")
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "子智能体 ${run.typeName} · ${run.progress}" + (if (run.toolCount > 0) "（${run.toolCount} 次工具）" else ""),
+                        fontSize = 12.sp, color = colors.onSurface, fontWeight = FontWeight.Medium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        run.task.take(90),
+                        fontSize = 10.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                StudioButton("取消", compact = true, onClick = { controller.cancelSubagent(run.id) })
+            }
+        }
+    }
+}
+
 /** 其他对话正在后台执行时，在当前对话输入区上方显示一条状态行，可一键切回。 */
 @Composable
 private fun BackgroundTaskBanner(controller: AppController) {
@@ -643,7 +704,7 @@ private fun BackgroundTaskBanner(controller: AppController) {
         horizontalArrangement = Arrangement.Center,
     ) {
         Row(
-            Modifier.widthIn(max = 872.dp).fillMaxWidth(),
+            Modifier.widthIn(max = if (controller.workspaceMode) desktopThreadWidth else 872.dp).fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(if (controller.workspaceMode) "后台任务运行中" else "正在回复", fontSize = 11.sp, color = colors.onSurfaceVariant)
@@ -681,6 +742,78 @@ private fun SidebarContent(
     var renameConv by remember { mutableStateOf<Conversation?>(null) }
     var archivedExpanded by remember { mutableStateOf(false) }
     var themeMenu by remember { mutableStateOf(false) }
+    var showPirten by remember { mutableStateOf(false) }
+    if (showPirten) {
+        var key by remember(controller.store.activeId) { mutableStateOf("") }
+        val project = if (controller.pirtenActive) controller.workspaceFor(controller.activeConversation()).path else controller.activeWorkspace().path
+        var preparing by remember(project) { mutableStateOf(true) }
+        var installError by remember(project) { mutableStateOf("") }
+        LaunchedEffect(project) {
+            try {
+                checkNotNull(controller.pirtenBackend) { "当前平台不支持本机 Codex CLI" }.prepare(project.trim())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                installError = if (e is IllegalStateException) e.message ?: "Codex CLI 不可用"
+                    else "无法下载或安装 Codex CLI，请检查网络与磁盘空间后重新打开此入口"
+            } finally {
+                preparing = false
+            }
+        }
+        val ready = !preparing && installError.isEmpty()
+        val valid = ready && key.isNotBlank() && key.trim().none { it.isWhitespace() }
+        fun open(create: Boolean) {
+            controller.openPirten(key, create)
+            showPirten = false
+            onClose?.invoke()
+        }
+        AlertDialog(
+            onDismissRequest = { showPirten = false },
+            title = { Text("Pirten 编程 · 本机 Codex CLI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("仅限可公开的小型个人项目。Pirten 会记录对话、代码和工具结果，用于训练及第三方商业授权。禁止提交工作项目、客户资料和凭据。")
+                    Text("请确认已在 Pirten 授权。由本机 Codex CLI 执行和请求审批。交接后仍在此窗口继续，旧消息留在本机。")
+                    if (controller.pirtenActive) {
+                        val current = controller.activeConversation()
+                        if (current.pirten == null && current.messages.isNotEmpty()) {
+                            Text("旧版直连记录没有原生线程。下一条消息将启动 Codex 线程，不上传旧历史。")
+                        } else if (current.pirten?.handoff?.isNotEmpty() == true) {
+                            Text("交接已就绪，直接在原对话发送下一条消息。")
+                        }
+                    }
+                    Text("项目目录  " + project)
+                    if (preparing) Text("正在检查 Codex CLI，缺失时自动下载安装官方版本…")
+                    if (installError.isNotEmpty()) Text(installError, color = colors.error)
+                    Text("仅使用 OpenAI 分组密钥。Gemini 4 Neon 限 Gemini CLI 或 OpenCode。")
+                    if (!controller.pirtenConnected) OutlinedTextField(
+                        enabled = ready,
+                        value = key, onValueChange = { key = it }, singleLine = true,
+                        label = { Text("Pirten OpenAI 密钥 · 仅保留在内存") },
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (controller.pirtenActive) {
+                        if (controller.pirtenConnected) {
+                            TextButton(onClick = { controller.disconnectPirten(); showPirten = false }) {
+                                Text("断开当前会话并移除密钥")
+                            }
+                        } else {
+                            TextButton(enabled = valid, onClick = { open(false) }) { Text("恢复当前 Pirten 会话") }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (controller.pirtenConnected) {
+                    Button(enabled = ready, onClick = { showPirten = false }) { Text("继续当前对话") }
+                } else if (!controller.pirtenActive) {
+                    Button(enabled = valid, onClick = { open(true) }) { Text("新建 Pirten 会话") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { showPirten = false }) { Text("取消") } },
+        )
+    }
     val activeConvId = controller.store.activeId
     val touchMode = onClose != null
 
@@ -689,23 +822,25 @@ private fun SidebarContent(
             .then(if (touchMode) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)
     ) {
         if (desktopUi) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    BrandLogo(size = 22.dp)
-                    Text("YunRuan", Modifier.weight(1f).padding(start = 9.dp), fontWeight = FontWeight.SemiBold,
-                        fontSize = 17.sp, color = colors.onSurface)
-                    StudioIconButton(AppIcons.Search, "搜索对话 Ctrl F", onClick = { controller.searchOpen = true; onClose?.invoke() }, size = 30.dp)
-                }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(top = 12.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 NavItem(AppIcons.NewChat, "新对话", "Ctrl N") { controller.newConversation(); onClose?.invoke() }
+                NavItem(AppIcons.Search, "搜索对话", "Ctrl F") { controller.searchOpen = true; onClose?.invoke() }
+                if (onOpenPalette != null) NavItem(AppIcons.Command, "命令面板", "Ctrl K", onOpenPalette)
+                Spacer(Modifier.height(6.dp))
+                NavItem(AppIcons.Terminal, "Pirten 编程", "临时") {
+                    if (!controller.pirtenActive) {
+                        controller.conversationsInWorkspace(controller.activeWorkspaceId())
+                            .filter { !it.archived && it.id.startsWith("pirten_") }
+                            .maxByOrNull { it.updatedAt }?.let { controller.selectConversation(it.id) }
+                    }
+                    showPirten = true
+                }
                 LocalWorkspaceView.current?.let { workspace ->
                     if (LocalDesktopGit.current != null) NavItem(AppIcons.Overview, "代码审查", "Ctrl Shift G") { workspace.toggle(DesktopSidePanel.GIT); onClose?.invoke() }
                     NavItem(AppIcons.Globe, "浏览器", "") { workspace.toggle(DesktopSidePanel.BROWSER); onClose?.invoke() }
                 }
-                if (onOpenPalette != null) NavItem(AppIcons.Command, "命令面板", "Ctrl K", onOpenPalette)
             }
-            StudioDivider(Modifier.padding(horizontal = 16.dp))
         } else {
             // 移动端抽屉保留品牌抬头与主按钮。
             Row(
@@ -714,7 +849,7 @@ private fun SidebarContent(
             ) {
                 BrandLogo(Modifier, 28.dp)
                 Spacer(Modifier.width(10.dp))
-                Text("YunRuan", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp, modifier = Modifier.weight(1f))
+                Text("YunRun", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface, letterSpacing = (-0.2).sp, modifier = Modifier.weight(1f))
                 StudioIconButton(
                     icon = AppIcons.Search,
                     contentDescription = "搜索历史对话",
@@ -752,13 +887,14 @@ private fun SidebarContent(
         }
 
         Row(
-            Modifier.fillMaxWidth().padding(start = if (desktopUi) 18.dp else 20.dp, end = 12.dp, top = if (desktopUi) 12.dp else 18.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = if (desktopUi) 16.dp else 18.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 if (desktopUi) "项目" else "对话",
-                fontSize = 11.sp, fontWeight = FontWeight.Medium,
-                color = colors.onSurfaceVariant.copy(alpha = 0.8f), modifier = Modifier.weight(1f),
+                fontSize = if (desktopUi) 12.sp else 11.sp, fontWeight = FontWeight.Medium,
+                color = if (desktopUi) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.8f),
+                modifier = Modifier.weight(1f),
             )
             if (desktopUi) {
                 StudioIconButton(
@@ -859,7 +995,7 @@ private fun SidebarContent(
             }
         }
 
-        StudioDivider()
+        if (!desktopUi) StudioDivider()
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -995,7 +1131,7 @@ private fun WorkspaceHeader(
     val interaction = remember(workspace.id) { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
-        if (hovered) colors.surfaceContainerLow else Color.Transparent,
+        if (hovered) colors.surfaceContainer else Color.Transparent,
         tween(140), label = "ws_bg",
     )
     Row(
@@ -1003,7 +1139,7 @@ private fun WorkspaceHeader(
             .background(bg)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null) { onSelect() }
-            .padding(start = 9.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+            .padding(start = 2.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(AppIcons.ChevronRight, if (collapsed) "展开项目" else "折叠项目",
@@ -1013,7 +1149,7 @@ private fun WorkspaceHeader(
         Icon(AppIcons.Folder, null, Modifier.size(15.dp), tint = if (active) colors.primary else colors.onSurfaceVariant)
         Spacer(Modifier.width(8.dp))
         Text(
-            workspace.name, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+            workspace.name, fontSize = 13.sp, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
             color = if (active) colors.onSurface else colors.onSurfaceVariant,
             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
         )
@@ -1057,25 +1193,28 @@ private fun ConversationRow(
     val running = controller.generatingConversationId == conv.id
     val interaction = remember(conv.id) { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val desktop = controller.workspaceMode
     val bg by animateColorAsState(
         when {
+            active && desktop -> colors.surfaceContainerHigh
+            (hovered || menu) && desktop -> colors.surfaceContainer
             active -> colors.surfaceContainer
             hovered -> colors.surfaceContainerLow
             else -> Color.Transparent
         },
         tween(140), label = "conv_bg",
     )
-    Box(Modifier.fillMaxWidth().padding(start = 22.dp)) {
+    Box(Modifier.fillMaxWidth().padding(start = if (desktop) 16.dp else 22.dp)) {
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
                 .background(bg)
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null) { onOpen() }
-                .padding(start = 9.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+                .padding(start = 9.dp, end = 4.dp).padding(vertical = if (desktop) 6.dp else 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                conv.title, fontSize = 12.5.sp,
+                conv.title, fontSize = if (desktop) 13.sp else 12.5.sp,
                 fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
                 color = if (active) colors.onSurface else colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -1159,7 +1298,7 @@ private fun MobileTopBar(controller: AppController, conv: Conversation, onMenu: 
         IconButton(onClick = onMenu) { Icon(AppIcons.Menu, "打开会话列表", tint = colors.onSurface) }
         Column(Modifier.weight(1f).clickable(onClick = onModels).padding(horizontal = 5.dp, vertical = 4.dp)) {
             Text(
-                if (conv.messages.isEmpty()) "YunRuan" else conv.title,
+                if (conv.messages.isEmpty()) "YunRun" else conv.title,
                 fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1205,10 +1344,23 @@ private fun ToolbarControl(
 }
 
 @Composable
-private fun DesktopModelControls(controller: AppController, width: Dp, small: Boolean, tight: Boolean, manage: () -> Unit) {
+private fun DesktopModelControls(controller: AppController, manage: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val key = controller.activeChatModel
+    val dark = colors.surface.luminance() < 0.5f
+    val ink = if (dark) Color(0xFFF6F6F6) else colors.onSurface
+    val muted = if (dark) Color(0xFF9B9D9F) else colors.onSurfaceVariant
+    val panel = if (dark) Color(0xFF2C2E30) else colors.surface
+    val options = controller.availableModelOptions()
+    val model = modelDisplayName(options.firstOrNull { it.key == key }?.name ?: controller.modelLabel(key))
+    val spec = controller.modelInfo(key)?.reasoning
+    val levels = ModelMetaFormat.thinkingOptions(spec).sortedBy {
+        when (it.first) { "auto" -> -2; "off" -> -1; else -> 0 }
+    }
+    val effort = controller.config.settings.generationFor(key).reasoningEffort
+    val selected = levels.indexOfFirst { it.first == effort }.takeIf { it >= 0 }
+        ?: levels.indexOfFirst { it.second == ModelMetaFormat.thinkingLabel(spec, effort) }.coerceAtLeast(0)
     var menu by remember(controller.store.activeId, key) { mutableStateOf("") }
     val close = { menu = "" }
     Box {
@@ -1224,85 +1376,187 @@ private fun DesktopModelControls(controller: AppController, width: Dp, small: Bo
             }
         }
     }
+    Spacer(Modifier.width(3.dp))
     Box {
-        ModelControl(controller, {
-            if (controller.composerMode == "chat") menu = "models" else manage()
-        }, maxWidth = width)
-        DropdownMenu(expanded = menu == "models", onDismissRequest = close,
-            modifier = Modifier.width(328.dp).heightIn(max = 454.dp)) {
-            var query by remember { mutableStateOf("") }
-            val options = controller.availableModelOptions().filter {
-                query.isBlank() || it.name.contains(query.trim(), true) || it.provider.contains(query.trim(), true)
-            }.sortedByDescending { it.key == key }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("选择模型", Modifier.weight(1f), fontSize = 13.sp, color = colors.onSurfaceVariant)
-                StudioButton("管理", onClick = { close(); manage() }, compact = true)
+        val locked = controller.pirtenActive
+        val chat = controller.composerMode == "chat"
+        val label = when {
+            locked -> if (controller.pirtenConnected) "Pirten · $model" else "Pirten · 已断开"
+            !chat -> controller.effectiveMediaModel(controller.composerMode)?.id ?: "选择模型"
+            else -> model
+        }
+        val adjustable = chat && !locked && levels.size > 1
+        val hover = remember { MutableInteractionSource() }
+        val hovered by hover.collectIsHoveredAsState()
+        Row(Modifier.height(28.dp).clip(CircleShape).hoverable(hover)
+            .background(if (hovered || menu.isNotEmpty()) {
+                if (dark) Color(0xFF444547) else colors.surfaceContainerHigh
+            } else Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f, fill = false).fillMaxHeight().clickable(enabled = !locked, onClickLabel = "选择模型") {
+                if (!chat || options.isEmpty()) manage() else menu = "models"
+            }.padding(start = 9.dp, end = if (adjustable) 2.dp else 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, fontSize = 13.sp, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 232.dp))
+                if (!locked) Icon(AppIcons.Expand, null, Modifier.padding(start = 4.dp).size(13.dp), tint = muted)
             }
-            StudioTextField(value = query, onValueChange = { query = it }, placeholder = "搜索模型或服务商",
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp))
-            if (controller.agentForConversation(controller.activeConversation()).model.isNotBlank() && controller.config.settings.agentEnabled) {
-                Text("智能体已绑定模型，此处仅更改默认模型", Modifier.padding(12.dp), fontSize = 12.sp, color = colors.onSurfaceVariant)
+            if (adjustable) {
+                Box(Modifier.fillMaxHeight().clickable(onClickLabel = "思考程度") { menu = "effort" }
+                    .padding(start = 2.dp, end = 9.dp), contentAlignment = Alignment.Center) {
+                    Text(levels[selected].second, Modifier.widthIn(max = 56.dp), fontSize = 12.sp, color = muted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
-            if (options.isEmpty()) Text("没有匹配的模型", Modifier.padding(14.dp), color = colors.onSurfaceVariant)
-            options.forEach { option ->
-                val info = controller.modelInfo(option.key)
-                val selected = option.key == controller.selectedModel
-                DropdownMenuItem(text = {
-                    Column {
-                        Text(option.name, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(buildList {
-                            add(option.provider)
-                            if (option.vision == true) add("看图")
-                            if (info?.nativeAudio == true) add("音频")
-                            if (info?.nativeVideo == true) add("视频")
-                            if (option.tools == true) add("工具")
-                        }.filter { it.isNotBlank() }.joinToString(" · "), fontSize = 11.sp,
-                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (menu == "models" || menu == "effort") {
+            val gap = with(density) { 8.dp.roundToPx() }
+            val position = remember(gap) {
+                object : PopupPositionProvider {
+                    override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize,
+                        layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
+                        val x = anchorBounds.right - popupContentSize.width
+                        val above = anchorBounds.top - gap - popupContentSize.height
+                        val below = anchorBounds.bottom + gap
+                        val y = if (above < gap && below + popupContentSize.height <= windowSize.height) below else above
+                        return IntOffset(x.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)), y.coerceAtLeast(0))
                     }
-                }, trailingIcon = if (selected) {
-                    { Icon(AppIcons.Check, "当前默认模型", Modifier.size(16.dp)) }
-                } else null, onClick = { controller.chooseModel(option.key); close() })
+                }
+            }
+            Popup(popupPositionProvider = position, onDismissRequest = close, properties = PopupProperties(focusable = true)) {
+                val shape = RoundedCornerShape(16.dp)
+                Column(Modifier.width(254.dp).shadow(8.dp, shape).clip(shape).background(panel)
+                    .border(0.7.dp, ink.copy(alpha = 0.075f), shape)) {
+                    if (menu == "models") {
+                        Text("选择模型", Modifier.fillMaxWidth().clickable(onClickLabel = "管理模型") { close(); manage() }
+                            .padding(start = 12.dp, top = 9.dp, bottom = 5.dp), color = muted,
+                            fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium)
+                        val bound = controller.config.settings.agentEnabled &&
+                            controller.agentForConversation(controller.activeConversation()).model.isNotBlank()
+                        if (bound) Text("智能体已绑定模型，此处仅更改默认模型", Modifier.padding(horizontal = 12.dp),
+                            fontSize = 11.sp, color = muted)
+                        val duplicates = options.groupingBy { modelDisplayName(it.name) }.eachCount()
+                        Column(Modifier.padding(horizontal = 4.dp).padding(bottom = 4.dp)
+                            .heightIn(max = 258.dp).verticalScroll(rememberScrollState())) {
+                            options.forEach { option ->
+                                val interaction = remember(option.key) { MutableInteractionSource() }
+                                val over by interaction.collectIsHoveredAsState()
+                                val name = modelDisplayName(option.name)
+                                Row(Modifier.fillMaxWidth().height(28.65.dp).clip(RoundedCornerShape(12.dp))
+                                    .background(if (over) ink.copy(alpha = 0.08f) else Color.Transparent)
+                                    .hoverable(interaction).clickable(interactionSource = interaction, indication = null) {
+                                        controller.chooseModel(option.key)
+                                        close()
+                                    }.padding(start = 8.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if ((duplicates[name] ?: 0) > 1) "$name · ${option.provider}" else name,
+                                        Modifier.weight(1f), color = ink, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (option.key == controller.selectedModel) {
+                                        Icon(AppIcons.Check, "当前模型", Modifier.size(14.dp), tint = ink.copy(alpha = 0.82f))
+                                    }
+                                }
+                            }
+                        }
+                    } else if (adjustable) {
+                        ThinkingPanel(model, levels, selected, dark, muted, onModels = { menu = "models" },
+                            onSettings = { close(); controller.settingsTab = "general"; controller.settingsOpen = true },
+                            onSelect = { tier -> controller.updateCurrentModelGeneration { it.copy(reasoningEffort = tier) } })
+                    }
+                }
             }
         }
     }
-    if (!tight) {
-        val spec = controller.modelInfo(key)?.reasoning
-        val options = ModelMetaFormat.thinkingOptions(spec)
-        val effort = controller.config.settings.generationFor(key).reasoningEffort
-        if (options.isNotEmpty()) Box {
-            ToolbarControl(expanded = menu == "effort", onClick = { menu = "effort" }) {
-                if (small) Icon(AppIcons.Tune, "思考强度", Modifier.size(16.dp))
-                else Text(ModelMetaFormat.thinkingLabel(spec, effort), fontSize = 12.sp, color = colors.onSurfaceVariant)
-            }
-            DropdownMenu(expanded = menu == "effort", onDismissRequest = close, modifier = Modifier.width(278.dp)) {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Text(controller.modelLabel(key), fontSize = 12.sp, color = colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    ModelScale("思考强度", options, effort) { tier ->
-                        controller.updateCurrentModelGeneration { it.copy(reasoningEffort = tier) }
-                    }
-                    StudioButton("更多参数", onClick = { close(); controller.settingsTab = "general"; controller.settingsOpen = true }, compact = true)
-                }
-            }
-        } else GenerationParamControl(controller, compact = small)
-    }
+}
+
+private fun modelDisplayName(name: String): String {
+    val match = Regex("""(?i)^gpt-(\d+(?:\.\d+)?)-(astra|terra|sol|luna)$""").matchEntire(name) ?: return name
+    return "GPT-${match.groupValues[1]} " + match.groupValues[2].lowercase().replaceFirstChar { it.uppercase() }
 }
 
 @Composable
-private fun ModelControl(controller: AppController, onClick: () -> Unit, maxWidth: Dp = 240.dp) {
-    val colors = MaterialTheme.colorScheme
-    val mode = controller.composerMode
-    val label = if (mode == "chat") {
-        controller.modelLabel(controller.activeChatModel)
-    } else {
-        controller.effectiveMediaModel(mode)?.id ?: "选择模型"
-    }
-    ToolbarControl(expanded = false, onClick = onClick) {
-        Text(
-            label,
-            fontSize = 12.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = maxWidth),
-        )
+private fun ThinkingPanel(
+    model: String, levels: List<Pair<String, String>>, selected: Int, dark: Boolean, muted: Color,
+    onModels: () -> Unit, onSettings: () -> Unit, onSelect: (String) -> Unit,
+) {
+    var preview by remember(levels, selected) { mutableStateOf(selected) }
+    val blue = Color(0xFF008BFF)
+    val track = if (dark) Color(0xFF424445) else Color(0xFFE5E6E7)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.fillMaxWidth().height(20.dp), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.align(Alignment.CenterStart).size(20.dp).clickable(onClickLabel = "更多参数", onClick = onSettings)
+                .padding(3.dp)) {
+                val path = Path().apply {
+                    moveTo(size.width * .59f, size.height * .05f)
+                    lineTo(size.width * .13f, size.height * .58f)
+                    lineTo(size.width * .45f, size.height * .58f)
+                    lineTo(size.width * .37f, size.height * .95f)
+                    lineTo(size.width * .88f, size.height * .39f)
+                    lineTo(size.width * .55f, size.height * .39f)
+                    close()
+                }
+                drawPath(path, muted, style = Stroke(1.1.dp.toPx(), join = StrokeJoin.Round))
+            }
+            Text(levels[preview].second, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                color = if (dark) Color(0xFF98D1FF) else Color(0xFF006BC2))
+        }
+        Row(Modifier.height(18.dp).clickable(onClick = onModels), verticalAlignment = Alignment.CenterVertically) {
+            Text(model, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (dark) Color(0xFFB2B3B5) else muted, modifier = Modifier.weight(1f, fill = false))
+            Icon(AppIcons.Expand, "选择模型", Modifier.size(11.dp).rotate(-90f), tint = muted)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val step = when (event.key) {
+                    Key.DirectionLeft -> -1
+                    Key.DirectionRight -> 1
+                    else -> return@onPreviewKeyEvent false
+                }
+                preview = (preview + step).coerceIn(levels.indices)
+                onSelect(levels[preview].first)
+                true
+            }.focusable().pointerInput(levels, selected) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    val inset = 13.dp.toPx()
+                    fun index(x: Float) = (((x - inset) / (size.width - 2 * inset).coerceAtLeast(1f))
+                        .coerceIn(0f, 1f) * levels.lastIndex).roundToInt()
+                    preview = index(down.position.x)
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        preview = index(change.position.x)
+                        change.consume()
+                        if (!change.pressed) {
+                            onSelect(levels[preview].first)
+                            break
+                        }
+                    }
+                }
+            }) {
+                val inset = 13.dp.toPx()
+                val step = (size.width - 2 * inset) / levels.lastIndex
+                val thumb = Offset(inset + step * preview, center.y)
+                drawLine(track, Offset(12.dp.toPx(), center.y), Offset(size.width - 12.dp.toPx(), center.y),
+                    strokeWidth = 24.dp.toPx(), cap = StrokeCap.Round)
+                drawLine(blue, Offset(12.dp.toPx(), center.y), thumb, strokeWidth = 24.dp.toPx(), cap = StrokeCap.Round)
+                levels.indices.forEach { i ->
+                    drawCircle(if (i <= preview) Color.White.copy(alpha = .35f) else muted.copy(alpha = .55f),
+                        2.dp.toPx(), Offset(inset + step * i, center.y))
+                }
+                drawCircle(Color.White, 14.dp.toPx(), thumb)
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.size(28.dp).clip(CircleShape).background(Color.White)
+                .clickable(onClickLabel = levels.last().second) { onSelect(levels.last().first) }, contentAlignment = Alignment.Center) {
+                Canvas(Modifier.size(16.dp)) {
+                    val loop = Path().apply {
+                        moveTo(center.x, center.y)
+                        cubicTo(-size.width * .09f, -size.height * .12f, -size.width * .09f, size.height * 1.12f, center.x, center.y)
+                        cubicTo(size.width * 1.09f, -size.height * .12f, size.width * 1.09f, size.height * 1.12f, center.x, center.y)
+                    }
+                    drawPath(loop, Color(0xFF646464), style = Stroke(1.dp.toPx()))
+                }
+            }
+        }
     }
 }
 
@@ -1577,10 +1831,10 @@ private fun AgentControl(controller: AppController, small: Boolean, tight: Boole
             if (settings.agentEnabled) {
                 if (!tight) {
                     Text(current.name, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = if (small) 72.dp else 108.dp))
-                    Spacer(Modifier.width(6.dp))
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = if (small) 76.dp else 112.dp))
+                } else {
+                    Text("助手", fontSize = 12.sp, color = colors.onSurfaceVariant)
                 }
-                Text(if (tight) "智能体" else "助手", fontSize = if (tight) 12.sp else 11.sp, color = colors.onSurfaceVariant)
             } else {
                 Text("普通对话", fontSize = 12.sp, color = colors.onSurfaceVariant)
             }
@@ -1654,6 +1908,8 @@ private fun PermissionControl(controller: AppController) {
     val mode = settings.agentAccessMode
     var menu by remember { mutableStateOf(false) }
     var warnFull by remember { mutableStateOf(false) }
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
     val label = when (mode) {
         AgentAccessMode.AUTO -> "允许完全访问"
         AgentAccessMode.REVIEW -> "代我审批"
@@ -1663,16 +1919,17 @@ private fun PermissionControl(controller: AppController) {
     Box {
         Row(
             Modifier.clip(RoundedCornerShape(7.dp))
-                .background(colors.surfaceContainerHigh)
-                .clickable { menu = true }
+                .background(if (hovered || menu) colors.surfaceContainerHigh else Color.Transparent)
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null) { menu = true }
                 .padding(horizontal = 8.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(
-                if (mode == AgentAccessMode.AUTO) Color(0xFFE05555) else colors.primary
+            Box(Modifier.size(6.dp).clip(CircleShape).background(
+                if (mode == AgentAccessMode.AUTO) Color(0xFFC4685E) else colors.primary
             ))
             Spacer(Modifier.width(5.dp))
-            Text(label, fontSize = 11.5.sp, fontFamily = appSansFont(), color = colors.onSurface, maxLines = 1)
+            Text(label, fontSize = 12.sp, fontFamily = appSansFont(), color = colors.onSurface, maxLines = 1)
             Spacer(Modifier.width(2.dp))
             Icon(AppIcons.Expand, null, Modifier.size(11.dp), tint = colors.onSurfaceVariant)
         }
@@ -1711,7 +1968,7 @@ private fun PermissionControl(controller: AppController) {
                 text = {
                     Column {
                         Text("完全访问权限", fontSize = 13.sp, fontWeight = if (mode == AgentAccessMode.AUTO) FontWeight.SemiBold else FontWeight.Normal,
-                            color = Color(0xFFE0703A))
+                            color = Color(0xFFC47D54))
                         Text("可不受限制地访问互联网和你电脑上的任何文件", fontSize = 10.5.sp, color = colors.onSurfaceVariant)
                     }
                 },
@@ -1757,7 +2014,7 @@ private fun PermissionControl(controller: AppController) {
                 warnFull = false
             }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("允许完全访问", fontSize = 13.5.sp, modifier = Modifier.weight(1f), color = colors.onSurface)
-                Box(Modifier.width(38.dp).height(21.dp).clip(CircleShape).background(Color(0xFFE05555)),
+                Box(Modifier.width(38.dp).height(21.dp).clip(CircleShape).background(Color(0xFFC4685E)),
                     contentAlignment = Alignment.CenterEnd) {
                     Box(Modifier.size(15.dp).padding(2.dp).clip(CircleShape).background(Color.White))
                 }
@@ -1771,6 +2028,7 @@ private fun MessageList(
     controller: AppController,
     conv: Conversation,
     modifier: Modifier = Modifier,
+    gutter: Dp = 16.dp,
 ) {
     val draft = controller.draftFor(conv.id)
     val listState = remember(draft) { draft.attachList() }
@@ -1820,13 +2078,14 @@ private fun MessageList(
                 modifier = Modifier.fillMaxSize().nestedScroll(observer).touchDragScroll(listState) { dy ->
                     if (dy > 0f) draft.follow = false
                 },
-                contentPadding = if (controller.workspaceMode) PaddingValues(horizontal = 32.dp, vertical = 28.dp)
-                    else PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(if (controller.workspaceMode) 28.dp else 20.dp),
+                contentPadding = if (controller.workspaceMode) PaddingValues(start = gutter, end = gutter, top = 24.dp, bottom = 20.dp)
+                    else PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 44.dp),
+                verticalArrangement = Arrangement.spacedBy(if (controller.workspaceMode) 22.dp else 20.dp),
             ) {
                 items(rows, key = { it.first().id }) { group ->
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                        Column(Modifier.widthIn(max = 872.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.widthIn(max = if (controller.workspaceMode) desktopThreadWidth else 872.dp).fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             var expanded by remember(group.first().id) { mutableStateOf(false) }
                             if (group.size > 1) TextButton(onClick = { expanded = !expanded }) {
                                 Text("${group.size} 项只读操作  ·  " + if (expanded) "收起" else "查看结果", fontSize = 12.sp)
@@ -1840,11 +2099,19 @@ private fun MessageList(
                 item { Spacer(Modifier.height(10.dp)) }
             }
             if (!draft.follow && listState.canScrollForward) {
-                TextButton(
-                    onClick = { draft.follow = true },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(12.dp)),
-                ) { Text("回到最新", fontSize = 12.sp) }
+                Row(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f))
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(999.dp))
+                        .clickable { draft.follow = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(AppIcons.Expand, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("回到最新", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurface)
+                }
             }
         }
     }
@@ -1903,43 +2170,51 @@ private fun DesktopEmptyState(
     val input = LocalComposerFocus.current
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         val height = maxHeight
-        val small = height < 440.dp || maxWidth < 590.dp
+        val small = height < 440.dp || maxWidth < 540.dp
+        val columns = when {
+            maxWidth >= 540.dp -> suggestions.size
+            suggestions.size == 4 -> 2
+            maxWidth >= 448.dp -> 3
+            else -> 1
+        }
         val withReference = draft.value.text.length > 120 || draft.attachments.isNotEmpty()
         val emptyScroll = rememberScrollState()
         Column(
-            Modifier.widthIn(max = 872.dp).fillMaxWidth().verticalScroll(emptyScroll).touchDragScroll(emptyScroll)
-                .padding(vertical = if (small) 10.dp else 24.dp),
+            Modifier.widthIn(max = desktopThreadWidth).fillMaxWidth().verticalScroll(emptyScroll).touchDragScroll(emptyScroll)
+                .padding(top = if (small) 10.dp else 20.dp, bottom = if (small) 10.dp else 64.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (!withReference && height >= 310.dp) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 25.dp).padding(bottom = if (small) 10.dp else 16.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    BrandLogo(size = if (small) 28.dp else 36.dp)
-                    Text(heading, fontSize = if (small) 21.sp else 26.sp, fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface, letterSpacing = (-.5).sp, modifier = Modifier.padding(start = 13.dp))
-                    Spacer(Modifier.weight(1f))
-                    if (mode == "chat") Row(
-                        Modifier.widthIn(max = if (small) 145.dp else 268.dp).clip(RoundedCornerShape(7.dp))
-                            .clickable { chooseProject(controller) }.padding(horizontal = 6.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(AppIcons.Folder, "打开项目", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
-                        Text(controller.activeWorkspace().name, Modifier.weight(1f, fill = false).padding(horizontal = 7.dp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.5.sp, color = colors.onSurfaceVariant)
-                        Icon(AppIcons.Expand, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    BrandLogo(size = if (small) 26.dp else 32.dp)
+                    Text(heading, fontSize = if (small) 22.sp else 27.sp, fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface, letterSpacing = (-.4).sp)
                 }
+                if (mode == "chat") {
+                    Spacer(Modifier.height(6.dp))
+                    WorkspaceAction(AppIcons.Folder, controller.activeWorkspace().name) { chooseProject(controller) }
+                }
+                Spacer(Modifier.height(if (small) 12.dp else 20.dp))
             }
             key(draft) {
                 DesktopComposer(controller, false, draft, onOpenModels)
             }
             if (!withReference && height >= 320.dp) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 23.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    suggestions.forEachIndexed { i, item ->
-                        val icon = when (i) { 0 -> AppIcons.Search; 1 -> AppIcons.Edit; else -> AppIcons.Overview }
-                        WorkspaceAction(icon, item.title) {
-                            draft.insertText(item.prompt)
-                            input?.requestFocus()
+                Spacer(Modifier.height(if (small) 10.dp else 16.dp))
+                suggestions.chunked(columns).forEach { group ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        group.forEach { item ->
+                            val icon = when {
+                                project && item.index == "01" -> AppIcons.Search
+                                project && item.index == "03" -> AppIcons.Overview
+                                !project && item.index == "02" -> AppIcons.Camera
+                                item.index == "04" || (!project && item.index == "03") -> AppIcons.Image
+                                else -> AppIcons.Edit
+                            }
+                            WorkspaceAction(icon, item.title) {
+                                draft.insertText(item.prompt)
+                                input?.requestFocus()
+                            }
                         }
                     }
                 }
@@ -1986,11 +2261,13 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
     when (msg.role) {
         Role.USER -> {
             val colors = MaterialTheme.colorScheme
+            val desktop = controller.workspaceMode
+            val editable = !msg.guidance && controller.generatingConversationId != conv.id
             val composerFocus = LocalComposerFocus.current
             Column(
                 Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(if (desktop) 4.dp else 6.dp),
             ) {
                 if (msg.guidance) {
                     Row(
@@ -2030,24 +2307,39 @@ private fun MessageItem(controller: AppController, conv: Conversation, msg: Chat
                 }
                 if (msg.content.isNotBlank()) {
                     Box(
-                        Modifier.widthIn(max = 560.dp).clip(RoundedCornerShape(10.dp))
-                            .background(colors.surfaceContainerHigh)
+                        Modifier.padding(start = if (desktop) 28.dp else 0.dp)
+                            .widthIn(max = 560.dp).clip(RoundedCornerShape(if (desktop) 14.dp else 10.dp))
+                            .background(if (desktop) colors.surfaceContainer else colors.surfaceContainerHigh)
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                     ) {
-                        Text(msg.content, fontSize = 14.5.sp, lineHeight = 23.sp, color = colors.onSurface)
+                        Text(msg.content, fontSize = if (desktop) 15.sp else 14.5.sp,
+                            lineHeight = if (desktop) 24.sp else 23.sp, color = colors.onSurface)
                     }
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (desktop) 3.dp else 6.dp),
                 ) {
                     if (msg.content.isNotBlank()) CopyChip(msg.content)
-                    if (!msg.guidance && controller.generatingConversationId != conv.id) {
-                        MediaActionChip("编辑", AppIcons.Edit) { editing = true }
+                    if (editable) MediaActionChip("编辑", AppIcons.Edit) { editing = true }
+                    if (desktop && msg.error == null) BranchAction { controller.forkConversation(msg.id) }
+                    if (desktop && editable) {
+                        var menu by remember(msg.id) { mutableStateOf(false) }
+                        Box {
+                            StudioIconButton(AppIcons.More, "更多消息操作", { menu = true }, size = 28.dp)
+                            DropdownMenu(menu, { menu = false }, containerColor = colors.surface) {
+                                DropdownMenuItem(text = { Text("回退到此处", fontSize = 13.sp) },
+                                    leadingIcon = { Icon(AppIcons.Back, null, Modifier.size(15.dp)) },
+                                    onClick = { menu = false; confirmAction = "rewind" })
+                                DropdownMenuItem(text = { Text("删除消息", fontSize = 13.sp, color = colors.error) },
+                                    leadingIcon = { Icon(AppIcons.Delete, null, Modifier.size(15.dp), tint = colors.error) },
+                                    onClick = { menu = false; confirmAction = "delete" })
+                            }
+                        }
+                    } else if (editable) {
                         MediaActionChip("回退", AppIcons.Back) { confirmAction = "rewind" }
                         MediaActionChip("删除", AppIcons.Delete, tint = colors.error) { confirmAction = "delete" }
                     }
-                    if (controller.workspaceMode && msg.error == null) BranchAction { controller.forkConversation(msg.id) }
                 }
             }
             if (confirmAction == "rewind") {
@@ -2217,9 +2509,9 @@ private fun AssistantMessage(controller: AppController, conv: Conversation, msg:
                 if (meta.isNotBlank()) {
                     Text(
                         meta,
-                        fontSize = 10.5.sp,
+                        fontSize = if (controller.workspaceMode) 11.sp else 10.5.sp,
                         fontFamily = appMonoFont(),
-                        color = colors.onSurfaceVariant.copy(alpha = 0.68f),
+                        color = if (controller.workspaceMode) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.68f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -2328,7 +2620,7 @@ private fun GeneratedMediaCard(
         ) {
             Box(
                 Modifier.fillMaxWidth().aspectRatio(ratio).clip(shape)
-                    .background(Brush.linearGradient(listOf(colors.surfaceContainerHigh, colors.surfaceContainerLow)))
+                    .background(colors.surfaceContainerHigh)
                     .border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), shape)
                     .clickable { controller.openGeneratedMedia(convId, msgId, index) },
                 contentAlignment = Alignment.Center,
@@ -2661,16 +2953,14 @@ private fun DesktopComposer(
     generating: Boolean,
     draft: ConversationDraft,
     onOpenModels: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val picker = rememberAttachmentPicker { picked ->
         draft.attachments = (draft.attachments + picked).take(MAX_PENDING_ATTACHMENTS)
     }
     val mode = controller.composerMode
     val canGuide = generating && controller.guidanceAvailable && mode == "chat"
-    Column(
-        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 18.dp, top = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         ComposerField(
             controller = controller,
             value = draft.value,
@@ -2683,7 +2973,7 @@ private fun DesktopComposer(
             onOpenModels = onOpenModels,
             onPickAttachment = { picker.launch() },
             onSubmitGuidance = if (canGuide) ({ draft.submit(controller, mode, guide = true) }) else null,
-            modifier = Modifier.widthIn(max = 872.dp).fillMaxWidth(),
+            modifier = Modifier.widthIn(max = desktopThreadWidth).fillMaxWidth(),
         )
     }
 }
@@ -2765,20 +3055,21 @@ private fun ComposerField(
     var focused by remember { mutableStateOf(false) }
     val mode = controller.composerMode
     val isChatMode = mode == "chat"
-    val shape = if (desktop) RoundedCornerShape(24.dp) else RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(18.dp)
     val composerFocus = LocalComposerFocus.current
     val hasContent = text.isNotBlank() || (isChatMode && attachments.isNotEmpty())
     val borderColor by animateColorAsState(
         when {
-            focused && desktop -> colors.primary.copy(alpha = 0.55f)
+            focused && desktop -> colors.primary.copy(alpha = 0.65f)
             focused -> colors.primary.copy(alpha = 0.5f)
+            desktop -> colors.outline
             else -> colors.outlineVariant
         },
         tween(160), label = "composer_border",
     )
     val containerColor by animateColorAsState(
         when {
-            desktop -> colors.surfaceContainerHigh
+            desktop -> if (colors.surface.luminance() < 0.5f) colors.surfaceContainer else colors.surface
             focused -> colors.surface
             else -> colors.surfaceContainerLow
         },
@@ -2788,10 +3079,10 @@ private fun ComposerField(
         modifier
             .clip(shape).background(containerColor).border(1.dp, borderColor, shape)
             .padding(
-                start = if (desktop) 16.dp else 18.dp,
+                start = if (desktop) 12.dp else 18.dp,
                 end = if (desktop) 10.dp else 12.dp,
-                top = if (desktop) 12.dp else 13.dp,
-                bottom = if (desktop) 8.dp else 10.dp,
+                top = if (desktop) 15.dp else 13.dp,
+                bottom = 10.dp,
             ),
     ) {
         if (attachments.isNotEmpty() && isChatMode) {
@@ -2810,7 +3101,8 @@ private fun ComposerField(
         BasicTextField(
             value = value,
             onValueChange = onTextChange,
-            modifier = Modifier.fillMaxWidth().heightIn(min = if (desktop) 58.dp else 30.dp, max = if (desktop) 170.dp else 120.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = if (desktop) 6.dp else 0.dp)
+                .heightIn(min = if (desktop) 52.dp else 30.dp, max = if (desktop) 170.dp else 120.dp)
                 .then(if (desktop && composerFocus != null) Modifier.focusRequester(composerFocus) else Modifier)
                 .onFocusChanged { focused = it.isFocused }
                 .let { m ->
@@ -2831,7 +3123,7 @@ private fun ComposerField(
                         } else false
                     } else m
                 },
-            textStyle = TextStyle(fontSize = if (desktop) 14.5.sp else 16.sp, lineHeight = 23.sp, color = colors.onSurface, fontFamily = appSansFont()),
+            textStyle = TextStyle(fontSize = if (desktop) 15.sp else 16.sp, lineHeight = 23.sp, color = colors.onSurface, fontFamily = appSansFont()),
             cursorBrush = SolidColor(colors.primary),
             decorationBox = { inner ->
                 Box {
@@ -2841,12 +3133,14 @@ private fun ComposerField(
                                 !desktop && controller.generatingConversationId != null -> "回复中，下一条消息会排队发送"
                                 !desktop && attachments.isNotEmpty() -> "想了解附件里的什么内容？"
                                 !desktop -> "发消息、拍照，或说「生成图片 / 生成视频」…"
-                                generating && onSubmitGuidance != null -> "生成中：Enter 排队，Ctrl+Enter 立即引导…"
-                                generating -> "生成中：Enter 排队，当前回复结束后自动发送…"
-                                attachments.isEmpty() -> "和 YunRuan 一起工作，或直接描述想生成的图片和视频"
+                                generating && onSubmitGuidance != null -> "Enter 排队，Ctrl+Enter 立即引导…"
+                                generating -> "按 Enter 排队，回复结束后自动发送…"
+                                attachments.isEmpty() && controller.config.settings.agentEnabled -> "描述任务，或直接提问…"
+                                attachments.isEmpty() -> "给 YunRun 发消息…"
                                 else -> "补充说明，或直接发送附件…"
                             },
-                            fontSize = if (desktop) 14.5.sp else 16.sp, color = colors.onSurfaceVariant.copy(alpha = 0.85f),
+                            fontSize = if (desktop) 15.sp else 16.sp,
+                            color = if (desktop) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.85f),
                         )
                     }
                     inner()
@@ -2855,15 +3149,12 @@ private fun ComposerField(
         )
         Spacer(Modifier.height(8.dp))
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val small = desktop && maxWidth < (if (generating && hasContent) 660.dp else 530.dp)
-            val tight = desktop && maxWidth < (if (generating && hasContent) 500.dp else 385.dp)
-            val modelWidth = (maxWidth - (if (generating && hasContent) 480.dp else 395.dp))
-                .coerceIn(if (tight) 71.dp else 101.dp, 232.dp)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                    if (mobileActions != null) {
-                        mobileActions()
-                    } else {
+            val stacked = desktop && maxWidth < (if (generating && hasContent) 630.dp else 540.dp)
+            val small = maxWidth < 620.dp
+            val tight = maxWidth < 300.dp
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val desktopActions: @Composable () -> Unit = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         if (onPickAttachment != null) {
                             StudioIconButton(AppIcons.Add, "添加文件或图片", onClick = onPickAttachment, size = 28.dp)
                             Spacer(Modifier.width(4.dp))
@@ -2872,40 +3163,49 @@ private fun ComposerField(
                         AgentControl(controller, small, tight)
                     }
                 }
-                if (mobileActions == null) {
-                    DesktopModelControls(controller, modelWidth, small, tight, onOpenModels)
-                }
-                Spacer(Modifier.width(4.dp))
-                if (generating) {
-                    if (hasContent && onSubmitGuidance != null && isChatMode) {
-                        onSubmitGuidance?.let { guide ->
+                if (stacked) desktopActions()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (mobileActions != null) {
+                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                            mobileActions()
+                        }
+                    } else {
+                        if (!stacked) desktopActions()
+                        Row(Modifier.weight(1f), horizontalArrangement = if (stacked) Arrangement.Start else Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically) {
+                            DesktopModelControls(controller, onOpenModels)
+                        }
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    if (generating) {
+                        if (hasContent && onSubmitGuidance != null && isChatMode) {
                             Row(
                                 Modifier.height(32.dp).clip(RoundedCornerShape(7.dp))
                                     .background(colors.surfaceContainerHigh)
-                                    .clickable(onClick = guide)
+                                    .clickable(onClick = onSubmitGuidance)
                                     .padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text("引导", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
                             }
+                            Spacer(Modifier.width(6.dp))
                         }
-                        Spacer(Modifier.width(6.dp))
+                        if (hasContent) {
+                            SendArrowButton(enabled = true, onClick = onSubmit, contentDescription = "排队发送", mobile = !desktop)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Box(
+                            Modifier.size(if (desktop) 32.dp else 42.dp).clip(CircleShape)
+                                .background(colors.onSurface)
+                                .clickable(enabled = !controller.stopping, onClick = { controller.stopGeneration() }),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(AppIcons.Stop, "停止生成", modifier = Modifier.size(14.dp), tint = colors.surface)
+                        }
+                    } else {
+                        SendArrowButton(enabled = hasContent, onClick = onSubmit, mobile = !desktop,
+                            contentDescription = if (controller.generatingConversationId == null) "发送" else "排队发送")
                     }
-                    if (hasContent) {
-                        SendArrowButton(enabled = true, onClick = onSubmit, contentDescription = "排队发送", mobile = !desktop)
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Box(
-                        Modifier.size(if (desktop) 32.dp else 42.dp).clip(CircleShape)
-                            .background(colors.onSurface)
-                            .clickable(enabled = !controller.stopping, onClick = { controller.stopGeneration() }),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(AppIcons.Stop, "停止生成", modifier = Modifier.size(14.dp), tint = colors.surface)
-                    }
-                } else {
-                    SendArrowButton(enabled = hasContent, onClick = onSubmit, mobile = !desktop,
-                        contentDescription = if (controller.generatingConversationId == null) "发送" else "排队发送")
                 }
             }
         }
@@ -2921,6 +3221,7 @@ private fun SendArrowButton(enabled: Boolean, onClick: () -> Unit, contentDescri
     val bg by animateColorAsState(
         when {
             enabled -> if (hovered) colors.onSurface.copy(alpha = 0.84f) else colors.onSurface
+            !mobile -> colors.onSurface.copy(alpha = 0.24f)
             else -> colors.surfaceContainerHigh
         },
         tween(140), label = "send_bg",
@@ -2937,7 +3238,7 @@ private fun SendArrowButton(enabled: Boolean, onClick: () -> Unit, contentDescri
             AppIcons.ArrowUp,
             contentDescription = contentDescription,
             modifier = Modifier.size(16.dp),
-            tint = if (enabled) colors.surface else colors.onSurfaceVariant.copy(alpha = 0.55f),
+            tint = if (enabled || !mobile) colors.surface else colors.onSurfaceVariant.copy(alpha = 0.55f),
         )
     }
 }
@@ -3396,7 +3697,7 @@ private fun ToolApprovalDialog(approval: PendingToolApproval, onStop: () -> Unit
             StudioButton("停止任务", onClick = onStop, danger = true, compact = true)
             Spacer(Modifier.weight(1f))
             var showScope by remember { mutableStateOf(false) }
-            Box {
+            if (!approval.id.startsWith("codex_")) Box {
                 StudioButton("更多授权", onClick = { showScope = true }, compact = true)
                 DropdownMenu(expanded = showScope, onDismissRequest = { showScope = false }) {
                     DropdownMenuItem(text = { Text("本对话内允许此工具", fontSize = 13.sp) },

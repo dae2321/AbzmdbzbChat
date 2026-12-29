@@ -94,6 +94,7 @@ private val settingsNavEntries = listOf(
     SettingsNavEntry("connection", "网关状态", "模型与连接", AppIcons.Bolt),
     SettingsNavEntry("autoroute", "Auto 路由", "模型与连接", AppIcons.Auto),
     SettingsNavEntry("models", "模型服务", "模型与连接", AppIcons.Model),
+    SettingsNavEntry("media", "媒体生成", "模型与连接", AppIcons.Image),
     SettingsNavEntry("general", "通用与外观", "偏好", AppIcons.Tune),
     SettingsNavEntry("agents", "智能体", "偏好", AppIcons.Chat),
     SettingsNavEntry("instructions", "指令", "偏好", AppIcons.Edit),
@@ -168,6 +169,7 @@ fun SettingsScreen(controller: AppController) {
                 "connection" -> "服务器 状态 健康 首段 失败 耗时 网关"
                 "autoroute" -> "自动路由 候选 强模型 竞速"
                 "models" -> "第三方 服务商 API Key 直连 上下文 长度 能力 工具 图片 思考 内置"
+                "media" -> "图片 视频 生图 生视频 媒体 生成 默认模型 比例 画质 清晰度 时长"
                 "general" -> "主题 深色 浅色 外观 工作区 模型参数 推理 温度 上限 记忆 搜索 系统提示词 工具 权限"
                 "agents" -> "Agent 模板"
                 "instructions" -> "AGENTS.md CLAUDE.md 项目规则"
@@ -222,7 +224,7 @@ fun SettingsScreen(controller: AppController) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
                     BrandLogo(size = 25.dp)
                     Column(Modifier.weight(1f).padding(start = 9.dp)) {
-                        Text("YunRuan", color = colors.onSurface, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("YunRun", color = colors.onSurface, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                         Text(com.abzmdbzb.chat.APP_VERSION_NAME, color = colors.onSurfaceVariant, fontSize = 11.sp, fontFamily = appMonoFont())
                     }
                     val theme = controller.config.settings.themeMode
@@ -342,6 +344,7 @@ fun SettingsTabContent(controller: AppController, active: String) {
         "connection" -> ConnectionTab(controller)
         "autoroute" -> AutoRouteTab(controller)
         "models" -> ModelsTab(controller)
+        "media" -> MediaSettingsTab(controller)
         "general" -> GeneralSettingsTab(controller)
         "agents" -> AgentsTab(controller)
         "instructions" -> InstructionsTab(controller)
@@ -353,7 +356,7 @@ fun SettingsTabContent(controller: AppController, active: String) {
 }
 
 @Composable
-private fun SettingsCard(title: String, subtitle: String? = null, trailing: (@Composable RowScope.() -> Unit)? = null, content: @Composable () -> Unit) {
+internal fun SettingsCard(title: String, subtitle: String? = null, trailing: (@Composable RowScope.() -> Unit)? = null, content: @Composable () -> Unit) {
     StudioPanel(
         modifier = Modifier.padding(bottom = 14.dp),
         title = title,
@@ -457,7 +460,7 @@ private fun ConnectionTab(controller: AppController) {
                 Text(
                     when {
                         checking -> "正在连接远程网关…"
-                        online -> controller.gatewayHealth?.let { "已连接 YunRuan 网关 · v${it.version}" } ?: "网关在线"
+                        online -> controller.gatewayHealth?.let { "已连接 YunRun 网关 · v${it.version}" } ?: "网关在线"
                         else -> "网关未连接"
                     },
                     fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface,
@@ -618,8 +621,10 @@ private fun GeneralSettingsTab(controller: AppController) {
     }
 
     IndexModelSettingsCard(controller)
+    SmallModelSettingsCard(controller)
 
     if (desktopUi) {
+    CodebaseIndexSettingsCard(controller)
     SettingsCard("Agent 模式", "工具在本地客户端执行（文件、命令、浏览器、电脑操控、MCP、Skill）") {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
             StudioToggleRow(
@@ -1048,6 +1053,115 @@ private fun MiniWindow(isDark: Boolean, compact: Boolean = false) {
     }
 }
 
+@Composable
+private fun CodebaseIndexSettingsCard(controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    val workspacePath = controller.codebaseWorkspaceDir()
+    LaunchedEffect(workspacePath, controller.settingsOpen) {
+        controller.refreshCodebaseIndexStats()
+    }
+    SettingsCard("代码库索引与检索", "按代码片段构建增量向量索引，供 codebase_search 做语义+关键词混合检索；索引仅保存在本机") {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column {
+                Text(
+                    if (controller.codeIndexStatus.isNotBlank()) controller.codeIndexStatus
+                    else if (controller.codeIndexChunkCount > 0) "已索引 ${controller.codeIndexFileCount} 个文件、${controller.codeIndexChunkCount} 个代码片段"
+                    else "尚未构建代码库索引（首次调用 codebase_search 时也会自动建立）",
+                    fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("工作区：$workspacePath", fontSize = 11.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(4.dp))
+                Text("默认使用当前索引模型（网关 auto / AMD Qwen3-Embedding-8B）生成向量；文本会发送至嵌入服务。自动排除 .git、build、node_modules 与二进制文件。", fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                StudioButton(
+                    if (controller.codeIndexChunkCount > 0) "增量更新" else "构建索引",
+                    primary = true,
+                    compact = true,
+                    enabled = !controller.codeIndexBuilding && workspacePath.isNotBlank(),
+                    onClick = { controller.buildCodebaseIndex(forceRebuild = false) },
+                )
+                StudioButton(
+                    "重建",
+                    compact = true,
+                    enabled = !controller.codeIndexBuilding && workspacePath.isNotBlank(),
+                    onClick = { controller.rebuildCodebaseIndex() },
+                )
+                StudioButton(
+                    "清除",
+                    compact = true,
+                    danger = true,
+                    enabled = controller.codeIndexChunkCount > 0 || controller.codeIndexBuilding,
+                    onClick = { controller.clearCodebaseIndex() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmallModelSettingsCard(controller: AppController) {
+    val colors = MaterialTheme.colorScheme
+    val settings = controller.config.settings
+    var menu by remember { mutableStateOf(false) }
+    val options = controller.availableModelOptions()
+    val resolved = com.abzmdbzb.chat.core.agent.SmallModelResolver.resolve(
+        settings = settings,
+        sessionModel = controller.activeChatModel,
+        candidates = options,
+    )
+    val selectedLabel = if (settings.smallModel.isBlank()) "自动（同渠道 flash / haiku / mini 等）" else modelLabelOrKey(controller, settings.smallModel)
+    SettingsCard("轻量辅助模型（Small Model）", "用于会话标题生成与「代我审批」低风险操作审查，降低延迟与成本") {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box {
+                Row(
+                    Modifier.clip(RoundedCornerShape(8.dp)).background(colors.surfaceContainerLow)
+                        .clickable { menu = true }.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("当前轻量模型", fontSize = 11.sp, color = colors.onSurfaceVariant)
+                        Text(selectedLabel, fontSize = 12.5.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(AppIcons.Expand, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("自动（同渠道 flash / haiku / mini 等）", fontSize = 12.5.sp) },
+                        trailingIcon = if (settings.smallModel.isBlank()) {
+                            { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                        } else null,
+                        onClick = {
+                            menu = false
+                            controller.updateSettings(settings.copy(smallModel = ""))
+                        },
+                    )
+                    options.forEach { opt ->
+                        DropdownMenuItem(
+                            text = { Text(opt.name.ifBlank { opt.key } + " · " + opt.group, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            trailingIcon = if (settings.smallModel == opt.key) {
+                                { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                            } else null,
+                            onClick = {
+                                menu = false
+                                controller.updateSettings(settings.copy(smallModel = opt.key))
+                            },
+                        )
+                    }
+                }
+            }
+            Text(
+                "审查模型当前生效：" + (if (resolved.key.isBlank()) "会话当前模型" else resolved.key) + "。标题仅在配置了轻量模型或找到同渠道轻量档时自动生成，避免额外消耗主模型请求。",
+                fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private fun modelLabelOrKey(controller: AppController, key: String): String =
+    runCatching { controller.modelLabel(key) }.getOrDefault(key).ifBlank { key }
+
 /** 索引 / 嵌入模型：内置跟随网关上游，用户可添加第三方 OpenAI 兼容嵌入服务。 */
 @Composable
 private fun IndexModelSettingsCard(controller: AppController) {
@@ -1058,18 +1172,9 @@ private fun IndexModelSettingsCard(controller: AppController) {
     val builtinCandidates = buildList {
         add("auto")
         addAll(controller.embeddingModels)
-        // 旧网关未提供 /api/embedding-models 时仍列出上游目录已知的内置嵌入模型
+        // 旧网关未提供 /api/embedding-models 时只列出已实测可用的 AMD 嵌入模型，不再展示 NIM 失效候选
         if (controller.embeddingModels.isEmpty()) {
-            addAll(listOf(
-                "amd/Qwen3-Embedding-8B",
-                "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
-                "nvidia/nemotron-3.5-embed-1b",
-                "nvidia/nemotron-3.5-embed-8b",
-                "nvidia/embed-qa-4",
-                "nvidia/nv-embedqa-mistral-7b-v2",
-                "nvidia/llama-3.2-nv-embedqa-1b-v1",
-                "snowflake/arctic-embed-l",
-            ))
+            add("amd/Qwen3-Embedding-8B")
         }
     }
     val customOptions = settings.embeddingProviders.filter { it.enabled }.map { CUSTOM_EMBEDDING_PREFIX + it.id }
@@ -1141,8 +1246,8 @@ private fun IndexModelSettingsCard(controller: AppController) {
                 StudioButton("添加第三方索引模型", compact = true, onClick = { editor = EmbeddingProviderConfig() })
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    if (controller.embeddingModels.isEmpty()) "当前仅显示上游候选，网关可用性尚未验证"
-                    else "已发现 ${controller.embeddingModels.size} 个网关内置嵌入模型",
+                    if (controller.embeddingModels.isEmpty()) "网关未返回实测目录，仅显示已验证的 AMD 嵌入模型"
+                    else "已发现 ${controller.embeddingModels.size} 个实测可用的网关嵌入模型",
                     fontSize = 11.sp, color = colors.onSurfaceVariant,
                 )
             }

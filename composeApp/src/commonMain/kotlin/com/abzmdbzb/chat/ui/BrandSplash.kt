@@ -24,10 +24,10 @@ import androidx.compose.ui.unit.sp
 import com.abzmdbzb.chat.ui.theme.appSansFont
 import kotlinx.coroutines.delay
 
-private val SplashBg = Color(0xFF101516)
-private val SplashInk = Color(0xFFF9F9F3)
-private val SplashTrack = Color(0xFF253530)
-private val SplashAccent = Color(0xFF69D9B5)
+private val SplashBg = Color(0xFF11100E)
+private val SplashInk = Color(0xFFF5F2EB)
+private val SplashTrack = Color(0xFF26231F)
+private val SplashAccent = Color(0xFF90B0CC)
 
 /**
  * 极简启动页：无旋转光环、无发光粒子。
@@ -61,7 +61,7 @@ fun BrandSplashScreen() {
             Spacer(Modifier.height(22.dp))
 
             Text(
-                text = "YunRuan",
+                text = "YunRun",
                 color = SplashInk,
                 fontFamily = appSansFont(),
                 fontSize = 26.sp,
