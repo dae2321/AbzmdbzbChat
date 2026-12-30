@@ -55,6 +55,7 @@ import com.abzmdbzb.chat.core.model.WorkspaceConfig
 import com.abzmdbzb.chat.core.model.directModelKey
 import com.abzmdbzb.chat.core.model.ensureAgents
 import com.abzmdbzb.chat.core.model.ensureWorkspaces
+import com.abzmdbzb.chat.core.model.migrateLegacyDefaultWorkspace
 import com.abzmdbzb.chat.core.model.parseDirectModelKey
 import com.abzmdbzb.chat.core.model.resolveContextWindowTokens
 import com.abzmdbzb.chat.core.model.workspaceNameFromPath
@@ -116,6 +117,7 @@ import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
 import com.abzmdbzb.chat.core.store.currentDateTimeText
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
+import com.abzmdbzb.chat.core.store.legacyDefaultWorkspaceDir
 import com.abzmdbzb.chat.core.store.fileExists
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
 import com.abzmdbzb.chat.core.store.TrajectoryDraft
@@ -767,7 +769,10 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
         val loaded = configStore.load()
         val migrated = loaded.settings.migrateLegacyGatewayUrl()
         val withModes = ensureModes(migrated)
-        val settings = if (workspaceMode) ensureAgents(ensureWorkspaces(withModes, defaultWorkspaceDir())) else withModes
+        val settings = if (workspaceMode) {
+            val fallback = defaultWorkspaceDir()
+            ensureAgents(ensureWorkspaces(withModes.migrateLegacyDefaultWorkspace(legacyDefaultWorkspaceDir(), fallback), fallback))
+        } else withModes
         if (settings == loaded.settings) return loaded
         val updated = loaded.copy(settings = settings)
         configStore.save(updated)

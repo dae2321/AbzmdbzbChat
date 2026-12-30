@@ -17,9 +17,83 @@ actual fun platformDataDir(): String {
         custom.mkdirs()
         return custom.absolutePath
     }
-    val dir = File(System.getProperty("user.home"), ".abzmdbzb-chat")
+    val installDir = desktopAppInstallDir()
+    val dir = if (installDir != null) {
+        File(installDir, "data")
+    } else {
+        // 开发环境（未经 jpackage 启动器运行）放到当前工作目录下的 data，不写入 C 盘用户目录
+        File(System.getProperty("user.dir") ?: ".", "data")
+    }
+    migrateLegacyDataIfNeeded(dir, File(System.getProperty("user.home"), ".abzmdbzb-chat"))
     dir.mkdirs()
     return dir.absolutePath
+}
+
+/** 当前程序安装目录：优先 jpackage 启动器，其次进程可执行文件所在应用根目录（仅匹配应用分发目录）。 */
+private fun desktopAppInstallDir(): File? {
+    System.getProperty("jpackage.app-path")?.takeIf { it.isNotBlank() }?.let {
+        return appRootFromLauncher(File(it))
+    }
+    val command = runCatching { ProcessHandle.current().info().command().orElse("") }.getOrDefault("").trim()
+    if (command.isEmpty()) return null
+    val executable = File(command).absoluteFile
+    val name = executable.name.lowercase()
+    if (name == "java" || name == "java.exe" || name == "javaw" || name == "javaw.exe") return null
+    val root = appRootFromLauncher(executable)
+    return root.takeIf { File(it, "app").isDirectory || File(it, "runtime").isDirectory }
+}
+
+private fun appRootFromLauncher(launcher: File): File {
+    val parent = launcher.absoluteFile.parentFile ?: return launcher.absoluteFile
+    if (parent.name.equals("bin", ignoreCase = true) && parent.parentFile?.let { File(it, "app").isDirectory } == true) {
+        return parent.parentFile ?: parent
+    }
+    return parent
+}
+
+private val legacyDataMigrationLock = Any()
+private var legacyDataMigratedTo: String? = null
+private val legacyTopLevelSkip = setOf(
+    "updates", "pirten-cli", "browser-profile", "browser-panel-profile", "tmp", "media-cache", "client-ui.lock",
+)
+
+/** 首次迁移旧版 ~/.abzmdbzb-chat 中的配置与会话到安装目录 data；浏览器缓存等大目录按需重建，旧目录保留不删。 */
+private fun migrateLegacyDataIfNeeded(target: File, legacy: File) {
+    val targetPath = target.absolutePath
+    if (targetPath == legacy.absolutePath || legacyDataMigratedTo == targetPath) return
+    synchronized(legacyDataMigrationLock) {
+        if (legacyDataMigratedTo == targetPath) return
+        val hasExisting = target.isDirectory && target.listFiles()?.isNotEmpty() == true
+        if (!hasExisting && legacy.isDirectory) {
+            runCatching {
+                target.mkdirs()
+                legacy.listFiles()?.forEach { entry ->
+                    if (entry.name in legacyTopLevelSkip) return@forEach
+                    if (entry.isDirectory) {
+                        copyLegacyDirectory(entry, File(target, entry.name))
+                    } else if (entry.isFile) {
+                        val dest = File(target, entry.name)
+                        if (!dest.exists()) entry.copyTo(dest, overwrite = false)
+                    }
+                }
+            }.onSuccess { legacyDataMigratedTo = targetPath }
+        } else {
+            legacyDataMigratedTo = targetPath
+        }
+    }
+}
+
+private fun copyLegacyDirectory(source: File, target: File) {
+    target.mkdirs()
+    source.listFiles()?.forEach { entry ->
+        when {
+            entry.isDirectory -> copyLegacyDirectory(entry, File(target, entry.name))
+            entry.isFile -> {
+                val dest = File(target, entry.name)
+                if (!dest.exists()) entry.copyTo(dest, overwrite = false)
+            }
+        }
+    }
 }
 
 actual fun nowMillis(): Long = System.currentTimeMillis()

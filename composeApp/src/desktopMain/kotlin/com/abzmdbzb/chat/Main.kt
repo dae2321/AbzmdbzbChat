@@ -79,7 +79,10 @@ import kotlin.math.roundToInt
 
 fun main() {
     val mainWindowRef = AtomicReference<java.awt.Window?>(null)
-    val singleInstance = SingleInstance.acquire(File(platformDataDir(), "client-ui.lock")) {
+    val dataDir = File(platformDataDir()).apply { mkdirs() }
+    val tmpDir = File(dataDir, "tmp").apply { mkdirs() }
+    System.setProperty("java.io.tmpdir", tmpDir.absolutePath)
+    val singleInstance = SingleInstance.acquire(File(dataDir, "client-ui.lock")) {
         mainWindowRef.get()?.let { SingleInstance.bringToFront(it) }
     }
     if (singleInstance == null) return

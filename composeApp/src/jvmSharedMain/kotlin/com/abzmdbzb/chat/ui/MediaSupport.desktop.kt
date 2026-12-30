@@ -2,6 +2,7 @@ package com.abzmdbzb.chat.ui
 
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import com.abzmdbzb.chat.core.store.platformDataDir
 import org.jetbrains.skia.Image
 import java.awt.Desktop
 import java.io.File
@@ -11,7 +12,7 @@ actual fun decodeImageBytes(bytes: ByteArray): ImageBitmap? = runCatching {
 }.getOrNull()
 
 actual fun mediaCacheDir(): String {
-    val dir = File(System.getProperty("java.io.tmpdir") ?: ".", "abzmdbzb-media")
+    val dir = File(platformDataDir(), "media-cache")
     runCatching { dir.mkdirs() }
     return dir.absolutePath
 }
@@ -25,9 +26,7 @@ actual fun writeMediaCache(fileName: String, bytes: ByteArray): String? = runCat
 }.getOrNull()
 
 actual fun saveMediaToDownloads(fileName: String, mime: String, bytes: ByteArray): String? = runCatching {
-    val home = File(System.getProperty("user.home") ?: ".")
-    val downloads = File(home, "Downloads").takeIf { it.isDirectory } ?: home
-    val dir = File(downloads, "YunRuan").apply { mkdirs() }
+    val dir = File(platformDataDir(), "downloads").apply { mkdirs() }
     val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "media.bin" }
     var target = File(dir, safeName)
     var index = 1

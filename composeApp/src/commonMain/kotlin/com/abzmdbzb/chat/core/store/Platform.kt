@@ -1,7 +1,10 @@
 package com.abzmdbzb.chat.core.store
 
-/** Agent 默认工作目录（Desktop: 用户主目录；Android: 应用数据目录下 workspace）。 */
+/** Agent 默认工作目录（Desktop: 安装目录 data/workspace；Android: 应用数据目录下 workspace）。 */
 expect fun defaultWorkspaceDir(): String
+
+/** 旧版桌面端默认工作区（用户主目录）；Android 无旧默认工作区，返回空字符串。 */
+expect fun legacyDefaultWorkspaceDir(): String
 
 /** 当前本地日期时间（含星期、时区），用于纯对话注入“当前时间”，避免模型靠命令查日期。 */
 expect fun currentDateTimeText(): String

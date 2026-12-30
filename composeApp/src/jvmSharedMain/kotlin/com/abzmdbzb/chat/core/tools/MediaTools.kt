@@ -1,5 +1,6 @@
 package com.abzmdbzb.chat.core.tools
 
+import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.text.DocumentTextExtractor
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -37,7 +38,7 @@ object MediaTools {
     )
 
     private fun baseDir(workspaceDir: () -> String): File =
-        File(workspaceDir().ifBlank { System.getProperty("user.home") }).absoluteFile
+        File(workspaceDir().ifBlank { defaultWorkspaceDir() }).absoluteFile
 
     private fun arg(args: JsonObject, key: String): String? =
         (args[key] as? JsonPrimitive)?.takeIf { it.isString || it.content.isNotBlank() }?.content

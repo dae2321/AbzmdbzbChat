@@ -105,16 +105,15 @@ try {
 
 $item = Get-Item -LiteralPath $outputFile
 
-# 部分工作区目录带 Low 完整性标签，直接生成的 exe 会被 Windows 以低完整性运行，导致无法创建快捷方式和注册表项。
-# 先复制到同盘的默认临时目录（继承中等完整性），再移回发布目录，使安装包保留正常完整性。
-$tempRoot = [IO.Path]::GetPathRoot($env:TEMP)
-$outRoot = [IO.Path]::GetPathRoot($item.FullName)
-if ($tempRoot -eq $outRoot) {
-    $staging = Join-Path $env:TEMP ("YunRuan-setup-" + [guid]::NewGuid().ToString('N') + ".exe")
-    Copy-Item -LiteralPath $item.FullName -Destination $staging -Force
-    Remove-Item -LiteralPath $item.FullName -Force
-    Move-Item -LiteralPath $staging -Destination $item.FullName -Force
-    $item = Get-Item -LiteralPath $outputFile
-}
+# 部分工作区目录（如带 Low 完整性标签的办公目录）会让安装包继承 Low Mandatory Level，
+# 运行时 NSIS 无法向临时目录写入解压文件并报 “Error writing temporary file”。
+# 这里额外在系统临时目录生成一份具备正常完整性的可运行副本，供本机测试与发布上传。
+$safeDir = Join-Path $env:TEMP "YunRuan-Releases\v$version"
+New-Item -ItemType Directory -Force -Path $safeDir | Out-Null
+$safeOutput = Join-Path $safeDir $item.Name
+Remove-Item -LiteralPath $safeOutput -Force -ErrorAction SilentlyContinue
+Copy-Item -LiteralPath $item.FullName -Destination $safeOutput -Force
+$safeItem = Get-Item -LiteralPath $safeOutput
 
 Write-Output ("安装包已生成: {0} ({1:N1} MB)" -f $item.FullName, ($item.Length / 1MB))
+Write-Output ("可直接运行副本: {0} ({1:N1} MB)" -f $safeItem.FullName, ($safeItem.Length / 1MB))

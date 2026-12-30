@@ -10,3 +10,5 @@ captures/
 *.apk
 *.aab
 third_party/
+
+/data/

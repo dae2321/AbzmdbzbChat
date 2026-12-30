@@ -28,7 +28,7 @@ Name "${APP_NAME}"
 Caption "${APP_NAME} ${APP_VERSION} 安装程序"
 BrandingText "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUTPUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\${APP_ID}"
+InstallDir "D:\${APP_ID}"
 InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
 RequestExecutionLevel user
 ShowInstDetails show
@@ -58,6 +58,7 @@ VIAddVersionKey /LANG=2052 "OriginalFilename" "${OUTPUT_NAME}"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE ValidateInstallDir
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -66,6 +67,61 @@ VIAddVersionKey /LANG=2052 "OriginalFilename" "${OUTPUT_NAME}"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+; 查找第一个存在的非 C 盘分区，作为默认安装盘
+!macro YunRuanTryDrive LETTER
+  ${If} $R0 == 0
+    IfFileExists "${LETTER}:\*.*" 0 +3
+      StrCpy $INSTDIR "${LETTER}:\${APP_ID}"
+      StrCpy $R0 1
+  ${EndIf}
+!macroend
+
+Function .onInit
+  ; 安装目录禁止位于 C 盘；旧版若安装在 C 盘，升级时自动切换到其它可用磁盘
+  StrCpy $R0 $INSTDIR 2
+  ${If} $R0 == "C:"
+  ${OrIf} $R0 == "c:"
+  ${OrIf} $R0 == ""
+    StrCpy $R0 0
+    !insertmacro YunRuanTryDrive D
+    !insertmacro YunRuanTryDrive E
+    !insertmacro YunRuanTryDrive F
+    !insertmacro YunRuanTryDrive G
+    !insertmacro YunRuanTryDrive H
+    !insertmacro YunRuanTryDrive I
+    !insertmacro YunRuanTryDrive J
+    !insertmacro YunRuanTryDrive K
+    !insertmacro YunRuanTryDrive L
+    !insertmacro YunRuanTryDrive M
+    !insertmacro YunRuanTryDrive N
+    !insertmacro YunRuanTryDrive O
+    !insertmacro YunRuanTryDrive P
+    !insertmacro YunRuanTryDrive Q
+    !insertmacro YunRuanTryDrive R
+    !insertmacro YunRuanTryDrive S
+    !insertmacro YunRuanTryDrive T
+    !insertmacro YunRuanTryDrive U
+    !insertmacro YunRuanTryDrive V
+    !insertmacro YunRuanTryDrive W
+    !insertmacro YunRuanTryDrive X
+    !insertmacro YunRuanTryDrive Y
+    !insertmacro YunRuanTryDrive Z
+    ${If} $R0 == 0
+      MessageBox MB_OK|MB_ICONSTOP "安装目录不能位于 C 盘，且未检测到其它可用磁盘。请先准备一个非 C 盘分区后再安装。"
+      Abort
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function ValidateInstallDir
+  StrCpy $R0 $INSTDIR 2
+  ${If} $R0 == "C:"
+  ${OrIf} $R0 == "c:"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "安装目录不能位于 C 盘，请选择其它磁盘。"
+    Abort
+  ${EndIf}
+FunctionEnd
 
 Section "安装 ${APP_NAME}" SecInstall
   SectionIn RO
@@ -100,8 +156,26 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; 只删除安装目录，不触碰用户数据目录
-  RMDir /r "$INSTDIR"
+  ; 只清理程序文件，保留安装目录下的 data（配置、会话、插件与默认工作区）
+  ClearErrors
+  FindFirst $0 $1 "$INSTDIR\*"
+  IfErrors uninstall_finished
+  uninstall_loop:
+    StrCmp $1 "" uninstall_finished
+    StrCmp $1 "." uninstall_next
+    StrCmp $1 ".." uninstall_next
+    StrCmp $1 "data" uninstall_next
+    IfFileExists "$INSTDIR\$1\*.*" 0 uninstall_delete_file
+      RMDir /r "$INSTDIR\$1"
+      Goto uninstall_next
+    uninstall_delete_file:
+      Delete "$INSTDIR\$1"
+    uninstall_next:
+    FindNext $0 $1
+    Goto uninstall_loop
+  uninstall_finished:
+  FindClose $0
+  RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\${APP_ID}"

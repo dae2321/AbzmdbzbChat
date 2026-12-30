@@ -71,6 +71,26 @@ fun ensureWorkspaces(settings: AppSettings, fallbackDir: String): AppSettings {
     return settings.copy(workspaces = list, activeWorkspaceId = activeId, workspaceDir = activePath)
 }
 
+/** 旧版桌面端默认工作区是用户主目录；升级后把仍指向该目录的默认工作区迁到安装目录 data/workspace。 */
+fun AppSettings.migrateLegacyDefaultWorkspace(legacyDir: String, newDefaultDir: String): AppSettings {
+    val legacy = legacyDir.trim().trimEnd('/', '\\')
+    val target = newDefaultDir.trim()
+    if (legacy.isBlank() || target.isBlank() || legacy.equals(target, ignoreCase = true)) return this
+    fun isLegacy(path: String): Boolean = path.trim().trimEnd('/', '\\').equals(legacy, ignoreCase = true)
+    var changed = false
+    val migratedWorkspaces = workspaces.map { ws ->
+        if (ws.id == DEFAULT_WORKSPACE_ID && isLegacy(ws.path)) {
+            changed = true
+            ws.copy(path = target)
+        } else ws
+    }
+    val migratedWorkspaceDir = if (isLegacy(workspaceDir)) {
+        changed = true
+        target
+    } else workspaceDir
+    return if (changed) copy(workspaces = migratedWorkspaces, workspaceDir = migratedWorkspaceDir) else this
+}
+
 /** 旧版本通过 Tailscale Funnel 的 ts.net 地址访问网关，升级后自动迁到自有域名。 */
 fun AppSettings.migrateLegacyGatewayUrl(): AppSettings {
     val current = gatewayUrl.trim().trimEnd('/')

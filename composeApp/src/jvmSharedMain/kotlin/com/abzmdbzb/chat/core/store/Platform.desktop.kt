@@ -8,9 +8,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 
 actual fun defaultWorkspaceDir(): String {
-    val dir = File(System.getProperty("user.home"))
+    val dir = File(platformDataDir(), "workspace")
+    dir.mkdirs()
     return dir.absolutePath
 }
+
+actual fun legacyDefaultWorkspaceDir(): String = System.getProperty("user.home").orEmpty()
 
 actual fun currentDateTimeText(): String {
     val now = java.time.LocalDateTime.now()
@@ -207,7 +210,7 @@ actual fun installDownloadedUpdate(path: String): Result<Unit> = runCatching {
                 lower.endsWith(".exe") -> "exe"
                 else -> error("不支持的更新包类型：${f.name}")
             }
-            val tmpDir = File(System.getProperty("java.io.tmpdir"), "yunruan-update-${System.currentTimeMillis()}").apply { mkdirs() }
+            val tmpDir = File(platformDataDir(), "updates/apply-${System.currentTimeMillis()}").apply { mkdirs() }
             val script = File(tmpDir, "apply-update.cmd")
             script.writeText(
                 windowsUpdateScript(

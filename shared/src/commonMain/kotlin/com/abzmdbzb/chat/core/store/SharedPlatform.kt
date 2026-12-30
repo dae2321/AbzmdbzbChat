@@ -8,7 +8,7 @@ expect fun systemNamedFont(name: String, fallback: FontFamily): FontFamily
 /** 是否为桌面端（Windows / Linux / macOS），用于启用桌面布局与窗口尺寸。 */
 expect val isDesktopPlatform: Boolean
 
-/** 应用私有数据目录（Android: filesDir；Desktop: ~/.abzmdbzb-chat）。 */
+/** 应用私有数据目录（Android: filesDir；Desktop: 安装目录下的 data，系统安装版即与安装位置一致）。 */
 expect fun platformDataDir(): String
 
 /** 当前墙钟毫秒时间戳。 */

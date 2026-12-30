@@ -24,6 +24,8 @@ actual fun defaultWorkspaceDir(): String {
     return dir.absolutePath
 }
 
+actual fun legacyDefaultWorkspaceDir(): String = ""
+
 actual fun nowMillis(): Long = System.currentTimeMillis()
 
 actual fun currentDateTimeText(): String {

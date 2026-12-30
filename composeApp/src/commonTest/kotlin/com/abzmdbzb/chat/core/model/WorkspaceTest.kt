@@ -77,6 +77,32 @@ class WorkspaceTest {
     }
 
     @Test
+    fun migrateLegacyDefaultWorkspaceOnlyRewritesDefaultDirectory() {
+        val legacyHome = "C:\\Users\\Demo"
+        val newDefault = "D:\\YunRuan\\data\\workspace"
+        val custom = WorkspaceConfig(id = "ws-1", name = "AiWork", path = "E:\\User\\AiWork")
+        val settings = AppSettings(
+            workspaces = listOf(
+                WorkspaceConfig(id = DEFAULT_WORKSPACE_ID, name = DEFAULT_WORKSPACE_NAME, path = legacyHome),
+                custom,
+            ),
+            activeWorkspaceId = "ws-1",
+            workspaceDir = "E:\\User\\AiWork",
+        )
+        val migrated = settings.migrateLegacyDefaultWorkspace(legacyHome, newDefault)
+        assertEquals(newDefault, migrated.workspaces.first { it.id == DEFAULT_WORKSPACE_ID }.path)
+        assertEquals("E:\\User\\AiWork", migrated.workspaces.first { it.id == "ws-1" }.path)
+        assertEquals("E:\\User\\AiWork", migrated.workspaceDir)
+
+        val activeDefault = AppSettings(
+            workspaces = listOf(WorkspaceConfig(id = DEFAULT_WORKSPACE_ID, name = DEFAULT_WORKSPACE_NAME, path = legacyHome)),
+            activeWorkspaceId = DEFAULT_WORKSPACE_ID,
+            workspaceDir = legacyHome,
+        ).migrateLegacyDefaultWorkspace(legacyHome, newDefault)
+        assertEquals(newDefault, activeDefault.workspaceDir)
+    }
+
+    @Test
     fun legacyConversationJsonDefaultsToDefaultWorkspace() {
         val json = Json { ignoreUnknownKeys = true }
         val legacy = """{"id":"c1","title":"旧会话","messages":[],"createdAt":1,"updatedAt":2,"model":"m"}"""

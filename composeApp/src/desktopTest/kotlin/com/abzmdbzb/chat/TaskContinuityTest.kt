@@ -101,14 +101,17 @@ class TaskContinuityTest {
     }
 
     private fun isolated(block: suspend (CoroutineScope, File) -> Unit) = runBlocking {
-        val home = Files.createTempDirectory("yunrun-continuity").toFile()
+        val root = Files.createTempDirectory("yunrun-continuity").toFile()
+        val userHome = File(root, "home").apply { mkdirs() }
+        val dataDir = File(root, "data").apply { mkdirs() }
+        val workspace = File(dataDir, "workspace").apply { mkdirs() }
         val priorData = System.getProperty("abzmdbzb.dataDir")
         val old = System.getProperty("user.home")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
-            System.setProperty("user.home", home.absolutePath)
-            System.setProperty("abzmdbzb.dataDir", java.io.File(home, ".abzmdbzb-chat").absolutePath)
+            System.setProperty("user.home", userHome.absolutePath)
+            System.setProperty("abzmdbzb.dataDir", dataDir.absolutePath)
             server.createContext("/") { ex ->
                 ex.use {
                     requests.add(it.requestBody.bufferedReader().readText())
@@ -127,14 +130,14 @@ class TaskContinuityTest {
                 )),
                 settings = cfg.settings.copy(agentAccessMode = AgentAccessMode.ASK),
             ))
-            block(scope, home)
+            block(scope, workspace)
         } finally {
             release.countDown()
             scope.cancel()
             server.stop(0)
             if (priorData == null) System.clearProperty("abzmdbzb.dataDir") else System.setProperty("abzmdbzb.dataDir", priorData)
             System.setProperty("user.home", old)
-            home.deleteRecursively()
+            root.deleteRecursively()
         }
     }
 
