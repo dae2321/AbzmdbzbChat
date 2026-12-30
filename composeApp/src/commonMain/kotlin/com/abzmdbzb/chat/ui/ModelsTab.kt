@@ -388,7 +388,12 @@ private fun DirectProviderCard(
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val keyOk = provider.protocol == ProtocolType.OLLAMA || provider.apiKey.isNotBlank()
-                StatusDot(if (keyOk) AppColors.Emerald else AppColors.Amber, size = 5.5.dp)
+                Icon(
+                    AppIcons.Model,
+                    null,
+                    Modifier.size(13.dp),
+                    tint = if (keyOk) AppColors.Emerald else AppColors.Amber,
+                )
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildString {

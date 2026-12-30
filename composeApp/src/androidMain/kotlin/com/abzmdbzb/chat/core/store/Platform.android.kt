@@ -3,6 +3,7 @@ package com.abzmdbzb.chat.core.store
 import androidx.compose.ui.text.font.FontFamily
 import com.abzmdbzb.chat.AndroidPlatform
 import java.io.File
+import java.io.FileOutputStream
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -32,6 +33,19 @@ actual fun currentDateTimeText(): String {
     return "${now.year}年${now.monthValue}月${now.dayOfMonth}日 $weekday ${now.hour}:$minute（${java.util.TimeZone.getDefault().id}）"
 }
 
+actual fun formatLocalDateTime(ms: Long): String {
+    val dt = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+    val hm = "${dt.hour.toString().padStart(2, '0')}:${dt.minute.toString().padStart(2, '0')}"
+    return "${dt.year}年${dt.monthValue}月${dt.dayOfMonth}日 $hm"
+}
+
+actual fun formatLocalMonthDayTime(ms: Long): String {
+    val dt = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+    val md = "${dt.monthValue.toString().padStart(2, '0')}/${dt.dayOfMonth.toString().padStart(2, '0')}"
+    val hm = "${dt.hour.toString().padStart(2, '0')}:${dt.minute.toString().padStart(2, '0')}"
+    return "$md $hm"
+}
+
 actual fun readTextFile(path: String): String? {
     val f = File(path)
     return if (f.exists()) f.readText(Charsets.UTF_8) else null
@@ -43,6 +57,16 @@ actual fun writeTextFile(path: String, content: String) {
     f.writeText(content, Charsets.UTF_8)
 }
 
+
+actual fun appendTextFile(path: String, content: String) {
+    val f = File(path)
+    f.parentFile?.mkdirs()
+    FileOutputStream(f, true).use { stream ->
+        stream.write(content.toByteArray(Charsets.UTF_8))
+        stream.flush()
+        stream.fd.sync()
+    }
+}
 actual fun withSnapshotLock(path: String, write: () -> Unit) {
     val lockFile = File(path)
     lockFile.parentFile?.mkdirs()

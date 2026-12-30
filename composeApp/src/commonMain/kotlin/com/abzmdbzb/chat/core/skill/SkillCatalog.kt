@@ -42,6 +42,16 @@ object SkillCatalog {
     fun discover(workspace: String, extraDir: String = "", includeGlobal: Boolean = true): List<SkillInfo> =
         discoverRoots(defaultRoots(workspace, extraDir, includeGlobal))
 
+    /** 模式隔离 Skill 根目录：只包含模式专属目录与用户为该模式配置的目录，不含全局/工作区公共目录。 */
+    fun modeRoots(modeId: String, extraDirs: List<String>): List<String> {
+        val roots = ArrayList<String>()
+        val safeId = modeId.trim().replace(Regex("""[^A-Za-z0-9._-]"""), "_").ifBlank { "mode" }
+        val base = platformDataDir().trim().trimEnd('/', '\\')
+        if (base.isNotEmpty()) roots.add("$base/modes/$safeId/skills")
+        extraDirs.map { expandHome(it.trim()).trimEnd('/', '\\') }.filter { it.isNotEmpty() }.forEach { roots.add(it) }
+        return roots.distinct()
+    }
+
     /** 扫描指定根目录列表：每个子目录含 SKILL.md 即视为一个技能；根目录自身含 SKILL.md 也支持。 */
     fun discoverRoots(roots: List<String>): List<SkillInfo> {
         val result = ArrayList<SkillInfo>()
@@ -65,10 +75,14 @@ object SkillCatalog {
         return result
     }
 
-    fun find(name: String, workspace: String, extraDir: String = ""): SkillInfo? {
+    fun find(name: String, workspace: String, extraDir: String = ""): SkillInfo? =
+        findInRoots(name, defaultRoots(workspace, extraDir, true))
+
+    /** 只在给定根目录中查找技能（模式会话使用，避免回退到公共 Skill）。 */
+    fun findInRoots(name: String, roots: List<String>): SkillInfo? {
         val key = name.trim()
         if (key.isEmpty()) return null
-        val all = discover(workspace, extraDir)
+        val all = discoverRoots(roots)
         return all.firstOrNull { it.name.equals(key, ignoreCase = true) }
             ?: all.firstOrNull { it.dir.substringAfterLast('/').substringAfterLast('\\').equals(key, ignoreCase = true) }
     }

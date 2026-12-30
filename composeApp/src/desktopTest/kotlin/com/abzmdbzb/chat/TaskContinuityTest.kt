@@ -452,7 +452,7 @@ class TaskContinuityTest {
     }
 
     @Test
-    fun approvalInvalidatedByNewGuidanceAndPermissionChanges() = isolated { scope, home ->
+    fun approvalSurvivesGuidanceAndInvalidatesOnPermissionChanges() = isolated { scope, home ->
         val original = reply
         reply = { if (it == 1 || it == 3) tool("call$it", "write_file", """{"path":"file.txt","content":"denied"}""") else original(it) }
         val controller = AppController(scope)
@@ -461,6 +461,11 @@ class TaskContinuityTest {
         assertEquals(TaskStage.APPROVAL, controller.activeConversation().currentRun()?.stage)
         val oldApproval = requireNotNull(controller.pendingApproval)
         assertEquals(SendResult.ACCEPTED, controller.sendGuidance("只做检查"))
+        // 引导不再自动拒绝待审批，也不立即提交给模型；等用户处理完审批、工具结束后才在下一模型请求前加载
+        assertEquals(oldApproval.id, controller.pendingApproval?.id)
+        assertTrue(controller.activeConversation().messages.single { it.guidance }.stepId.isBlank())
+        assertEquals(1, requests.size)
+        controller.resolveApproval(ApprovalDecision.REJECT, oldApproval.id)
         until { controller.generatingConversationId == null }
         val conv = controller.activeConversation()
         assertFalse(File(home, "file.txt").exists())
@@ -907,9 +912,10 @@ class TaskContinuityTest {
         val attached = PastedAttachment("image.png", "image/png", 2, kind = "image", imageBase64 = "eHg=")
         draft.attachments = listOf(attached)
         controller.newConversation()
-        assertTrue(controller.draftFor(controller.activeConversation().id).value.text.isEmpty())
-        controller.selectConversation(first)
+        // 未发送的新对话草稿再次点击新对话时继续编辑，输入框内容保留且不新增会话。
+        assertEquals(first, controller.activeConversation().id)
         assertEquals(input, controller.draftFor(first).value)
+        assertEquals(listOf(attached), controller.draftFor(first).attachments)
         controller.chooseModel("")
         assertEquals(SendResult.REJECTED, draft.submit(controller, "chat"))
         assertEquals(listOf(attached), draft.attachments)

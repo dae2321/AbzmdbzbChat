@@ -110,6 +110,37 @@ class SurgeSchedulerTest {
     }
 
     @Test
+    fun upstreamRpmLimitIsHardCapAcrossModelsAndWaitsForWindow() {
+        val s = SurgeScheduler(upstreamRpmLimit = { providerId, keyId ->
+            if (providerId == "p1" && keyId == "k1") 4 else null
+        })
+        val k = key("k1", threshold = 18)
+        val now = 1_000_000L
+        val models = listOf("m1", "m2", "m3", "m4")
+        for ((i, m) in models.withIndex()) {
+            assertEquals("k1", s.selectKey(m, listOf(k), now = now + i * 1_000L)?.keyId)
+            assertEquals(4, s.bucket(BucketKey("p1", "k1", m)).dynamicThreshold)
+        }
+        // 第 5 次跨模型请求必须被硬限速拦截，且给出最早释放配额前的等待时长
+        assertNull(s.selectKey("m5", listOf(k), now = now + 4_000L))
+        assertEquals(56_000L, s.rateLimitWaitMs("m5", listOf(k), now = now + 4_000L))
+        // 窗口滑过最早一次请求后恢复
+        assertNotNull(s.selectKey("m5", listOf(k), now = now + 60_001L))
+    }
+
+    @Test
+    fun upstreamBlockedKeyIsSkippedWithoutRateWait() {
+        val k = key("k1")
+        val now = 1_000_000L
+        val until = now + 30_000L
+        val s = SurgeScheduler(upstreamBlockedUntil = { _, keyId -> if (keyId == "k1") until else 0L })
+        assertFalse(s.hasUsableKey(model, listOf(k), now))
+        assertNull(s.selectKey(model, listOf(k), now = now))
+        assertEquals(0L, s.rateLimitWaitMs(model, listOf(k), now = now))
+        assertNotNull(s.selectKey(model, listOf(k), now = until))
+    }
+
+    @Test
     fun selectKey_skipsExcludedKeys() {
         val s = SurgeScheduler()
         val a = key("a")

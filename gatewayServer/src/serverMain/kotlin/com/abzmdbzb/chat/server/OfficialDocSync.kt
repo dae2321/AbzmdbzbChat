@@ -223,23 +223,33 @@ object OfficialDocParsers {
 
         var contextLen: Int? = null
         var vision: Boolean? = null
+        var visionDeclared = false
         for (r in rows) {
             val label = r.firstOrNull().orEmpty()
             if (label.contains("Context length", ignoreCase = true)) {
                 val num = Regex("([0-9][0-9,]{2,})").find(r.drop(1).joinToString(" "))
                 contextLen = num?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull() ?: contextLen
             }
-            if (label.equals("Input modalities", ignoreCase = true) || label.equals("Input", ignoreCase = true)) {
-                if (r.drop(1).isNotEmpty()) vision = r.drop(1).joinToString(" ").contains("image", ignoreCase = true)
+            val inputModalities = label.equals("Input modalities", ignoreCase = true)
+            if (inputModalities || (!visionDeclared && label.equals("Input", ignoreCase = true))) {
+                val raw = r.drop(1).joinToString(" ").trim()
+                if (raw.isNotEmpty() && !raw.startsWith("---")) {
+                    // 只取分号/括号前的模态列表，避免 “text only; for images use …” 把纯文本模型误判为支持视觉
+                    val value = raw.substringBefore(';').substringBefore('(').trim()
+                    vision = value.contains("image", ignoreCase = true)
+                    if (inputModalities) visionDeclared = true
+                }
             }
         }
 
-        val h2 = Regex("<h2[^>]*>[\\s\\S]{0,80}?Thinking[\\s\\S]{0,60}?</h2>", RegexOption.IGNORE_CASE).find(html)
+        val heading = Regex("<h([234])[^>]*>\\s*Thinking\\s*</h\\1>", RegexOption.IGNORE_CASE).find(html)
         var reasoning: RemoteModelReasoning? = null
-        if (h2 != null) {
-            val rest = html.substring(h2.range.last + 1)
-            val nextH2 = Regex("<h2[^>]*>", RegexOption.IGNORE_CASE).find(rest)
-            val frag = if (nextH2 != null) rest.substring(0, nextH2.range.first) else rest.take(20_000)
+        if (heading != null) {
+            val level = heading.groupValues[1].toInt()
+            val rest = html.substring(heading.range.last + 1)
+            val nextHeading = Regex("<h([1-6])[^>]*>", RegexOption.IGNORE_CASE).findAll(rest)
+                .firstOrNull { it.groupValues[1].toInt() <= level }
+            val frag = if (nextHeading != null) rest.substring(0, nextHeading.range.first) else rest.take(20_000)
             val plain = cleanHtml(frag.replace(Regex("</t[dh]\\s*>"), " | ").replace(Regex("</tr\\s*>"), "\n"))
             val thRows = Regex("<tr[^>]*>([\\s\\S]*?)</tr>").findAll(frag).map { m ->
                 Regex("<t[dh][^>]*>([\\s\\S]*?)</t[dh]>").findAll(m.groupValues[1])
@@ -252,11 +262,15 @@ object OfficialDocParsers {
                 val accepted = LinkedHashSet<String>()
                 val rejected = mutableSetOf<String>()
                 val tokenRegex = Regex("\\b(none|minimal|low|medium|high|xhigh|max)\\b")
+                val pureTierCell = Regex("^(?:none|minimal|low|medium|high|xhigh|max)(?:\\s*[,，/|]\\s*(?:none|minimal|low|medium|high|xhigh|max))*$", RegexOption.IGNORE_CASE)
                 for (r in thRows) {
                     val first = r.firstOrNull().orEmpty()
                     val outcome = r.drop(1).joinToString(" ")
                     if (first.equals("Value", true) || first.equals("reasoning_effort", true) || first.equals("Tier", true)) continue
-                    val toks = tokenRegex.findAll(first).map { it.value }.toList()
+                    // 横向档位表（每个 <th>/<td> 就是一个档位）与纵向“档位 | 结果”表都要识别
+                    val transposedTiers = r.all { pureTierCell.matches(it.trim()) }
+                    val toks = if (transposedTiers) r.flatMap { tokenRegex.findAll(it).map { m -> m.value }.toList() }
+                        else tokenRegex.findAll(first).map { it.value }.toList()
                     if (toks.isEmpty()) continue
                     val isRejected = outcome.contains("400") || outcome.contains("422") || outcome.contains("❌") ||
                         outcome.contains("rejected", ignoreCase = true)
@@ -268,6 +282,7 @@ object OfficialDocParsers {
                     Regex("Only ([^\\.]{1,140}?) are accepted").find(plain)?.groupValues?.get(1),
                     Regex("Every tier is accepted:\\s*([^\\.\\n]+)").find(plain)?.groupValues?.get(1),
                     Regex("reasoning_effort accepts\\s+([^\\.\\n]+)").find(plain)?.groupValues?.get(1),
+                    Regex("accepts all seven values:\\s*([^\\.\\n]+)").find(plain)?.groupValues?.get(1),
                 ).filterNotNull()
                 for (txt in proseLists) {
                     val toks = tokenRegex.findAll(txt).map { it.value }.toList()

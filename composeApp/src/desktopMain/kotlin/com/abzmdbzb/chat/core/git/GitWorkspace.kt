@@ -80,6 +80,21 @@ internal class GitWorkspace(private val directory: File, private val executable:
         }
     }
 
+    /** 相对 HEAD 的新增/删除行数（不含未跟踪二进制文件行）；无 HEAD 提交时退回暂存区差异。 */
+    fun numStat(root: File): Pair<Int, Int> {
+        val out = runCatching { run(root, "diff", "--numstat", "HEAD", allowDifference = true) }
+            .getOrElse { run(root, "diff", "--numstat", allowDifference = true) }
+        var added = 0
+        var removed = 0
+        for (line in out.text.lineSequence()) {
+            if (line.isBlank()) continue
+            val cols = line.split('\t')
+            added += cols.getOrNull(0)?.toIntOrNull() ?: 0
+            removed += cols.getOrNull(1)?.toIntOrNull() ?: 0
+        }
+        return added to removed
+    }
+
     fun status(): GitSnapshot {
         check(directory.isDirectory) { "工作区目录不存在，请先选择本地项目。" }
         val location = run(directory, "rev-parse", "--show-toplevel", "--absolute-git-dir").text.trimEnd('\n', '\r').lines()

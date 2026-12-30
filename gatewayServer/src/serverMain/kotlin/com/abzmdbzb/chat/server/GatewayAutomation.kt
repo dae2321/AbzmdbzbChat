@@ -217,7 +217,7 @@ class GatewayAutomation(private val controller: ServerController) {
                 current.copy(learnedCaps = emptyMap(), learnedAt = 0)
             else -> current.copy(tools = current.capability("tools", now), vision = current.capability("vision", now))
         }
-        val doc = docSpecs[modelId] ?: return base
+        val doc = docSpecs[modelId] ?: aliasOf?.let { docSpecs[it] } ?: return base
         if (source == "manual") return base
         val mergedReasoning = when {
             doc.reasoningSpec != null -> doc.reasoningSpec
@@ -259,9 +259,13 @@ class GatewayAutomation(private val controller: ServerController) {
             kotlinx.coroutines.coroutineScope {
                 providers.map { p ->
                     async(kotlinx.coroutines.Dispatchers.IO) {
-                        val ids = (p.models + synchronized(lock) {
-                            records.values.filter { it.providerId == p.id && it.active }.map { it.modelId }
-                        }).filter { LegacyBridge.isChatModel(it) }.distinct()
+                        val ids = synchronized(lock) {
+                            val aliasIds = records.values
+                                .filter { it.providerId == p.id && it.active && it.aliasOf != null }
+                                .map { it.modelId }.toSet()
+                            (p.models + records.values.filter { it.providerId == p.id && it.active }.map { it.modelId })
+                                .filter { LegacyBridge.isChatModel(it) && it !in aliasIds }.distinct()
+                        }
                         val res = runCatching { docSync.syncProvider(p, ids) }.getOrElse { emptyMap() }
                         allOut.putAll(res)
                         val unmatched = ids.filter { it !in res.keys }

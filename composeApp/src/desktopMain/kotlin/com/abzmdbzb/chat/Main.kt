@@ -2,6 +2,8 @@ package com.abzmdbzb.chat
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -25,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,16 +49,16 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.abzmdbzb.chat.core.app.SingleInstance
+import com.abzmdbzb.chat.core.plugin.DesktopHostService
 import com.abzmdbzb.chat.core.store.platformDataDir
-import com.abzmdbzb.chat.ui.AppIcons
+import com.abzmdbzb.chat.core.store.platformName
 import com.abzmdbzb.chat.ui.BrandLogo
 import com.abzmdbzb.chat.ui.GitPanel
 import com.abzmdbzb.chat.ui.LocalDesktopGit
 import com.abzmdbzb.chat.ui.LocalExplorer
 import com.abzmdbzb.chat.ui.ProjectFilesPanel
-import com.abzmdbzb.chat.ui.StatsFloatState
-import com.abzmdbzb.chat.ui.StatsFloatWindowContent
-import com.abzmdbzb.chat.ui.StudioIconButton
+import com.abzmdbzb.chat.ui.SessionInsightsContent
+import com.abzmdbzb.chat.ui.SessionInsightsState
 import com.abzmdbzb.chat.ui.theme.AppTheme
 import java.awt.Cursor
 import java.awt.Dimension
@@ -99,7 +102,6 @@ fun main() {
         val windowState = rememberWindowState(position = position, width = targetW, height = targetH)
         var isMaximized by remember { mutableStateOf(false) }
         var normalBounds by remember { mutableStateOf<Rectangle?>(null) }
-        var mainBounds by remember { mutableStateOf<Rectangle?>(null) }
         val initialDark = isSystemInDarkTheme()
         var darkTheme by remember { mutableStateOf(initialDark) }
 
@@ -107,14 +109,26 @@ fun main() {
             onCloseRequest = ::exitApplication,
             title = "YunRuan",
             undecorated = true,
-            transparent = false,
+            transparent = true,
             resizable = true,
             state = windowState,
         ) {
+            LaunchedEffect(controller, window) {
+                controller.attachDesktopHost(
+                    DesktopHostService(
+                        platform = platformName(),
+                        appVersion = APP_VERSION_NAME,
+                        windowTitle = { window.title },
+                        minimizeWindow = { window.isMinimized = true },
+                        restoreWindow = { window.isMinimized = false },
+                        activeWorkspaceDir = { controller.effectiveWorkspaceDir() },
+                    ),
+                )
+            }
             DisposableEffect(window) {
                 mainWindowRef.set(window)
+                window.background = java.awt.Color(0, 0, 0, 0)
                 window.iconImage = createBrandWindowIcon()
-                mainBounds = window.bounds
                 // AWT 的 minimumSize 使用桌面逻辑坐标；此处与 dp 一致，不能再乘系统缩放。
                 window.minimumSize = Dimension(
                     minW.value.roundToInt().coerceAtMost(screen.width),
@@ -126,11 +140,9 @@ fun main() {
                     override fun componentResized(e: ComponentEvent?) {
                         val osMaximized = (window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
                         isMaximized = osMaximized || window.bounds == screenWorkArea(window)
-                        mainBounds = window.bounds
                     }
 
                     override fun componentMoved(e: ComponentEvent?) {
-                        mainBounds = window.bounds
                     }
                 }
                 window.addComponentListener(listener)
@@ -159,7 +171,11 @@ fun main() {
 
             AppTheme(darkTheme = darkTheme, desktopClient = true) {
                 val colors = MaterialTheme.colorScheme
-                Box(Modifier.fillMaxSize().background(colors.background)) {
+                val windowShape = RoundedCornerShape(if (isMaximized) 0.dp else 12.dp)
+                Box(
+                    Modifier.fillMaxSize().clip(windowShape).background(colors.background)
+                        .then(if (!isMaximized) Modifier.border(1.dp, colors.outlineVariant.copy(alpha = 0.7f), windowShape) else Modifier),
+                ) {
                     Column(Modifier.fillMaxSize()) {
                         Row(
                             Modifier.fillMaxWidth().height(36.dp)
@@ -205,74 +221,29 @@ fun main() {
                     }
 
                     if (!isMaximized) {
-                        WindowResizeHandles(window, colors.outline.copy(alpha = 0.55f))
-                    } else {
-                        Box(Modifier.fillMaxSize().border(1.dp, colors.outlineVariant))
+                        WindowResizeHandles(window, Color.Transparent)
                     }
                 }
             }
         }
 
-        if (StatsFloatState.visible) {
-            val anchor = mainBounds
-            val floatPosition = remember {
-                val width = 340f
-                val x = if (anchor != null) anchor.x + anchor.width - width - 28f else screen.width - width - 28f
-                val y = if (anchor != null) anchor.y + 88f else 88f
-                WindowPosition.Absolute(x.coerceAtLeast(0f).dp, y.coerceAtLeast(0f).dp)
-            }
-            val floatState = rememberWindowState(position = floatPosition, width = 340.dp, height = 424.dp)
+        if (SessionInsightsState.open && SessionInsightsState.detached) {
+            val detachState = rememberWindowState(width = 720.dp, height = 880.dp)
             Window(
-                onCloseRequest = { StatsFloatState.visible = false },
-                title = "会话统计",
-                undecorated = true,
-                transparent = false,
-                resizable = false,
-                alwaysOnTop = StatsFloatState.pinned,
-                state = floatState,
+                onCloseRequest = { SessionInsightsState.close() },
+                title = "会话洞察",
+                resizable = true,
+                state = detachState,
             ) {
+                window.minimumSize = Dimension(520, 560)
                 AppTheme(darkTheme = darkTheme, desktopClient = true) {
-                    val colors = MaterialTheme.colorScheme
-                    Column(Modifier.fillMaxSize().background(colors.background)) {
-                        Row(
-                            Modifier.fillMaxWidth().height(38.dp)
-                                .pointerInput(window) {
-                                    detectDragGestures(
-                                        onDragStart = { dragOrigins.remove(window) },
-                                        onDragEnd = { dragOrigins.remove(window) },
-                                        onDragCancel = { dragOrigins.remove(window) },
-                                    ) { change, _ ->
-                                        change.consume()
-                                        val mouse = MouseInfo.getPointerInfo()?.location ?: return@detectDragGestures
-                                        window.location = dragWindowToCursor(window, mouse)
-                                    }
-                                }
-                                .padding(start = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            BrandLogo(size = 14.dp)
-                            Spacer(Modifier.width(7.dp))
-                            Text("会话统计", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant)
-                            Spacer(Modifier.weight(1f))
-                            StudioIconButton(
-                                AppIcons.Pin,
-                                if (StatsFloatState.pinned) "取消置顶" else "置顶",
-                                onClick = { StatsFloatState.pinned = !StatsFloatState.pinned },
-                                active = StatsFloatState.pinned,
-                                size = 28.dp,
-                            )
-                            ChromeWindowButton(kind = "min", colors.onSurfaceVariant, colors.surfaceContainerHigh, Color.White) {
-                                window.extendedState = Frame.ICONIFIED
-                            }
-                            ChromeWindowButton(kind = "close", colors.onSurfaceVariant, Color(0xFFE81123), Color.White) {
-                                StatsFloatState.visible = false
-                            }
-                        }
-                        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.8f)))
-                        Box(Modifier.fillMaxSize()) {
-                            StatsFloatWindowContent(controller)
-                        }
-                    }
+                    SessionInsightsContent(
+                        controller = controller,
+                        conversationId = SessionInsightsState.conversationId,
+                        inDetachedWindow = true,
+                        onAttach = { SessionInsightsState.attach() },
+                        onClose = { SessionInsightsState.close() },
+                    )
                 }
             }
         }

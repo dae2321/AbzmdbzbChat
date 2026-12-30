@@ -17,6 +17,9 @@ expect fun nowMillis(): Long
 expect fun readTextFile(path: String): String?
 
 expect fun writeTextFile(path: String, content: String)
-expect fun writeAtomicTextFile(path: String, content: String)
+
+
+/** 仅追加写文本文件（用于 Trajectory 事件流，不重写已有内容）。 */
+expect fun appendTextFile(path: String, content: String)expect fun writeAtomicTextFile(path: String, content: String)
 expect fun writeAtomicBytesFile(path: String, bytes: ByteArray)
 expect fun readBinaryFile(path: String): ByteArray?

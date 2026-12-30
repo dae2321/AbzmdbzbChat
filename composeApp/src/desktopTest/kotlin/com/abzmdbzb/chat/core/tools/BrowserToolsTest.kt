@@ -81,6 +81,13 @@ class BrowserToolsTest {
         val evalResult = call("browser_eval", """{"expression":"document.title"}""")
         assertTrue(evalResult.contains("Second Page"), evalResult)
 
+        val inspected = call("browser_inspect", """{"selector":"h1","includeScreenshot":false}""")
+        assertTrue(inspected.contains("\"tag\":\"h1\""), inspected)
+        assertTrue(inspected.contains("第二页"), inspected)
+        assertTrue(inspected.contains("\"rect\""), inspected)
+        assertTrue(inspected.contains("\"styles\""), inspected)
+        assertTrue(inspected.contains("\"consoleErrors\""), inspected)
+
         val shot = call("browser_screenshot")
         val path = shot.substringAfter("：", "").lineSequence().first().trim()
         val file = File(path)
@@ -95,6 +102,57 @@ class BrowserToolsTest {
         // browser_snapshot 应抛出未打开提示
         assertTrue(again.isFailure)
         assertTrue(again.exceptionOrNull()!!.message!!.contains("浏览器尚未打开"))
+    }
+
+    @Test
+    fun browserWaitsForAsyncDomQuietAndSupportsExplicitWait() {
+        if (findBrowserExecutable() == null) return
+        server.createContext("/slow") { ex ->
+            val html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Slow Page</title></head><body>" +
+                "<button id=\"loadBtn\" onclick=\"var n=0;document.getElementById('status').textContent='加载中';" +
+                "var iv=setInterval(function(){n++;document.getElementById('status').textContent='加载中 '+n;},200);" +
+                "setTimeout(function(){clearInterval(iv);document.getElementById('status').textContent='加载完成';" +
+                "document.getElementById('result').textContent='异步结果已就绪';},1200);\">加载数据</button>" +
+                "<div id=\"status\">空闲</div><div id=\"result\"></div><div id=\"spinner\">转圈中</div>" +
+                "</body></html>"
+            val bytes = html.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        val tools = DesktopTools.build { root.absolutePath }.associateBy { it.name }
+        fun call(name: String, args: String = "{}"): String =
+            tools.getValue(name).handler(Json.parseToJsonElement(args).jsonObject)
+
+        try {
+            val opened = call("browser_open", """{"url":"http://127.0.0.1:$port/slow"}""")
+            assertTrue(opened.contains("页面已加载稳定"), opened)
+
+            // 点击后 1.2s 才出现的异步文本应被点击后的页面静默等待覆盖到
+            val clicked = call("browser_click", """{"index":0}""")
+            assertTrue(clicked.contains("异步结果已就绪"), clicked)
+
+            // 显式 browser_wait：等文本出现、等元素消失、超时给出明确错误
+            call("browser_eval", """{"expression":"setTimeout(function(){document.getElementById('result').textContent='二次异步完成';},1000);setTimeout(function(){var s=document.getElementById('spinner');s.textContent='加载提示消失';s.style.display='none';},3200); 'ok'"}""")
+            val waited = call("browser_wait", """{"text":"二次异步完成","timeoutMs":8000}""")
+            assertTrue(waited.contains("等待条件满足") && waited.contains("二次异步完成"), waited)
+
+            val goneStart = System.currentTimeMillis()
+            val gone = call("browser_wait", """{"selector":"#spinner","gone":true,"timeoutMs":8000}""")
+            assertTrue(System.currentTimeMillis() - goneStart >= 500, gone)
+            assertTrue(gone.contains("已消失"), gone)
+
+            val timeout = runCatching { call("browser_wait", """{"text":"绝不可能出现的文本XYZ","timeoutMs":700}""") }
+            assertTrue(timeout.isFailure)
+            val msg = timeout.exceptionOrNull()!!.message.orEmpty()
+            assertTrue(msg.contains("等待超时") && msg.contains("未出现"), msg)
+
+            val missingArg = runCatching { call("browser_wait", "{}") }
+            assertTrue(missingArg.isFailure)
+        } finally {
+            call("browser_close")
+        }
     }
 
     @Test

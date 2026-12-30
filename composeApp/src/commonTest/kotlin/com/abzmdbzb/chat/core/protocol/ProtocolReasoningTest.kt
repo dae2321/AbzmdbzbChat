@@ -8,6 +8,7 @@ import com.abzmdbzb.chat.model.Role
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -96,5 +97,65 @@ class ProtocolReasoningTest {
             provider(ProtocolType.OLLAMA), key, "qwen", messages, reasoningEffort = "off",
         )
         assertEquals(false, Json.parseToJsonElement(ollama.body).jsonObject["think"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun openAiStreamingRequestsIncludeUsageWhileNonStreamAndOthersDoNot() {
+        val streamBody = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, "m", messages, stream = true).body,
+        ).jsonObject
+        assertEquals(true, streamBody["stream_options"]?.jsonObject?.get("include_usage")?.jsonPrimitive?.boolean)
+
+        val nonStreamBody = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.OPENAI), key, "m", messages, stream = false).body,
+        ).jsonObject
+        assertNull(nonStreamBody["stream_options"])
+
+        val anthBody = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(provider(ProtocolType.ANTHROPIC), key, "m", messages, stream = true).body,
+        ).jsonObject
+        assertNull(anthBody["stream_options"])
+    }
+
+    @Test
+    fun openAiUsageOnlyChunkParsesReasoningAndCacheTokens() {
+        val deltas = ProtocolTranslator.parseStreamLine(
+            ProtocolType.OPENAI,
+            """data: {"id":"x","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":60},"completion_tokens_details":{"reasoning_tokens":15}}}""",
+            StreamParseState(),
+        )
+        val u = deltas.single().usage!!
+        assertEquals(100, u.promptTokens)
+        assertEquals(60, u.cachedTokens)
+        assertEquals(15, u.reasoningTokens)
+    }
+
+    @Test
+    fun anthropicRequestMarksSystemAndLastTwoMessagesWithEphemeralCache() {
+        val history = listOf(
+            ChatMessage(role = Role.USER, content = "one"),
+            ChatMessage(role = Role.ASSISTANT, content = "two"),
+            ChatMessage(role = Role.USER, content = "three"),
+        )
+        val body = Json.parseToJsonElement(
+            ProtocolTranslator.buildChatRequest(
+                provider(ProtocolType.ANTHROPIC), key, "m", history,
+                systemPrompt = "sys", stream = true,
+            ).body,
+        ).jsonObject
+        assertEquals(
+            "ephemeral",
+            body["system"]?.jsonArray?.first()?.jsonObject?.get("cache_control")?.jsonObject?.get("type")?.jsonPrimitive?.content,
+        )
+        val messages = body["messages"]!!.jsonArray
+        assertTrue(messages[0].jsonObject["content"]?.jsonPrimitive?.content == "one")
+        assertEquals(
+            "ephemeral",
+            messages[1].jsonObject["content"]?.jsonArray?.last()?.jsonObject?.get("cache_control")?.jsonObject?.get("type")?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "ephemeral",
+            messages[2].jsonObject["content"]?.jsonArray?.last()?.jsonObject?.get("cache_control")?.jsonObject?.get("type")?.jsonPrimitive?.content,
+        )
     }
 }

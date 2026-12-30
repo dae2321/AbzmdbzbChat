@@ -25,6 +25,10 @@ data class UsageInfo(
     val totalTokens: Int = 0,
     /** 输入中命中上游缓存的 token 数（OpenAI prompt_tokens_details.cached_tokens / Anthropic cache_read_input_tokens 等）；上游未返回时为 0。 */
     val cachedTokens: Int = 0,
+    /** 推理 token 数（上游返回 reasoning_tokens / thoughtsTokenCount 时记录；上游未上报为 null，区别于 0）。 */
+    val reasoningTokens: Int? = null,
+    /** 写入缓存的 token 数（Anthropic cache_creation_input_tokens 等；上游未上报为 null）。 */
+    val cacheWriteTokens: Int? = null,
 )
 
 /** 用户随消息附加的图片或文件（图片以 PNG base64 保存在对话中，供视觉模型与历史回看）。 */

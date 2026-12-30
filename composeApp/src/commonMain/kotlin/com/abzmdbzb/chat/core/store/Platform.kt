@@ -6,6 +6,12 @@ expect fun defaultWorkspaceDir(): String
 /** 当前本地日期时间（含星期、时区），用于纯对话注入“当前时间”，避免模型靠命令查日期。 */
 expect fun currentDateTimeText(): String
 
+/** 本地时区的「yyyy年M月d日 HH:mm」，用于统计界面副标题等。 */
+expect fun formatLocalDateTime(ms: Long): String
+
+/** 本地时区的「MM/dd HH:mm」，用于消息时间列。 */
+expect fun formatLocalMonthDayTime(ms: Long): String
+
 expect fun withSnapshotLock(path: String, write: () -> Unit)
 
 expect fun fileExists(path: String): Boolean

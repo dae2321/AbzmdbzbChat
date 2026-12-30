@@ -137,9 +137,9 @@ fun TaskOverviewPanel(
             Text("摘要", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
                 color = if (review) colors.onSurfaceVariant else colors.primary,
                 modifier = Modifier.clickable { review = false }.padding(vertical = 6.dp))
-            if (files.isNotEmpty()) {
+            if (files.isNotEmpty() || review) {
                 Spacer(Modifier.width(20.dp))
-                Text("改动 " + files.size, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                Text("改动 ${files.size}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
                     color = if (review) colors.primary else colors.onSurfaceVariant,
                     modifier = Modifier.clickable { review = true }.padding(vertical = 6.dp))
             }
@@ -154,8 +154,19 @@ fun TaskOverviewPanel(
             Modifier.weight(1f).fillMaxWidth().verticalScroll(scrollState).touchDragScroll(scrollState)
                 .padding(horizontal = 18.dp, vertical = 14.dp),
         ) content@{
-            if (review && files.isNotEmpty()) {
-                FileReview(controller, conv, files)
+            if (review) {
+                if (files.isNotEmpty()) {
+                    FileReview(controller, conv, files)
+                } else {
+                    OverviewSection(title = "文件改动", trailing = "0 个文件") {
+                        OverviewEmptyText("当前任务还没有可审查的文件改动。")
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "这里只统计智能体通过文件工具产生的写入记录；命令或外部编辑产生的改动可在侧边栏「Git 改动」中查看。",
+                            fontSize = 11.5.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
                 return@content
             }
             OverviewSection(title = "当前任务", trailing = summary.statusLabel) {
@@ -507,48 +518,6 @@ fun TaskOverviewPanel(
 private fun taskArtifacts(current: Conversation): List<ConversationArtifact> {
     val inputs = current.messages.filter { it.fileChanges.isNotEmpty() || it.media.isNotEmpty() || it.toolName == "browser_screenshot" }
     return remember(inputs) { collectConversationArtifacts(current.copy(messages = inputs)) }
-}
-
-@Composable
-internal fun TaskProgressStrip(controller: AppController, onInspect: (Boolean) -> Unit) {
-    val conv = controller.activeConversation()
-    val run = conv.currentRun() ?: return
-    val colors = MaterialTheme.colorScheme
-    val stage = run.stage
-    val files = taskArtifacts(conv.copy(messages = conv.taskMessages())).filter { it.kind == ArtifactKind.FILE }
-    val changed = files.count { item -> item.changes.any { it.before != it.after } }
-    val label = when (stage) {
-        TaskStage.CHECK_PASSED -> AppColors.Emerald
-        TaskStage.CHECK_FAILED, TaskStage.COMMAND_FAILED, TaskStage.FAILED, TaskStage.REVIEW -> colors.error
-        else -> colors.onSurface
-    }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.Center) {
-        Row(Modifier.widthIn(max = 780.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val active = controller.generatingConversationId == conv.id
-            val status = when {
-                active && controller.stopping -> "正在停止"
-                active && stage in setOf(TaskStage.PREPARING, TaskStage.MODEL) -> controller.generationStatus.ifBlank { stage.label }
-                else -> stage.label
-            }
-            Text(status, color = label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            val detail = buildList {
-                if (run.steps > 0) add("第 " + run.steps + " 步")
-                if (changed > 0) add("$changed 个文件")
-                if (stage == TaskStage.EXECUTING) controller.activeTools.firstOrNull()?.let { add(it.toolName) }
-            }.joinToString(" · ")
-            Text(detail, fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(horizontal = 10.dp))
-            if (files.isNotEmpty()) {
-                TextButton(onClick = { onInspect(true) }) { Text("审阅改动", fontSize = 12.sp) }
-            }
-            TextButton(onClick = { onInspect(false) }) {
-                Text(if (stage == TaskStage.REVIEW) "核对操作" else "查看任务", fontSize = 12.sp)
-            }
-            if (stage.resumable && stage != TaskStage.REVIEW && controller.generatingConversationId == null) {
-                TextButton(onClick = { controller.continueTask() }) { Text("继续任务", fontSize = 12.sp) }
-            }
-        }
-    }
 }
 
 @Composable

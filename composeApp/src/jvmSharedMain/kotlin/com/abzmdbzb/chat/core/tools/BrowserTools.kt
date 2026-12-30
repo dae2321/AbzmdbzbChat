@@ -29,7 +29,7 @@ object BrowserTools {
     }
 
     fun defs(): List<ToolDef> = listOf(
-        openDef(), snapshotDef(), clickDef(), typeDef(), keyDef(), evalDef(), scrollDef(), screenshotDef(), closeDef(),
+        openDef(), snapshotDef(), clickDef(), typeDef(), keyDef(), waitDef(), evalDef(), scrollDef(), inspectDef(), screenshotDef(), closeDef(),
     )
 
     fun shutdown() {
@@ -92,7 +92,7 @@ object BrowserTools {
 
     private fun openDef() = ToolDef(
         name = "browser_open",
-        description = "用内置浏览器（Edge/Chrome）打开网页并返回页面快照：标题、地址、可交互元素编号与正文。默认无头运行；传 visible=true 会弹出可见浏览器窗口，方便用户看到操作过程。需要登录、点击、填表或查看动态页面时使用；打开后可继续调用 browser_snapshot / browser_click / browser_type / browser_key 等工具。",
+        description = "用内置浏览器（Edge/Chrome）打开网页，自动等待加载完成且 DOM 短暂静默后返回页面快照：标题、地址、可交互元素编号与正文。默认无头运行；传 visible=true 会弹出可见浏览器窗口，方便用户看到操作过程。需要登录、点击、填表或查看动态页面时使用；打开后可继续调用 browser_wait / browser_snapshot / browser_click / browser_type / browser_key 等工具。",
         parameters = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {
@@ -114,9 +114,11 @@ object BrowserTools {
             if (url.isEmpty()) throw IllegalArgumentException("缺少 url 参数")
             val visible = (args["visible"] as? JsonPrimitive)?.booleanOrNull
             withSession(requireExisting = false, visible = visible) { s ->
-                s.navigate(url)
+                val settle = s.navigate(url)
                 val mode = if (s.visible) "可见窗口模式" else "无头模式"
-                "浏览器已打开（$mode）。\n" + truncate(s.snapshot())
+                val stateText = if (settle.settled) "页面已加载稳定（耗时 ${settle.waitedMs} ms）"
+                    else "页面在 ${settle.waitedMs} ms 内仍有动态更新，若目标内容未显示请用 browser_wait 等待"
+                "浏览器已打开（$mode，$stateText）。\n" + truncate(s.snapshot())
             }
         },
     )
@@ -132,7 +134,7 @@ object BrowserTools {
 
     private fun clickDef() = ToolDef(
         name = "browser_click",
-        description = "点击当前页面中浏览器快照里编号为 index 的可交互元素（链接、按钮、输入框等），点击后自动返回最新页面快照。",
+        description = "点击当前页面中浏览器快照里编号为 index 的可交互元素（链接、按钮、输入框等）。点击后会自动等待页面跳转与 DOM 静默（最多 8 秒）再返回最新页面快照；若返回提示页面仍在更新，可再调用 browser_wait。",
         parameters = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {
@@ -206,8 +208,50 @@ object BrowserTools {
             val key = arg(args, "key")
             if (key.isEmpty()) throw IllegalArgumentException("缺少 key 参数")
             withSession(requireExisting = true) { s ->
-                s.pressKey(key)
-                "已按下按键：$key\n" + truncate(s.snapshot(5000))
+                val note = s.pressKey(key)
+                "已按下按键：$key（$note）\n" + truncate(s.snapshot(5000))
+            }
+        },
+    )
+
+    private fun waitDef() = ToolDef(
+        name = "browser_wait",
+        description = "等待当前页面中的条件满足后再返回：可等某段文本出现（或 gone=true 等它消失）、某快照编号元素出现且可见（或消失），也可等某个 CSS 选择器元素出现/消失。用于点击提交、表单回车、SPA 异步加载后内容还没渲染出来的场景；每 250ms 检查一次，超时上限 15000ms，满足后会自动返回最新页面快照。",
+        parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("text") {
+                    put("type", "string")
+                    put("description", "要等待出现的页面可见文本（忽略多余空白和大小写）；与 index / selector 三选一")
+                }
+                putJsonObject("index") {
+                    put("type", "integer")
+                    put("description", "要等待的快照元素编号（如 3 表示 [3] 元素）；页面尚未渲染该编号时请改用 text 或 selector")
+                }
+                putJsonObject("selector") {
+                    put("type", "string")
+                    put("description", "要等待的 CSS 选择器，例如 .result-list 或 #submit-btn；元素需可见（宽高大于 0 且非隐藏）")
+                }
+                putJsonObject("gone") {
+                    put("type", "boolean")
+                    put("description", "默认 false 表示等待出现；true 表示等待文本/元素消失（或加载提示转圈消失）")
+                }
+                putJsonObject("timeoutMs") {
+                    put("type", "integer")
+                    put("description", "最长等待毫秒数，默认 15000，范围 500–15000")
+                }
+            }
+        },
+        requiresApproval = false,
+        readOnly = true,
+        handler = { args ->
+            val text = (args["text"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+            val index = argInt(args, "index")
+            val selector = (args["selector"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+            val gone = argBool(args, "gone", false)
+            val timeoutMs = argInt(args, "timeoutMs")?.toLong() ?: 15_000L
+            withSession(requireExisting = true) { s ->
+                truncate(s.waitForCondition(text = text, index = index, selector = selector, gone = gone, timeoutMs = timeoutMs))
             }
         },
     )
@@ -256,6 +300,42 @@ object BrowserTools {
             val direction = arg(args, "direction").ifEmpty { "down" }
             val pages = (args["pages"] as? JsonPrimitive)?.content?.toDoubleOrNull()?.coerceIn(0.25, 20.0) ?: 1.0
             withSession(requireExisting = true) { s -> truncate(s.scroll(direction, pages)) }
+        },
+    )
+
+    private fun inspectDef() = ToolDef(
+        name = "browser_inspect",
+        description = "按 CSS 选择器或坐标点检查页面元素（对齐 OpenChamber Preview）：返回元素标签、文本、位置与尺寸、computed styles、HTML 片段、页面 JS 错误，并附带当前页面截图；用于 UI 布局与样式调试。",
+        parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("selector") {
+                    put("type", "string")
+                    put("description", "CSS 选择器；与 x/y 二选一，均留空时检查 body")
+                }
+                putJsonObject("x") {
+                    put("type", "number")
+                    put("description", "元素中心横坐标（与 y 同时使用，按 document.elementFromPoint 定位）")
+                }
+                putJsonObject("y") {
+                    put("type", "number")
+                    put("description", "元素中心纵坐标（与 x 同时使用）")
+                }
+                putJsonObject("includeScreenshot") {
+                    put("type", "boolean")
+                    put("description", "是否同时截取页面截图，默认 true")
+                }
+            }
+        },
+        requiresApproval = false,
+        readOnly = true,
+        images = { currentScreenshotBase64() },
+        handler = { args ->
+            val selector = arg(args, "selector")
+            val x = argInt(args, "x")
+            val y = argInt(args, "y")
+            val withShot = argBool(args, "includeScreenshot", true)
+            withSession(requireExisting = true) { s -> truncate(s.inspectElement(selector, x, y, withShot), MAX_OUTPUT) }
         },
     )
 

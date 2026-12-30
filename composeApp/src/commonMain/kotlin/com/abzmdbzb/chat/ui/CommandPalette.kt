@@ -1,15 +1,18 @@
 package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -78,6 +81,10 @@ internal fun CommandPalette(
     onSidebar: (() -> Unit)? = null,
     onOverview: (() -> Unit)? = null,
     onShortcuts: (() -> Unit)? = null,
+    onOpenSidePanel: ((DesktopSidePanel) -> Unit)? = null,
+    onOpenInsights: (() -> Unit)? = null,
+    onOpenTrajectory: (() -> Unit)? = null,
+    onSetGoal: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val conv = controller.activeConversation()
@@ -88,11 +95,18 @@ internal fun CommandPalette(
     val listState = rememberLazyListState()
 
     val stage = conv.currentRun()?.stage
-    val commands = remember(stage, controller.generatingConversationId, controller.ticker, controller.config, conv.id, conv.archived, conv.title, generating, controller.config.settings.alwaysAllowTools, conv.approvedTools) {
+    val commands = remember(stage, controller.generatingConversationId, controller.ticker, controller.config, conv.id, conv.archived, conv.title, generating, controller.config.settings.alwaysAllowTools, conv.approvedTools, onOpenSidePanel, onOpenInsights, onOpenTrajectory) {
         buildList {
             add(PaletteCommand("new", "新建对话", "在当前工作区创建空白会话", "Ctrl N", "会话") { controller.newConversation() })
             add(PaletteCommand("search", "搜索历史对话", "按语义匹配之前聊过的内容", "Ctrl F", "会话") { controller.searchOpen = true })
             add(PaletteCommand("rename", "重命名当前对话", conv.title, "", "会话") { onRename() })
+            if (onSetGoal != null) {
+                add(PaletteCommand("goal", if (conv.goal.isBlank()) "设置会话目标…" else "编辑会话目标",
+                    conv.goal.ifBlank { "每轮按真实工具证据判定达成，未达成自动续跑" }, "", "会话") { onSetGoal() })
+                if (conv.goal.isNotBlank()) {
+                    add(PaletteCommand("clear-goal", "清除会话目标", conv.goal, "", "会话") { controller.clearSessionGoal(conv.id) })
+                }
+            }
             add(PaletteCommand("archive", if (conv.archived) "取消归档当前对话" else "归档当前对话", conv.title, "", "会话") { controller.archiveConversation(conv.id, archived = !conv.archived) })
             if (generating) {
                 if (controller.generatingConversationId == conv.id) {
@@ -115,6 +129,25 @@ internal fun CommandPalette(
             }
             if (onSidebar != null) add(PaletteCommand("sidebar", "切换项目侧栏", "", "Ctrl B", "视图", onSidebar))
             if (onOverview != null) add(PaletteCommand("tasks", "任务进度与操作记录", "", "", "视图", onOverview))
+            if (onOpenSidePanel != null) {
+                // 收录全部 8 个侧栏面板（含被隐藏的项），兑现「隐藏后仍可通过命令面板打开」
+                for (panel in DesktopSidePanel.entries) {
+                    val p = panel
+                    add(PaletteCommand("side-${p.name}", "侧栏：${p.label}", "打开右侧「${p.label}」面板", "", "侧栏") {
+                        onOpenSidePanel(p)
+                    })
+                }
+            }
+            if (onOpenInsights != null) {
+                add(PaletteCommand("session-insights", "会话洞察与 Token 详情", "查看会话用量、缓存与原始消息统计", "", "工具") {
+                    onOpenInsights()
+                })
+            }
+            if (onOpenTrajectory != null) {
+                add(PaletteCommand("trajectory", "轨迹检索与回放", "仅追加事件流：全文检索思考、工具输出与上下文注入", "", "会话") {
+                    onOpenTrajectory()
+                })
+            }
             if (onShortcuts != null) add(PaletteCommand("shortcuts", "键盘快捷键", "", "Ctrl /", "视图", onShortcuts))
             if (onToggleGit != null) {
                 add(PaletteCommand("git", "Git 项目改动", "查看文件差异、暂存和本地提交", "Ctrl Shift G", "工具", onToggleGit))
@@ -135,15 +168,42 @@ internal fun CommandPalette(
             controller.workspaces().forEach { ws ->
                 add(PaletteCommand("ws-${ws.id}", "切换工作区：${ws.name}", ws.path, "", "工作区") { controller.selectWorkspace(ws.id) })
             }
-            controller.agents().forEach { agent ->
-                add(PaletteCommand("agent-${agent.id}", "切换智能体：${agent.name}", agent.description, "", "智能体") {
-                    controller.selectAgentForActiveConversation(agent.id)
+            val lockedMode = controller.modeForConversation(conv)
+            if (conv.modeId.isNotBlank()) {
+                add(PaletteCommand(
+                    "mode-locked",
+                    "当前会话模式：${lockedMode?.name ?: "模式不可用"}（已锁定）",
+                    "模式会话不能切换其它模式或退出，只能查看配置",
+                    "", "模式",
+                ) {
+                    controller.settingsModeId = lockedMode?.id ?: conv.modeId
+                    controller.settingsTab = "modes"
+                    controller.settingsOpen = true
                 })
+            } else {
+                if (conv.messages.isEmpty() && conv.currentRun() == null) {
+                    controller.modes().forEach { mode ->
+                        add(PaletteCommand(
+                            "mode-${mode.id}",
+                            "选择会话模式：${mode.name}",
+                            "选择后锁定，不能切换或退出 · ${mode.description}",
+                            "", "模式",
+                        ) {
+                            controller.selectConversationMode(mode.id)
+                        })
+                    }
+                }
+                controller.agents().forEach { agent ->
+                    add(PaletteCommand("agent-${agent.id}", "切换智能体：${agent.name}", agent.description, "", "智能体") {
+                        controller.selectAgentForActiveConversation(agent.id)
+                    })
+                }
             }
             listOf(
                 "connection" to "连接网关设置",
                 "models" to "模型服务设置",
                 "general" to "通用与外观设置",
+                "modes" to "模式设置",
                 "agents" to "智能体设置",
                 "instructions" to "指令设置",
                 "mcp" to "MCP 服务器设置",
@@ -170,13 +230,28 @@ internal fun CommandPalette(
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
     val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(160), label = "palAlpha")
+    val scale by animateFloatAsState(
+        if (shown) 1f else 0.965f,
+        spring(dampingRatio = 0.86f, stiffness = 540f),
+        label = "palScale",
+    )
+    val slide by animateFloatAsState(
+        if (shown) 0f else 10f,
+        spring(dampingRatio = 0.86f, stiffness = 540f),
+        label = "palSlide",
+    )
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         LaunchedEffect(Unit) { focusRequester.requestFocus() }
-        Box(Modifier.padding(24.dp)) {
+        BoxWithConstraints(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(
-                Modifier.widthIn(max = 670.dp).fillMaxWidth()
-                    .graphicsLayer { this.alpha = alpha }
+                Modifier.widthIn(max = 670.dp).fillMaxWidth().heightIn(max = maxHeight)
+                    .graphicsLayer {
+                        this.alpha = alpha
+                        scaleX = scale
+                        scaleY = scale
+                        translationY = slide.dp.toPx()
+                    }
                     .shadow(14.dp, RoundedCornerShape(12.dp), ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
                     .clip(RoundedCornerShape(12.dp))
                     .background(studioDialogSurface())

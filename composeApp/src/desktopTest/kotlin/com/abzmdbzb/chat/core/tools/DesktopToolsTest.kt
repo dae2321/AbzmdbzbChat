@@ -38,8 +38,8 @@ class DesktopToolsTest {
         assertEquals(
             setOf(
                 "list_dir", "read_file", "write_file", "replace_in_file", "run_command", "terminal_run", "web_search", "web_fetch", "load_skill",
-                "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_eval",
-                "browser_scroll", "browser_screenshot", "browser_close",
+                "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_wait", "browser_eval",
+                "browser_scroll", "browser_inspect", "browser_screenshot", "browser_close",
                 "computer_screenshot", "computer_windows", "computer_scroll", "computer_clipboard_get",
                 "computer_click", "computer_move", "computer_drag", "computer_type", "computer_key",
                 "computer_focus_window", "computer_open_app", "computer_clipboard_set",
@@ -60,6 +60,10 @@ class DesktopToolsTest {
         assertTrue(tools.getValue("browser_eval").requiresApproval)
         assertFalse(tools.getValue("browser_key").readOnly)
         assertFalse(tools.getValue("browser_eval").readOnly)
+        assertFalse(tools.getValue("browser_wait").requiresApproval)
+        assertTrue(tools.getValue("browser_wait").readOnly)
+        assertFalse(tools.getValue("browser_inspect").requiresApproval)
+        assertTrue(tools.getValue("browser_inspect").readOnly)
         // 电脑操控：截图 / 窗口列表 / 滚轮 / 读剪贴板为只读免审，鼠标键盘输入 / 切窗 / 打开应用 / 写剪贴板需确认且非只读
         assertFalse(tools.getValue("computer_screenshot").requiresApproval)
         assertTrue(tools.getValue("computer_screenshot").readOnly)

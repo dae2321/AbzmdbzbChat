@@ -28,4 +28,14 @@ class ToolRiskPolicyTest {
     fun writesOutsideWorkspaceRequireUserConfirmation() {
         assertTrue(ToolRiskPolicy.requiresUserConfirmation("write_file", args("path" to "C:/Windows/System32/a.txt"), "E:/work"))
     }
+
+    @Test
+    fun relativeTraversalAndNormalizedOutsidePathsRequireUserConfirmation() {
+        assertTrue(ToolRiskPolicy.requiresUserConfirmation("write_file", args("path" to "../outside.txt"), "E:/work"))
+        assertTrue(ToolRiskPolicy.requiresUserConfirmation("write_file", args("path" to "./../outside.txt"), "E:/work"))
+        assertTrue(ToolRiskPolicy.requiresUserConfirmation("replace_in_file", args("path" to "E:/work/../outside.txt"), "E:/work"))
+        assertTrue(ToolRiskPolicy.requiresUserConfirmation("delete_file", args("path" to "/etc/passwd"), "E:/work"))
+        assertFalse(ToolRiskPolicy.requiresUserConfirmation("write_file", args("path" to "./src/Main.kt"), "E:/work"))
+        assertFalse(ToolRiskPolicy.requiresUserConfirmation("write_file", args("path" to "src/../src/Main.kt"), "E:/work"))
+    }
 }

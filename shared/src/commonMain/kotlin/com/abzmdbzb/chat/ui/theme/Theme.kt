@@ -18,38 +18,44 @@ import com.abzmdbzb.chat.core.store.systemNamedFont
  * 彻底移除亮钴蓝（#4D6BFE）与冷蓝黑等模板化配色，
  * 强调色克制为雾钢蓝与釉陶，只在焦点、链接、关键操作与状态处出现。
  */
+/**
+ * 色彩系统对齐 OpenChamber 官方签名主题（openchamber-dark / openchamber-light）：
+ * 深色为暖墨黑 + 赤陶橙强调色，浅色为暖纸白 + 暖陶强调色，气泡与卡片使用同源暖棕/暖灰层级。
+ */
 object AppColors {
-    val Accent = Color(0xFF2F5175)
-    val AccentHover = Color(0xFF24405D)
-    val Terracotta = Color(0xFFC47D54)
-    val Sky = Color(0xFF6B8FAD)
-    val Emerald = Color(0xFF3E7D60)
-    val Amber = Color(0xFFB57C2B)
-    val Rose = Color(0xFFB8524A)
+    val Accent = Color(0xFFB35017)
+    val AccentHover = Color(0xFF9A4310)
+    val Terracotta = Color(0xFFDA7C47)
+    val Sky = Color(0xFF5D99A9)
+    val Emerald = Color(0xFF76AD4F)
+    val Amber = Color(0xFFC67F13)
+    val Rose = Color(0xFFDA5B4A)
 
-    // 深色：暖炭黑（Warm Obsidian）
-    val BgDark = Color(0xFF141311)
-    val RailDark = Color(0xFF11100E)
-    val SurfaceDark = Color(0xFF1B1916)
-    val SurfaceHighDark = Color(0xFF24211D)
-    val SurfaceTopDark = Color(0xFF2E2A24)
-    val OutlineDark = Color(0xFF35312A)
-    val OutlineSoftDark = Color(0xFF26231E)
-    val TextDark = Color(0xFFEDEAE3)
-    val TextDimDark = Color(0xFF9C968A)
-    val PrimaryContainerDark = Color(0xFF24313D)
+    // OpenChamber Dark：背景 #120f0e，深井/轨道 #0e0c0b，卡片 #1b1918，控件 #23201d
+    val BgDark = Color(0xFF120F0E)
+    val RailDark = Color(0xFF0E0C0B)
+    val SurfaceDark = Color(0xFF120F0E)
+    val SurfaceLowDark = Color(0xFF171616)
+    val SurfaceCardDark = Color(0xFF1B1918)
+    val SurfaceHighDark = Color(0xFF23201D)
+    val SurfaceTopDark = Color(0xFF2D2925)
+    val OutlineDark = Color(0xFF302E2B)
+    val OutlineSoftDark = Color(0xFF242323)
+    val TextDark = Color(0xFFEBE7DC)
+    val TextDimDark = Color(0xFF9A978D)
+    val PrimaryContainerDark = Color(0xFF2D1C12)
 
-    // 浅色：温润宣纸（Warm Paper）
-    val BgLight = Color(0xFFF6F4EF)
-    val RailLight = Color(0xFFEEEBE4)
-    val SurfaceLight = Color(0xFFFCFBF8)
-    val SurfaceLowLight = Color(0xFFF2EFE9)
-    val SurfaceHighLight = Color(0xFFE7E3DA)
-    val OutlineLight = Color(0xFFD0CBBF)
-    val OutlineSoftLight = Color(0xFFE3DFD6)
-    val TextLight = Color(0xFF1E1D1A)
-    val TextDimLight = Color(0xFF6B655B)
-    val PrimaryContainerLight = Color(0xFFE2EAF1)
+    // OpenChamber Light：背景 #fdfcfa，卡片 #f3f2f0，暖纸层级
+    val BgLight = Color(0xFFFDFCFA)
+    val RailLight = Color(0xFFF7F6F4)
+    val SurfaceLight = Color(0xFFFDFCFA)
+    val SurfaceLowLight = Color(0xFFFAF9F7)
+    val SurfaceHighLight = Color(0xFFF3F2F0)
+    val OutlineLight = Color(0xFFE5E1DE)
+    val OutlineSoftLight = Color(0xFFEDEAE6)
+    val TextLight = Color(0xFF262521)
+    val TextDimLight = Color(0xFF696960)
+    val PrimaryContainerLight = Color(0xFFF3E9E3)
 }
 
 internal val LocalDesktopClient = staticCompositionLocalOf { false }
@@ -68,34 +74,34 @@ fun resolveDarkTheme(themeMode: String, systemDark: Boolean = false): Boolean = 
 }
 
 private val DarkScheme = darkColorScheme(
-    primary = Color(0xFF90B0CC),
-    onPrimary = Color(0xFF10161C),
+    primary = Color(0xFFDA7C47),
+    onPrimary = Color(0xFF1B110B),
     primaryContainer = AppColors.PrimaryContainerDark,
-    onPrimaryContainer = Color(0xFFD7E4EF),
-    secondary = Color(0xFFB5AFA2),
-    onSecondary = Color(0xFF1A1916),
+    onPrimaryContainer = Color(0xFFF4C7AC),
+    secondary = Color(0xFFBBB5A8),
+    onSecondary = Color(0xFF171311),
     secondaryContainer = AppColors.SurfaceHighDark,
     onSecondaryContainer = AppColors.TextDark,
-    tertiary = AppColors.Terracotta,
+    tertiary = Color(0xFF76AD4F),
     background = AppColors.BgDark,
     onBackground = AppColors.TextDark,
     surface = AppColors.SurfaceDark,
     onSurface = AppColors.TextDark,
-    surfaceVariant = AppColors.SurfaceHighDark,
+    surfaceVariant = AppColors.SurfaceCardDark,
     onSurfaceVariant = AppColors.TextDimDark,
     surfaceDim = AppColors.RailDark,
     surfaceBright = AppColors.SurfaceTopDark,
     surfaceContainerLowest = AppColors.RailDark,
-    surfaceContainerLow = Color(0xFF181613),
-    surfaceContainer = AppColors.SurfaceDark,
+    surfaceContainerLow = AppColors.SurfaceLowDark,
+    surfaceContainer = AppColors.SurfaceCardDark,
     surfaceContainerHigh = AppColors.SurfaceHighDark,
     surfaceContainerHighest = AppColors.SurfaceTopDark,
     outline = AppColors.OutlineDark,
     outlineVariant = AppColors.OutlineSoftDark,
-    error = Color(0xFFD98A80),
-    onError = Color(0xFF2B100C),
-    errorContainer = Color(0xFF3A211C),
-    onErrorContainer = Color(0xFFF3C6BE),
+    error = Color(0xFFDA5B4A),
+    onError = Color(0xFF1B0B09),
+    errorContainer = Color(0xFF3A1B17),
+    onErrorContainer = Color(0xFFF6C6BF),
     scrim = Color(0xB3000000),
 )
 
@@ -103,12 +109,12 @@ private val LightScheme = lightColorScheme(
     primary = AppColors.Accent,
     onPrimary = Color.White,
     primaryContainer = AppColors.PrimaryContainerLight,
-    onPrimaryContainer = Color(0xFF1E364E),
+    onPrimaryContainer = Color(0xFF6E2F0D),
     secondary = AppColors.TextDimLight,
     onSecondary = Color.White,
     secondaryContainer = AppColors.SurfaceHighLight,
     onSecondaryContainer = AppColors.TextLight,
-    tertiary = Color(0xFF9A5A3C),
+    tertiary = Color(0xFF517734),
     background = AppColors.BgLight,
     onBackground = AppColors.TextLight,
     surface = AppColors.SurfaceLight,
@@ -117,53 +123,22 @@ private val LightScheme = lightColorScheme(
     onSurfaceVariant = AppColors.TextDimLight,
     surfaceDim = AppColors.RailLight,
     surfaceBright = Color.White,
-    surfaceContainerLowest = Color(0xFFEBE7DF),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = AppColors.SurfaceLowLight,
-    surfaceContainer = AppColors.SurfaceLight,
-    surfaceContainerHigh = AppColors.SurfaceHighLight,
-    surfaceContainerHighest = Color(0xFFDDD8CC),
+    surfaceContainer = AppColors.SurfaceHighLight,
+    surfaceContainerHigh = Color(0xFFECEAE7),
+    surfaceContainerHighest = Color(0xFFE5E1DE),
     outline = AppColors.OutlineLight,
     outlineVariant = AppColors.OutlineSoftLight,
-    error = AppColors.Rose,
+    error = Color(0xFFB7493F),
     onError = Color.White,
-    errorContainer = Color(0xFFF6DFDA),
-    onErrorContainer = Color(0xFF7A2B22),
-    scrim = Color(0x661B1916),
+    errorContainer = Color(0xFFFBEAE7),
+    onErrorContainer = Color(0xFF7D2921),
+    scrim = Color(0x66393234),
 )
 
-internal val DesktopDark = DarkScheme.copy(
-    primary = Color(0xFF69D9B5), onPrimary = Color(0xFF0B2D21),
-    primaryContainer = Color(0xFF183D33), onPrimaryContainer = Color(0xFFB8F3DE),
-    secondary = Color(0xFFBDCAC6), onSecondary = Color(0xFF14221F),
-    secondaryContainer = Color(0xFF283330), onSecondaryContainer = Color(0xFFE0EAE7),
-    tertiary = Color(0xFFF2BB78),
-    background = Color(0xFF18181A), onBackground = Color(0xFFECEFED),
-    surface = Color(0xFF18181A), onSurface = Color(0xFFECEFED),
-    surfaceVariant = Color(0xFF343537), onSurfaceVariant = Color(0xFFABABAE),
-    surfaceDim = Color(0xFF111314), surfaceBright = Color(0xFF343A39),
-    surfaceContainerLowest = Color(0xFF1D1D1F), surfaceContainerLow = Color(0xFF202022),
-    surfaceContainer = Color(0xFF2C2C2E), surfaceContainerHigh = Color(0xFF343537),
-    surfaceContainerHighest = Color(0xFF404043), outline = Color(0xFF454548),
-    outlineVariant = Color(0xFF303032), scrim = Color.Black,
-    error = Color(0xFFF39F92), onErrorContainer = Color(0xFFFFC6BC), errorContainer = Color(0xFF492A27)
-)
-
-internal val DesktopLight = LightScheme.copy(
-    primary = Color(0xFF087059), onPrimary = Color.White,
-    primaryContainer = Color(0xFFDDF3EC), onPrimaryContainer = Color(0xFF0A5040),
-    secondary = Color(0xFF475852), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFEDF2F0), onSecondaryContainer = Color(0xFF243D36),
-    tertiary = Color(0xFF985712),
-    background = Color.White, onBackground = Color(0xFF1C2422),
-    surface = Color.White, onSurface = Color(0xFF1C2422),
-    surfaceVariant = Color(0xFFEAF0EE), onSurfaceVariant = Color(0xFF606B68),
-    surfaceDim = Color(0xFFE4EBE8), surfaceBright = Color.White,
-    surfaceContainerLowest = Color(0xFFF5F7F6), surfaceContainerLow = Color(0xFFF6F8F7),
-    surfaceContainer = Color(0xFFEFF2F1), surfaceContainerHigh = Color(0xFFE7ECEA),
-    surfaceContainerHighest = Color(0xFFDAE4E1), outline = Color(0xFFC8D1CD),
-    outlineVariant = Color(0xFFE1E7E4), scrim = Color.Black,
-    error = Color(0xFFAD3929), onErrorContainer = Color(0xFF8D2F21), errorContainer = Color(0xFFFFDDD5)
-)
+internal val DesktopDark = DarkScheme
+internal val DesktopLight = LightScheme
 
 @Composable
 fun AppTheme(darkTheme: Boolean = isSystemInDarkTheme(), desktopClient: Boolean = false, content: @Composable () -> Unit) {

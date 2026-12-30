@@ -79,11 +79,16 @@ data class EmbeddingAttempt(
     val model: String = "",
     val statusCode: Int = 0,
     val error: String? = null,
+    /** 上游 429 时建议等待的秒数（来自 Retry-After 或报错文本）。 */
+    val retryAfterSeconds: Int? = null,
 )
 
 private val embeddingJson = Json { ignoreUnknownKeys = true }
 
 private const val MAX_QUOTA_SKIPS_PER_REQUEST = 120
+
+/** 单次请求最多保留的上游原始行数（避免超大响应占内存）。 */
+private const val MAX_RAW_RESPONSE_LINES = 400
 
 internal class UpstreamAttempts(
     val firstOutputTimeoutMs: Long,
@@ -222,6 +227,13 @@ class GatewayEngine(
 
     /** 上游请求成功回调（服务端用它复位该模型对应能力的拒绝计数与自学习结论）。 */
     var onAttemptSuccess: ((model: String, usedKinds: Set<String>) -> Unit)? = null
+
+    /**
+     * 原始上游响应落盘回调（服务端用它保留「上游到底返回了什么」，排查协议漂移用）。
+     *
+     * 只在请求失败时调用；参数是上游返回的原始行与本次请求标识。
+     */
+    var onRawResponse: ((requestId: String, model: String, lines: List<String>) -> Unit)? = null
 
     private suspend fun <T> locked(block: () -> T): T {
         val context = kotlin.coroutines.coroutineContext
@@ -459,12 +471,28 @@ class GatewayEngine(
                 )
             }
             if (!res.isSuccessful) {
-                EmbeddingAttempt(
-                    success = false,
-                    model = wireModel,
-                    statusCode = res.code,
-                    error = protocols.extractErrorMessage(res.code, res.body),
-                )
+                // 上游限流：按 Retry-After / 报错文本等待后重试。
+                // 嵌入类上游常有「每分钟 N 次」硬额度（如 AMD 每用户 4 次/分钟），
+                // 代码库索引会连打上百批，不等待必然中途失败。
+                if (res.code == 429) {
+                    val waitSeconds = retryAfterSeconds(res.headers, res.body) ?: 20
+                    val waitMs = (waitSeconds * 1000L).coerceIn(1_000L, 30_000L)
+                    delay(waitMs)
+                    res = transportFor(provider).execute(
+                        HttpRequest(url = url, method = "POST", headers = headers, body = requestBody(useDims, useInputType, useModality), readTimeoutMs = timeoutMs)
+                    )
+                }
+                if (!res.isSuccessful) {
+                    EmbeddingAttempt(
+                        success = false,
+                        model = wireModel,
+                        statusCode = res.code,
+                        error = protocols.extractErrorMessage(res.code, res.body),
+                        retryAfterSeconds = if (res.code == 429) retryAfterSeconds(res.headers, res.body) else null,
+                    )
+                } else {
+                    parse(res.body)
+                }
             } else {
                 parse(res.body)
             }
@@ -473,6 +501,15 @@ class GatewayEngine(
         } catch (t: Throwable) {
             EmbeddingAttempt(false, model = wireModel, error = t.message ?: "嵌入请求失败")
         }
+    }
+
+    /** 从 Retry-After 头或错误文本里解析建议等待秒数。 */
+    private fun retryAfterSeconds(headers: Map<String, String>, body: String): Int? {
+        headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+            ?.value?.trim()?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+        val match = Regex("retry in (\\d+) second", RegexOption.IGNORE_CASE).find(body)
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+            ?: Regex("请 (\\d+) 秒后重试").find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
     }
 
     /**
@@ -612,6 +649,8 @@ class GatewayEngine(
         var lastProvider = ""
         var lastKeyLabel = ""
         var success = false
+        /** 本次请求收到的上游原始行（最多保留前若干行），失败时交给 onRawResponse 落盘。 */
+        val rawLines = ArrayList<String>()
         val sys = systemPrompt.ifBlank { settings.systemPrompt }
 
         candidates@ while (attempts < maxAttempts) {
@@ -628,6 +667,12 @@ class GatewayEngine(
                 }
             }
             if (selected == null) {
+                val rateWaitMs = locked { scheduler.rateLimitWaitMs(model, refs, excludeKeys = tried, allKeys = allRefs) }
+                if (rateWaitMs > 0L) {
+                    lastError = "所有可用密钥已达到上游 RPM 上限，等待 ${(rateWaitMs + 999L) / 1000L}s 后重试"
+                    delay(rateWaitMs)
+                    continue
+                }
                 if (lastError == null) lastError = "暂无可调度的密钥（全部冷却 / 隔离 / 已被排除）"
                 break
             }
@@ -711,6 +756,7 @@ class GatewayEngine(
                         withFirstOutputDeadline(firstOutputTimeoutMs) { received ->
                             val req = HttpRequest(url = built.url, method = "POST", headers = built.headers, body = body)
                             val accept: suspend (String) -> Unit = { rawLine ->
+                                if (rawLines.size < MAX_RAW_RESPONSE_LINES) rawLines += rawLine
                                 val deltas = protocols.parseStreamLine(provider.protocol, rawLine, stream.state)
                                 capture?.observe(rawLine)
                                 if (provider.protocol == ProtocolType.ANTHROPIC) stop?.observeClaude(rawLine)
@@ -849,6 +895,22 @@ class GatewayEngine(
                     cd
                 }
                 runCatching { onAttemptFailure?.invoke(model, fail.message, fail.statusCode) }
+                // 每次上游失败都立即落盘原始响应：连接级失败时上游没有任何响应行，
+                // 此时记录错误与尝试情况，排查「上游到底返回了什么」才有据可查。
+                runCatching {
+                    val payload = if (rawLines.isEmpty()) {
+                        listOf(
+                            "# 无上游响应行（连接级失败）",
+                            "# error=${fail.message}",
+                            "# failureType=${fail.failureType}",
+                            "# statusCode=${fail.statusCode}",
+                            "# key=${selected.label}",
+                        )
+                    } else {
+                        rawLines.toList()
+                    }
+                    onRawResponse?.invoke(request?.requestId.orEmpty(), model, payload)
+                }
                 if (!stripHistoricalImages && (fail.failureType == "timeout" || fail.statusCode == 0 || fail.statusCode >= 500)) {
                     val failureProvider = config.providers.firstOrNull { it.id == selected.providerId }
                     val isNim = failureProvider != null &&
@@ -961,6 +1023,13 @@ class GatewayEngine(
         val message: String,
     )
 
+    private fun retryAfterFromBody(body: String): Int? {
+        val match = Regex("""retry(?:\s+(?:in|after))?\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)\b""", RegexOption.IGNORE_CASE)
+            .find(body.take(4096)) ?: return null
+        val seconds = match.groupValues[1].toDoubleOrNull() ?: return null
+        return kotlin.math.ceil(seconds).toInt().coerceAtLeast(1)
+    }
+
     private fun classifyError(t: Throwable): FailureInfo = when (t) {
         is HttpStatusException -> {
             val type = when {
@@ -977,7 +1046,8 @@ class GatewayEngine(
             FailureInfo(
                 statusCode = t.code,
                 failureType = type,
-                retryAfter = protocols.parseRetryAfter(t.headers),
+                retryAfter = protocols.parseRetryAfter(t.headers)
+                    ?: if (t.code == 429) retryAfterFromBody(t.responseBody) else null,
                 message = if (type == "insufficient_quota") "HTTP ${t.code}：上游密钥额度不足，已暂时避开该密钥"
                     else protocols.extractErrorMessage(t.code, t.responseBody),
             )

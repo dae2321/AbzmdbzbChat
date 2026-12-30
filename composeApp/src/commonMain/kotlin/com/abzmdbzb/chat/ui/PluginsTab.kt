@@ -50,6 +50,8 @@ private fun pluginTitle(id: String): String = when (id) {
     "ui.pages" -> "页面注册表"
     "ui.chat" -> "对话页面"
     "ui.admin.plugins" -> "设置与扩展页面"
+    "session.insights" -> "会话洞察"
+    "ui.desktop.host" -> "桌面能力服务"
     else -> id
 }
 

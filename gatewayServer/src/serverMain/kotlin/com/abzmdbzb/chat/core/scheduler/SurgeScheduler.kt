@@ -229,6 +229,10 @@ data class SchedulerOverview(
  */
 class SurgeScheduler(
     val tuning: SchedulerTuning = SchedulerTuning(),
+    /** 上游返回的逐 Key RPM 硬上限（如 AMD `/usage` 的 rpm_limit）；返回 null 表示沿用本地阈值。 */
+    private val upstreamRpmLimit: ((providerId: String, keyId: String) -> Int?)? = null,
+    /** 上游明确返回的 Key 不可用截止时间（如 AMD 每日额度用尽至重置时间）。 */
+    private val upstreamBlockedUntil: ((providerId: String, keyId: String) -> Long?)? = null,
 ) {
     private val buckets = LinkedHashMap<BucketKey, BucketData>()
     private val softBusy = HashSet<BucketKey>()
@@ -278,7 +282,7 @@ class SurgeScheduler(
         return keys.any { key ->
             if (key.modelType != "any" && key.modelType != requested && !(fallback && key.modelType == "chat")) return@any false
             val b = buckets[bucketKey(key, model)]
-            key.usableForModel(model, now) &&
+            key.usableForModel(model, now) && !isUpstreamBlocked(key, now) &&
                 (b == null || !b.isCooledDown(now) && !b.isIsolated(now) && !b.isHealing(now))
         }
     }
@@ -318,13 +322,67 @@ class SurgeScheduler(
     // 算法 3：自适应阈值调节器（每 30s，per-key switch_threshold 或默认 38）
     // ------------------------------------------------------------------
 
+    private fun upstreamLimit(key: KeyRef): Int? =
+        upstreamRpmLimit?.invoke(key.providerId, key.keyId)?.takeIf { it > 0 }
+
+    private fun isUpstreamBlocked(key: KeyRef, now: Long): Boolean =
+        (upstreamBlockedUntil?.invoke(key.providerId, key.keyId) ?: 0L) > now
+
+    fun effectiveThreshold(providerId: String, keyId: String, switchThreshold: Int): Int =
+        upstreamRpmLimit?.invoke(providerId, keyId)?.takeIf { it > 0 } ?: switchThreshold.takeIf { it > 0 } ?: 38
+
+    private fun thresholdFor(key: KeyRef): Int =
+        effectiveThreshold(key.providerId, key.keyId, key.switchThreshold)
+
+    /** 按 Key 维度统计最近 60 秒调用次数（跨模型共享上游 RPM 窗口）。 */
+    private fun keyRpm(key: KeyRef, now: Long): Int {
+        val times = keyRecentUsage[key.scope()] ?: return 0
+        return times.count { now - it < 60_000L }
+    }
+
     fun updateAdaptiveThresholds(keys: List<KeyRef>, now: Long = nowMillis()) {
         if (now - lastThresholdUpdate < 30_000L) return
         lastThresholdUpdate = now
-        val keyThr = keys.associate { it.scope() to (it.switchThreshold.takeIf { rpm -> rpm > 0 } ?: 38) }
+        val keyThr = keys.associate { it.scope() to thresholdFor(it) }
         for ((bk, b) in buckets) {
             b.dynamicThreshold = keyThr[bk.scope()] ?: continue
         }
+    }
+
+    /**
+     * 所有可用 Key 都因上游 RPM 硬上限暂时不可选时，返回最早释放出配额所需的等待毫秒数；
+     * 有待选 Key 或并非限速阻塞时返回 0。
+     */
+    fun rateLimitWaitMs(
+        model: String,
+        keys: List<KeyRef>,
+        excludeKeys: Set<BucketKey> = emptySet(),
+        allKeys: List<KeyRef> = keys,
+        now: Long = nowMillis(),
+    ): Long {
+        tick(allKeys, now)
+        val requestedType = detectModelType(model)
+        var upstreams = keys.filter { it.modelType == "any" || it.modelType == requestedType }
+        if (upstreams.isEmpty() && requestedType != "chat") upstreams = keys.filter { it.modelType == "chat" }
+        if (upstreams.isEmpty()) return 0L
+        val usable = upstreams.filter { key ->
+            val bk = bucketKey(key, model)
+            val b = bucket(bk)
+            bk !in excludeKeys && key.usableForModel(model, now) && !isUpstreamBlocked(key, now) &&
+                !b.isCooledDown(now) && !b.isIsolated(now) && !b.isHealing(now)
+        }
+        if (usable.isEmpty()) return 0L
+        if (usable.any { key -> upstreamLimit(key).let { limit -> limit == null || keyRpm(key, now) < limit } }) return 0L
+        var waitMs = Long.MAX_VALUE
+        for (key in usable) {
+            val limit = upstreamLimit(key) ?: continue
+            val times = keyRecentUsage[key.scope()]?.filter { now - it < 60_000L }?.sorted() ?: continue
+            if (times.size < limit) return 100L
+            val releaseAt = times[times.size - limit] + 60_000L
+            waitMs = minOf(waitMs, releaseAt - now)
+        }
+        if (waitMs == Long.MAX_VALUE) return 0L
+        return waitMs.coerceAtLeast(100L)
     }
 
     // ------------------------------------------------------------------
@@ -770,8 +828,10 @@ class SurgeScheduler(
         val eligible = upstreams.filter { key ->
             val bk = bucketKey(key, model)
             val b = bucket(bk)
-            b.dynamicThreshold = key.switchThreshold.takeIf { it > 0 } ?: 38
-            bk !in excludeKeys && key.usableForModel(model, now) &&
+            val limit = upstreamLimit(key)
+            b.dynamicThreshold = limit ?: key.switchThreshold.takeIf { it > 0 } ?: 38
+            bk !in excludeKeys && key.usableForModel(model, now) && !isUpstreamBlocked(key, now) &&
+                (limit == null || keyRpm(key, now) < limit) &&
                 !b.isCooledDown(now) && !b.isIsolated(now) && !b.isHealing(now)
         }
         if (eligible.isEmpty()) {

@@ -251,6 +251,7 @@ object ProtocolTranslator {
                     put("model", wireModel)
                     put("messages", arr)
                     put("stream", stream)
+                    if (stream) putJsonObject("stream_options") { put("include_usage", true) }
                     if (temperature != null) put("temperature", temperature)
                     if (maxTokens != null && maxTokens > 0) put("max_tokens", maxTokens)
                     if (effort.isNotEmpty()) put("reasoning_effort", effort)
@@ -367,13 +368,38 @@ object ProtocolTranslator {
                         i++
                     }
                 }
+                // 对齐 OpenCode 提示词缓存：system 与最近 2 条消息的最后一个内容块标 ephemeral
+                val cachedMessages = JsonArray(arr.mapIndexed { idx, el ->
+                    if (idx < arr.size - 2 || el !is JsonObject) return@mapIndexed el
+                    val blocks = when (val content = el["content"]) {
+                        is JsonArray -> content.toMutableList().also { list ->
+                            val last = list.lastOrNull() as? JsonObject ?: return@mapIndexed el
+                            list[list.lastIndex] = JsonObject(last.toMutableMap().apply {
+                                put("cache_control", buildJsonObject { put("type", "ephemeral") })
+                            })
+                        }
+                        is JsonPrimitive -> listOf(buildJsonObject {
+                            put("type", "text")
+                            put("text", content.content)
+                            putJsonObject("cache_control") { put("type", "ephemeral") }
+                        })
+                        else -> return@mapIndexed el
+                    }
+                    JsonObject(el.toMutableMap().apply { put("content", JsonArray(blocks)) })
+                })
                 val body = buildJsonObject {
                     put("model", wireModel)
                     val thinkingBudget = anthropicThinkingBudget(effort, reasoningDirective)
                     val baseMaxTokens = maxTokens?.takeIf { it > 0 } ?: 4096
                     put("max_tokens", if (thinkingBudget > 0) maxOf(baseMaxTokens, thinkingBudget + 1024) else baseMaxTokens)
-                    if (system.isNotBlank()) put("system", system)
-                    put("messages", arr)
+                    if (system.isNotBlank()) putJsonArray("system") {
+                        addJsonObject {
+                            put("type", "text")
+                            put("text", system)
+                            putJsonObject("cache_control") { put("type", "ephemeral") }
+                        }
+                    }
+                    put("messages", cachedMessages)
                     put("stream", stream)
                     if (temperature != null && thinkingBudget == 0) put("temperature", temperature)
                     if (thinkingBudget > 0) {
@@ -1110,5 +1136,13 @@ private fun JsonObject.toUsage(): UsageInfo {
         cacheRead,
         int("cachedContentTokenCount"),
     ).coerceIn(0, prompt.coerceAtLeast(0))
-    return UsageInfo(prompt, completion, total, cached)
+    val completionDetails = this["completion_tokens_details"] as? JsonObject
+    val outputDetails = this["output_tokens_details"] as? JsonObject
+    val reasoningTokens = completionDetails?.intOrNull("reasoning_tokens")
+        ?: outputDetails?.intOrNull("reasoning_tokens")
+        ?: this.intOrNull("thoughtsTokenCount")
+    val cacheWriteTokens = if (containsKey("cache_creation_input_tokens")) cacheWrite else null
+    return UsageInfo(prompt, completion, total, cached, reasoningTokens, cacheWriteTokens)
 }
+
+private fun JsonObject.intOrNull(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull

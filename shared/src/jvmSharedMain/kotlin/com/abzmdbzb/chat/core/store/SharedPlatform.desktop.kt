@@ -2,6 +2,7 @@ package com.abzmdbzb.chat.core.store
 
 import androidx.compose.ui.text.font.FontFamily
 import java.io.File
+import java.io.FileOutputStream
 
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
 actual fun systemNamedFont(name: String, fallback: FontFamily): FontFamily = FontFamily(name)
@@ -34,6 +35,16 @@ actual fun writeTextFile(path: String, content: String) {
     f.writeText(content, Charsets.UTF_8)
 }
 
+
+actual fun appendTextFile(path: String, content: String) {
+    val f = File(path)
+    f.parentFile?.mkdirs()
+    FileOutputStream(f, true).use { stream ->
+        stream.write(content.toByteArray(Charsets.UTF_8))
+        stream.flush()
+        stream.fd.sync()
+    }
+}
 actual fun writeAtomicTextFile(path: String, content: String) {
     val target = File(path).absoluteFile
     val dir = requireNotNull(target.parentFile)

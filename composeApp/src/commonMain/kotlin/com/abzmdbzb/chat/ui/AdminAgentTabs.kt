@@ -165,7 +165,7 @@ private fun McpServerCard(
     StudioPanel {
         Column(Modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(stateColor)
+                Icon(AppIcons.Plug, null, Modifier.size(14.dp), tint = stateColor)
                 Spacer(Modifier.width(8.dp))
                 Text(
                     server.name.ifBlank { server.id },
@@ -261,10 +261,11 @@ private fun McpServerCard(
 }
 
 @Composable
-private fun McpServerEditorDialog(
+internal fun McpServerEditorDialog(
     initial: McpServerConfig?,
     controller: AppController,
     onDismiss: () -> Unit,
+    saveLabel: String = "保存并连接",
     onSave: (McpServerConfig) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -344,7 +345,7 @@ private fun McpServerEditorDialog(
             Spacer(Modifier.weight(1f))
             StudioButton("取消", onClick = onDismiss, compact = true)
             StudioButton(
-                text = "保存并连接",
+                text = saveLabel,
                 primary = true,
                 compact = true,
                 onClick = {

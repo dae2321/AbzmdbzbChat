@@ -185,6 +185,21 @@ internal object GitPanel : DesktopGitView {
         )
     }.build()
 
+    override suspend fun summary(directory: String): WorkspaceGitSummary? = withContext(Dispatchers.IO) {
+        runCatching {
+            val ws = GitWorkspace(File(directory))
+            val snap = ws.status()
+            val (added, removed) = ws.numStat(snap.root)
+            WorkspaceGitSummary(
+                repoName = snap.root.name,
+                branch = snap.branchLabel,
+                changedFiles = snap.items.map { it.path }.distinct().size,
+                additions = added,
+                deletions = removed,
+            )
+        }.getOrNull()
+    }
+
     @Composable
     override fun Panel(directory: String, onClose: () -> Unit) {
         val scope = rememberCoroutineScope()

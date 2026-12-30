@@ -167,6 +167,72 @@ class OfficialDocAndProxyTest {
     }
 
     @Test
+    fun amdThinkingHeadingsAtAnyLevelAndTransposedTierTablesParse() {
+        val deepseek = """
+            <h3 id="thinking">Thinking</h3>
+            <p>Omitting <code>reasoning_effort</code> means no thinking. This endpoint accepts all seven values:</p>
+            <table><thead><tr><th>none</th><th>minimal</th><th>low</th><th>medium</th><th>high</th><th>xhigh</th><th>max</th></tr></thead>
+            <tbody><tr><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr></tbody></table>
+            <h3 id="messages">messages</h3><p>next section</p>
+        """.trimIndent()
+        val ds = OfficialDocParsers.parseAmd(deepseek, "u").reasoningSpec
+        assertNotNull(ds)
+        assertEquals("top_enum", ds!!.style)
+        assertEquals(listOf("none", "minimal", "low", "medium", "high", "xhigh", "max"), ds.tiers)
+        assertTrue(ds.canDisable)
+
+        val gemma = """
+            <h3 id="thinking">Thinking</h3>
+            <p>Thinking is off by default. To turn it on, send {"chat_template_kwargs": {"enable_thinking": true}}.</p>
+            <h3 id="image-input">Image input</h3>
+        """.trimIndent()
+        val gm = OfficialDocParsers.parseAmd(gemma, "u").reasoningSpec
+        assertNotNull(gm)
+        assertEquals("switch", gm!!.style)
+        assertEquals("chat_template_kwargs.enable_thinking", gm.switchField)
+
+        val mimo = """
+            <h3>Thinking</h3><p>Thinking is always on. reasoning_effort is accepted with any value, but in tests none of them changed the result.</p>
+            <h3>messages</h3>
+        """.trimIndent()
+        assertEquals("always", OfficialDocParsers.parseAmd(mimo, "u").reasoningSpec?.style)
+
+        val flashNext = """
+            <h3 id="thinking">Thinking</h3>
+            <p><code>reasoning_effort</code> accepts <code>none</code> <code>minimal</code> <code>low</code> <code>medium</code> <code>high</code> <code>xhigh</code> <code>max</code>.</p>
+            <p>To skip thinking, send reasoning_effort: "none".</p><h3>messages</h3>
+        """.trimIndent()
+        val fn = OfficialDocParsers.parseAmd(flashNext, "u").reasoningSpec
+        assertNotNull(fn)
+        assertEquals(7, fn!!.tiers.size)
+        assertTrue(fn.canDisable)
+
+        val direct = """
+            <h3 id="thinking">Thinking</h3>
+            <p>This model answers directly. It does not return separated thinking.</p><h3>messages</h3>
+        """.trimIndent()
+        val dr = OfficialDocParsers.parseAmd(direct, "u").reasoningSpec
+        assertNotNull(dr)
+        assertFalse(dr!!.supported)
+
+        val textOnly = """
+            <table>
+              <tr><td>Input modalities</td><td>text only</td></tr>
+              <tr><td>Input</td><td>text only; for images use other-model</td></tr>
+            </table>
+        """.trimIndent()
+        assertEquals(false, OfficialDocParsers.parseAmd(textOnly, "u").vision)
+
+        val textAndImage = """
+            <table>
+              <tr><td>Input modalities</td><td>text, image</td></tr>
+              <tr><td>Input</td><td>text only; legacy note</td></tr>
+            </table>
+        """.trimIndent()
+        assertEquals(true, OfficialDocParsers.parseAmd(textAndImage, "u").vision)
+    }
+
+    @Test
     fun agnesMdSpecsAndNonChatEndpointFilters(): Unit {
         val md = """
             | 项目 | 数值 |

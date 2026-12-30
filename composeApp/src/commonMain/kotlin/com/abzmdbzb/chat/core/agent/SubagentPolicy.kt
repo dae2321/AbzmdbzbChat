@@ -24,6 +24,8 @@ data class SubagentRunInfo(
     val model: String,
     val accessMode: AgentAccessMode,
     val background: Boolean,
+    /** 继承父会话锁定的模式 ID；空表示父会话是普通对话 */
+    val modeId: String = "",
     val status: SubagentRunStatus = SubagentRunStatus.RUNNING,
     val progress: String = "正在启动",
     val toolCount: Int = 0,
@@ -42,6 +44,8 @@ data class SubagentRunInput(
     val parentModel: String,
     val parentAccessMode: AgentAccessMode,
     val parentJob: kotlinx.coroutines.Job? = null,
+    /** 父会话锁定的模式 ID；子智能体必须继承，不能自行切换 */
+    val parentModeId: String = "",
 )
 
 /** 子智能体类型、权限上限与防嵌套规则（纯函数，便于单测）。 */

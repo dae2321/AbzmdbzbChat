@@ -52,7 +52,7 @@ class JvmEmbeddedBrowser : EmbeddedBrowser {
 
     @Synchronized
     override fun navigate(rawUrl: String): BrowserSnapshot = withSession { s ->
-        s.navigate(rawUrl)
+        s.navigate(rawUrl, budgetMs = 12_000, quietMaxMs = 3_000)
         snapshot(s)
     }
 

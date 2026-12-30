@@ -1,6 +1,7 @@
 package com.abzmdbzb.chat.core.agent
 
 import com.abzmdbzb.chat.core.agent.AgentLoopGuard.Action
+import com.abzmdbzb.chat.core.chat.ContextOverflowRecovery
 import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.engine.ChatRequestContext
@@ -11,11 +12,15 @@ import com.abzmdbzb.chat.core.model.GatewayConfig
 import com.abzmdbzb.chat.core.protocol.ChatDelta
 import com.abzmdbzb.chat.core.protocol.ToolSpec
 import com.abzmdbzb.chat.core.skill.SkillInfo
+import com.abzmdbzb.chat.core.store.TrajectoryDraft
+import com.abzmdbzb.chat.core.store.TrajectoryKind
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.ToolOutput
 import com.abzmdbzb.chat.core.tools.ToolRegistry
-import com.abzmdbzb.chat.core.tools.truncateToolOutput
+import com.abzmdbzb.chat.core.tools.AGENT_TOOL_OUTPUT_MAX_CHARS
+import com.abzmdbzb.chat.core.tools.AGENT_TOOL_OUTPUT_MAX_LINES
+import com.abzmdbzb.chat.core.tools.truncateToolOutputWithStore
 import com.abzmdbzb.chat.core.tools.runToolInterruptibly
 import com.abzmdbzb.chat.core.tools.validateToolArguments
 import com.abzmdbzb.chat.model.ToolReceipt
@@ -141,6 +146,7 @@ data class AgentRunResult(
     val toolRuns: Int = 0,
     val compacted: Boolean = false,
     val needsReview: Boolean = false,
+    val goalRounds: Int = 0,
 )
 
 /** Agent 运行时与界面/存储之间的回调：控制器负责把每一步助手消息与工具结果写入会话并刷新 UI。 */
@@ -188,6 +194,9 @@ interface AgentSession {
     /** 对话历史被自动压缩时通知界面 */
     suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {}
 
+    /** 即将调用模型生成早期上下文交接摘要时通知界面（可选展示进度）。 */
+    suspend fun onContextSummaryStarted() {}
+
     /** 取出用户在当前任务运行中注入的引导消息（下一步模型调用前合并进上下文）。 */
     suspend fun takeGuidanceMessages(): List<ChatMessage> = emptyList()
 }
@@ -207,7 +216,27 @@ class AgentRuntime(
     private val contextBudgetChars: Int = 0,
     /** 模型有效上下文 token 上限；<=0 表示未知，回退到默认字符预算。 */
     private val contextTokens: Int = 0,
+    /** 可选的 LLM 交接摘要器；为 null（如部分本地测试）时直接使用 ContextCompactor 本地规则压缩。 */
+    private val historySummarizer: HistorySummarizer? = null,
+    /** 可选轨迹记录器：仅追加记录模型看到的一切与框架注入，默认不落盘。 */
+    private val trajectory: (TrajectoryDraft) -> Unit = {},
 ) {
+    private fun record(
+        kind: TrajectoryKind,
+        source: String = "",
+        text: String = "",
+        runId: String = "",
+        stepId: String = "",
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cachedTokens: Int = 0,
+    ) {
+        runCatching {
+            trajectory(TrajectoryDraft(kind, source, text, runId, stepId, inputTokens = inputTokens,
+                outputTokens = outputTokens, cachedTokens = cachedTokens))
+        }
+    }
+
     private data class PreparedCall(
         val call: ToolCallItem,
         val argsObj: JsonObject,
@@ -236,13 +265,24 @@ class AgentRuntime(
         maxOutputTokens: Int? = null,
         referenceContext: String = "",
         onContextUsage: (ContextUsageSnapshot) -> Unit = {},
+        /** 会话目标（OpenChamber Session Goals）；未设置时不启用续跑。 */
+        goal: SessionGoal? = null,
+        goalEvaluator: GoalEvaluator? = null,
+        onGoalRound: (Int) -> Unit = {},
+        /** 非空表示模式会话：模式提示词替代全局提示词并跳过项目指令文件。 */
+        modePrompt: String? = null,
     ): AgentRunResult {
         val llmHistory = history.toMutableList()
         val advertised = tools.associateBy { it.name }
         val specs = tools.map { ToolSpec(it.name, it.description, it.parameters) }
-        val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps, referenceContext)
+        val systemPrompt = buildSystemPrompt(config, tools, skills, accessMode, maxSteps, referenceContext, modePrompt)
+        record(TrajectoryKind.SYSTEM_PROMPT, "harness", systemPrompt)
+        if (referenceContext.isNotBlank()) record(TrajectoryKind.CONTEXT_INJECTION, "harness", referenceContext)
+        history.lastOrNull { it.role == Role.USER && !it.guidance }?.let {
+            record(TrajectoryKind.USER, "user", it.content)
+        }
         val toolSchemaChars = specs.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
-        val promptBreakdown = AgentPrompt.breakdown(config, tools, skills, accessMode, maxSteps, referenceContext)
+        val promptBreakdown = AgentPrompt.breakdown(config, tools, skills, accessMode, maxSteps, referenceContext, modePrompt)
         val effectiveBudgetChars = if (contextBudgetChars > 0) {
             contextBudgetChars
         } else {
@@ -280,13 +320,18 @@ class AgentRuntime(
         var lastReasoning = ""
         var anyCompacted = false
         var emptyFinalRetries = 0
+        var goalRounds = 0
+        var overflowRetries = 0
 
         for (step in 1..maxSteps) {
             // 运行中引导：在下一步模型调用前把用户的补充/纠正指令追加到上下文，立即生效
             val guidance = session.takeGuidanceMessages()
-            if (guidance.isNotEmpty()) llmHistory.addAll(guidance)
+            if (guidance.isNotEmpty()) {
+                guidance.forEach { record(TrajectoryKind.GUIDANCE, "harness", it.content, goalId) }
+                llmHistory.addAll(guidance)
+            }
             // 发送前压缩历史，避免长任务撑爆上下文窗口（预算已扣除输出预留、系统提示词与工具定义占用）
-            val compacted = ContextCompactor.compact(llmHistory, effectiveBudgetChars)
+            val compacted = compactHistory(llmHistory, effectiveBudgetChars, config, model, session)
             if (compacted.afterChars > effectiveBudgetChars) {
                 return AgentRunResult(false, lastContent, lastReasoning, "目标、引导或附件超过可用上下文，请缩小范围后重试。", step - 1, toolRuns, anyCompacted)
             }
@@ -295,6 +340,11 @@ class AgentRuntime(
                 llmHistory.addAll(compacted.messages)
                 anyCompacted = true
                 session.onContextCompacted(compacted.removedMessages, compacted.beforeChars, compacted.afterChars)
+                record(
+                    TrajectoryKind.COMPACTION, "harness",
+                    "移除 ${compacted.removedMessages} 条消息，${compacted.beforeChars} → ${compacted.afterChars} 字符",
+                    goalId,
+                )
             }
 
             onContextUsage(
@@ -341,7 +391,37 @@ class AgentRuntime(
             if (result.success && result.model.isNotBlank()) preferredModel = result.model
             session.onStepResponse(assistantId, result.copy(requestId = result.requestId.ifBlank { request.requestId }))
             val usage = result.usage ?: updates.usage
+            record(TrajectoryKind.ASSISTANT, result.model.ifBlank { displayModel }, result.content, goalId, assistantId)
+            if (result.reasoning.isNotBlank()) {
+                record(TrajectoryKind.REASONING, result.model.ifBlank { displayModel }, result.reasoning, goalId, assistantId)
+            }
+            if (usage != null) {
+                record(
+                    TrajectoryKind.USAGE, result.model.ifBlank { displayModel },
+                    "输入 ${usage.promptTokens} / 输出 ${usage.completionTokens} / 缓存读取 ${usage.cachedTokens}",
+                    goalId, assistantId,
+                    inputTokens = usage.promptTokens, outputTokens = usage.completionTokens, cachedTokens = usage.cachedTokens,
+                )
+            }
             if (!result.success) {
+                // 上下文超限：按 Harness 的做法逐级降级后重发，而不是直接失败。
+                val overflow = ContextOverflowRecovery.isContextOverflow(result.error)
+                if (overflow && overflowRetries < MAX_OVERFLOW_RETRIES) {
+                    val degraded = degradeForOverflow(llmHistory)
+                    if (degraded != null) {
+                        overflowRetries++
+                        llmHistory.clear()
+                        llmHistory.addAll(degraded.messages)
+                        anyCompacted = true
+                        session.onContextCompacted(
+                            llmHistory.size - degraded.messages.size,
+                            ContextCompactor.estimateChars(degraded.messages),
+                            ContextCompactor.estimateChars(degraded.messages),
+                        )
+                        record(TrajectoryKind.COMPACTION, "harness", "上下文超限，${degraded.note}", goalId)
+                        continue
+                    }
+                }
                 session.onAssistantDone(
                     assistantId, result.content, result.reasoning, emptyList(),
                     result.finishReason, usage, result.error ?: "请求失败",
@@ -352,6 +432,12 @@ class AgentRuntime(
             lastContent = result.content
             lastReasoning = result.reasoning
             val prepared = result.toolCalls.map { prepareCall(it, advertised[it.name]) }
+            prepared.forEach { p ->
+                record(TrajectoryKind.TOOL_CALL, p.call.name, p.argsObj.toString(), goalId, assistantId)
+                if (p.call.name == "subagent") {
+                    record(TrajectoryKind.SUBAGENT, "subagent", p.argsObj.toString(), goalId, assistantId)
+                }
+            }
             val calls = prepared.map { it.call.copy(arguments = it.argsObj.toString()) }
             if (calls.any { it.id.isBlank() || it.name.isBlank() } || calls.distinctBy { it.id }.size != calls.size) {
                 val error = "工具调用 ID 或名称无效，已停止执行。"
@@ -376,6 +462,7 @@ class AgentRuntime(
                 // 模型刚准备给出最终答复时收到了运行中引导：继续下一轮，让模型结合引导补充或修正
                 val lateGuidance = session.takeGuidanceMessages()
                 if (lateGuidance.isNotEmpty()) {
+                    lateGuidance.forEach { record(TrajectoryKind.GUIDANCE, "harness", it.content, goalId) }
                     llmHistory.addAll(lateGuidance)
                     emptyFinalRetries = 0
                     continue
@@ -389,7 +476,21 @@ class AgentRuntime(
                 if (result.content.isBlank()) {
                     return AgentRunResult(false, result.content, result.reasoning, "模型没有返回有效答复", step, toolRuns, anyCompacted)
                 }
-                return AgentRunResult(true, result.content, result.reasoning, null, step, toolRuns, anyCompacted)
+                val activeGoal = goal?.takeIf { it.isActive }
+                if (activeGoal != null && goalEvaluator != null) {
+                    val verdict = runCatching { goalEvaluator.evaluate(activeGoal, llmHistory) }
+                        .getOrDefault(GoalVerdict.DONE)
+                    if (verdict == GoalVerdict.CONTINUE && goalRounds < activeGoal.maxRounds) {
+                        goalRounds++
+                        onGoalRound(goalRounds)
+                        val note = "会话目标尚未完成（第 $goalRounds/${activeGoal.maxRounds} 轮）：${activeGoal.description}。" +
+                            "请基于已核实的工具结果继续推进，不要重复已完成的步骤。"
+                        record(TrajectoryKind.GUIDANCE, "harness", note, goalId)
+                        llmHistory.add(ChatMessage(role = Role.USER, content = note, guidance = true))
+                        continue
+                    }
+                }
+                return AgentRunResult(true, result.content, result.reasoning, null, step, toolRuns, anyCompacted, goalRounds = goalRounds)
             }
 
             val signatures = prepared.map { p ->
@@ -428,7 +529,6 @@ class AgentRuntime(
                 continue
             }
 
-            val pendingGuidance = mutableListOf<ChatMessage>()
             for ((index, p) in prepared.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val decision = guardDecisions.getOrNull(index) ?: loopGuard.check(signatures[index])
@@ -453,16 +553,14 @@ class AgentRuntime(
                         ToolRunOutcome("当前为只读模式，工具 ${p.call.name} 不可用。", false, receipt = ToolReceipt(ToolStatus.REJECTED))
                     p.call.name == "update_plan" -> applyPlanTool(p.argsObj, session)
                     else -> {
-                        if (!tool.readOnly || tool.requiresApproval) pendingGuidance += session.takeGuidanceMessages()
-                        if (pendingGuidance.isEmpty() && accessMode != AgentAccessMode.AUTO && tool.requiresApproval) {
+                        // 引导不取消已声明的工具或待审批操作：本轮工具全部执行完后，在下一轮循环开头统一注入。
+                        if (accessMode != AgentAccessMode.AUTO && tool.requiresApproval) {
                             approval = session.requestApprovalDecision(tool, p.argsObj).name
-                            pendingGuidance += session.takeGuidanceMessages()
-                        } else if (!tool.readOnly && pendingGuidance.isEmpty()) {
+                        } else if (!tool.readOnly) {
                             approval = if (accessMode == AgentAccessMode.AUTO) "AUTO" else "PREAPPROVED"
                         }
                         currentCoroutineContext().ensureActive()
                         when {
-                            pendingGuidance.isNotEmpty() -> ToolRunOutcome("收到新引导，旧动作未执行，请结合最新要求重新判断。", false)
                             approval == ApprovalDecision.REJECT.name -> ToolRunOutcome(
                                 "用户拒绝执行工具 ${p.call.name}，请向用户说明。", false, receipt = ToolReceipt(ToolStatus.REJECTED),
                             )
@@ -480,7 +578,7 @@ class AgentRuntime(
                     }
                 }
                 if (decision.action == Action.ALLOW) {
-                    if (!outcome.ok && pendingGuidance.isEmpty()) {
+                    if (!outcome.ok) {
                         loopGuard.onFailure(signatures[index], outcome.text)
                     } else if (outcome.ok && tool != null && !tool.readOnly && p.call.name != "update_plan") {
                         if (p.call.name in setOf("run_command", "terminal_run")) {
@@ -503,11 +601,50 @@ class AgentRuntime(
                     return AgentRunResult(false, lastContent, lastReasoning, reason, step, toolRuns, anyCompacted, needsReview = true)
                 }
             }
-            llmHistory += pendingGuidance
         }
 
         val err = "已达到最大工具调用轮数（$maxSteps 轮），已停止。"
         return AgentRunResult(false, lastContent, lastReasoning, err, maxSteps, toolRuns, anyCompacted)
+    }
+
+    /**
+     * 上下文超限时的降级：先裁剪过长工具结果，再省略最旧消息。
+     *
+     * 顺序与 Harness `region.ts` 一致：工具结果裁剪是无损于「已完成步骤」的，
+     * 比直接丢历史更划算；两者都无空间时才放弃。
+     */
+    private fun degradeForOverflow(messages: List<ChatMessage>): ContextOverflowRecovery.Degradation? =
+        ContextOverflowRecovery.pruneToolResults(messages)
+            ?: ContextOverflowRecovery.omitOldest(messages)
+
+    private suspend fun compactHistory(
+        messages: List<ChatMessage>,
+        budgetChars: Int,
+        config: GatewayConfig,
+        model: String,
+        session: AgentSession,
+    ): ContextCompactor.Result {
+        // 发送前先按本次预算裁剪工具结果（Harness ToolResultPruner 思路）：
+        // 写入时的硬截断只保证单条上限，这里保证整段历史落进预算。
+        val pruned = ContextOverflowRecovery.pruneToolResultsToBudget(messages, budgetChars)
+        val base = pruned?.messages ?: messages
+        val local = ContextCompactor.compact(base, budgetChars)
+        val summarizer = historySummarizer ?: return local
+        if (!local.compacted) return local
+        val plan = ContextCompactor.planHandoff(messages, budgetChars) ?: return local
+        session.onContextSummaryStarted()
+        val llmSummary = try {
+            kotlinx.coroutines.withTimeoutOrNull(75_000L) {
+                summarizer.summarize(config, model, plan.toSummarize, plan.previousSummary)
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        if (llmSummary.isNullOrBlank()) return local
+        val merged = ContextCompactor.compactWithHandoff(messages, budgetChars, plan, llmSummary)
+        return if (merged.afterChars <= budgetChars) merged else local
     }
 
     private fun prepareCall(call: ToolCallItem, advertised: ToolDef?): PreparedCall {
@@ -537,7 +674,7 @@ class AgentRuntime(
         val executedOutput = runToolInterruptibly { registry.executeOutput(tool, p.argsObj) }
         return executedOutput.fold(
             onSuccess = { out: ToolOutput ->
-                val text = truncateToolOutput(out.text, MAX_TOOL_RESULT)
+                val text = truncateToolOutputWithStore(out.text, MAX_TOOL_RESULT, MAX_TOOL_RESULT_LINES)
                 val receipt = out.receipt.copy(truncated = out.receipt.truncated || text != out.text)
                 ToolRunOutcome(text, receipt.ok, out.imagesBase64, out.fileChanges, receipt, out.media)
             },
@@ -591,6 +728,10 @@ class AgentRuntime(
         elapsedMs: Long,
     ) {
         val argsJson = p.argsObj.toString()
+        record(
+            TrajectoryKind.TOOL_RESULT, p.call.name,
+            "${if (outcome.ok) "成功" else "失败"}：${outcome.text}", "", p.call.id,
+        )
         val receipt = outcome.receipt.copy(readOnly = p.tool?.readOnly == true)
         val emitted = session.onToolResult(p.call, argsJson, outcome.text, receipt.ok, elapsedMs, outcome.fileChanges, receipt, outcome.media)
         llmHistory.add(
@@ -632,7 +773,10 @@ class AgentRuntime(
         const val CONTEXT_BUDGET_CHARS = 120_000
         /** 展示平滑窗口（毫秒）：突发分片在该窗口内分多帧匀速揭示。 */
         const val PACING_WINDOW_MS = 120L
-        private const val MAX_TOOL_RESULT = 16_000
+        private const val MAX_TOOL_RESULT = AGENT_TOOL_OUTPUT_MAX_CHARS
+        private const val MAX_TOOL_RESULT_LINES = AGENT_TOOL_OUTPUT_MAX_LINES
+        /** 上下文超限时的最大降级重试次数，避免无限重发。 */
+        private const val MAX_OVERFLOW_RETRIES = 2
 
         fun buildSystemPrompt(
             config: GatewayConfig,
@@ -641,6 +785,7 @@ class AgentRuntime(
             accessMode: AgentAccessMode = AgentAccessMode.ASK,
             maxSteps: Int = MAX_STEPS,
             referenceContext: String = "",
-        ): String = AgentPrompt.build(config, tools, skills, accessMode, maxSteps, referenceContext)
+            modePrompt: String? = null,
+        ): String = AgentPrompt.build(config, tools, skills, accessMode, maxSteps, referenceContext, modePrompt)
     }
 }

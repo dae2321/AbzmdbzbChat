@@ -60,7 +60,7 @@ object ContextWindow {
 
     fun estimateTokens(messages: List<ChatMessage>): Int = MessageTokens.estimateTokens(messages)
 
-    fun estimateTextTokens(chars: Int): Int = MessageTokens.estimateTextTokens(chars)
+    fun estimateTextTokens(chars: Int): Int = TokenBudget.textTokens(chars)
 
     /**
      * 首次裁剪历史时的输入 token 预算：从模型上下文里预留最大输出和基础开销。
@@ -82,15 +82,14 @@ object ContextWindow {
         maxOutputTokens: Int?,
         systemPromptChars: Int,
         toolSpecChars: Int,
-    ): Int? {
-        if (contextTokens <= 0) return null
-        val outputReserve = maxOutputTokens?.takeIf { it > 0 }?.coerceAtMost(contextTokens / 2) ?: 0
-        val promptTokens = estimateTextTokens(systemPromptChars) + estimateTextTokens(toolSpecChars) + SAFETY_TOKENS
-        val inputTokens = contextTokens - outputReserve - promptTokens
-        return (inputTokens.toLong() * CHARS_PER_TOKEN).coerceIn(0L, 12_000_000L).toInt()
-    }
+    ): Int? = ContextBudget.plan(
+        contextTokens = contextTokens,
+        maxOutputTokens = maxOutputTokens,
+        systemPromptChars = systemPromptChars,
+        toolSchemaChars = toolSpecChars,
+    )?.messageChars?.coerceAtMost(12_000_000)
 
-    const val CHARS_PER_TOKEN = MessageTokens.CHARS_PER_TOKEN
+    const val CHARS_PER_TOKEN = TokenBudget.CHARS_PER_TOKEN
     private const val SAFETY_TOKENS = 1_024
 
     /**

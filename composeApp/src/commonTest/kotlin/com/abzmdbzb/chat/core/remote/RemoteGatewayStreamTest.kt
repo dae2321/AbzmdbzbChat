@@ -189,7 +189,7 @@ class RemoteGatewayStreamTest {
     fun builtInGatewayUsesAnIdleTimeoutAndOnlyResumesTheOriginalStream() = runTest {
         val result = replay(listOf("", "", "TIMEOUT"), listOf(first, last), serviceDefaults = true)
         assertTrue(result.success, result.error)
-        assertEquals(20_000L, sent.first().readTimeoutMs)
+        assertEquals(90_000L, sent.first().readTimeoutMs)
         assertEquals(10_000L, sent.last().readTimeoutMs)
         assertEquals(1, sent.count { it.url.endsWith("/api/chat") })
         assertTrue(sent.last().url.endsWith("/api/chat/replay"))
@@ -208,6 +208,23 @@ class RemoteGatewayStreamTest {
         assertTrue(sent.last().url.endsWith("/api/chat/replay"))
         assertFalse(sent.last().body!!.contains("messages"))
         assertEquals(listOf("A"), seen)
+    }
+
+    @Test
+    fun replay410BeforeFirstEventRetriesOriginalPostOnce() = runTest {
+        seen.clear()
+        val t = ScriptedReplayTransport { index, isReplay ->
+            when {
+                !isReplay && index == 0 -> listOf("TIMEOUT")
+                isReplay && index == 1 -> listOf("HTTP410")
+                !isReplay && index == 2 -> listOf(first, last)
+                else -> error("unexpected request #$index replay=$isReplay")
+            }
+        }
+        val r = chatWithScript(t)
+        assertTrue(r.success, r.error)
+        assertEquals("A", r.content)
+        assertEquals(3, t.calls, "首包前 410 应重发原请求，而不是直接报缓存失效")
     }
 
     @Test
@@ -243,6 +260,7 @@ class RemoteGatewayStreamTest {
                 when (it) {
                     "HTTP410" -> throw com.abzmdbzb.chat.core.net.HttpStatusException(410, "replay_unavailable")
                     "RESET" -> throw java.io.IOException("stream was reset: INTERNAL_ERROR")
+                    "TIMEOUT" -> throw java.io.IOException("timeout")
                     else -> emit(it.replace("REQUEST", requestId))
                 }
             }

@@ -96,6 +96,7 @@ private val settingsNavEntries = listOf(
     SettingsNavEntry("models", "模型服务", "模型与连接", AppIcons.Model),
     SettingsNavEntry("media", "媒体生成", "模型与连接", AppIcons.Image),
     SettingsNavEntry("general", "通用与外观", "偏好", AppIcons.Tune),
+    SettingsNavEntry("modes", "模式", "偏好", AppIcons.Lock),
     SettingsNavEntry("agents", "智能体", "偏好", AppIcons.Chat),
     SettingsNavEntry("instructions", "指令", "偏好", AppIcons.Edit),
     SettingsNavEntry("mcp", "MCP 服务器", "扩展", AppIcons.Plug),
@@ -171,6 +172,7 @@ fun SettingsScreen(controller: AppController) {
                 "models" -> "第三方 服务商 API Key 直连 上下文 长度 能力 工具 图片 思考 内置"
                 "media" -> "图片 视频 生图 生视频 媒体 生成 默认模型 比例 画质 清晰度 时长"
                 "general" -> "主题 深色 浅色 外观 工作区 模型参数 推理 温度 上限 记忆 搜索 系统提示词 工具 权限"
+                "modes" -> "模式 逆向 网站开发 微信小程序 WordPress Wix 锁定 MCP Skill 提示词"
                 "agents" -> "Agent 模板"
                 "instructions" -> "AGENTS.md CLAUDE.md 项目规则"
                 "mcp" -> "协议 外部工具"
@@ -251,9 +253,14 @@ fun SettingsScreen(controller: AppController) {
                         .padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         val checking = controller.gatewayRefreshing
                         val connected = controller.gatewayState == GatewayConnectionState.ONLINE
-                        StatusDot(if (checking) colors.tertiary else if (connected) colors.primary else colors.error, size = 6.dp)
+                        Icon(
+                            AppIcons.Wifi,
+                            null,
+                            Modifier.size(13.dp),
+                            tint = if (checking) colors.tertiary else if (connected) colors.primary else colors.error,
+                        )
                         Text(when { checking -> "连接中"; connected -> "网关在线"; else -> "网关离线" },
-                            Modifier.padding(start = 8.dp), color = colors.onSurfaceVariant, fontSize = 12.sp)
+                            Modifier.padding(start = 6.dp), color = colors.onSurfaceVariant, fontSize = 12.sp)
                     }
                 }
                 StudioDivider()
@@ -346,6 +353,7 @@ fun SettingsTabContent(controller: AppController, active: String) {
         "models" -> ModelsTab(controller)
         "media" -> MediaSettingsTab(controller)
         "general" -> GeneralSettingsTab(controller)
+        "modes" -> ModesTab(controller)
         "agents" -> AgentsTab(controller)
         "instructions" -> InstructionsTab(controller)
         "mcp" -> McpTab(controller)
@@ -406,8 +414,13 @@ private fun ConnectionTab(controller: AppController) {
                     Text(label, fontSize = 12.sp, color = colors.onSurfaceVariant)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (index == 0) {
-                            StatusDot(if (health?.ready == false || health?.modelStatus == "degraded") colors.tertiary else statusColor)
-                            Spacer(Modifier.width(8.dp))
+                            Icon(
+                                AppIcons.Wifi,
+                                null,
+                                Modifier.size(15.dp),
+                                tint = if (health?.ready == false || health?.modelStatus == "degraded") colors.tertiary else statusColor,
+                            )
+                            Spacer(Modifier.width(7.dp))
                         }
                         Text(value, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = colors.onSurface)
                     }
@@ -454,7 +467,7 @@ private fun ConnectionTab(controller: AppController) {
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(statusColor)
+            Icon(AppIcons.Wifi, null, Modifier.size(15.dp), tint = statusColor)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -529,13 +542,12 @@ private fun GeneralSettingsTab(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
     val desktopUi = controller.workspaceMode
-    var workspaceDir by remember(settings.workspaceDir) { mutableStateOf(controller.effectiveWorkspaceDir()) }
     var prompt by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
     var savedHint by remember { mutableStateOf<String?>(null) }
 
     StudioPageHeader(
         "通用",
-        if (desktopUi) "外观主题、对话参数、联网搜索、Agent 权限与工作区默认行为。" else "外观主题、对话参数、联网搜索与系统提示词。",
+        if (desktopUi) "外观主题、对话参数、联网搜索与 Agent 权限。" else "外观主题、对话参数、联网搜索与系统提示词。",
     )
 
     SettingsCard("外观", "支持浅色、深色与跟随系统，切换时平滑过渡") {
@@ -624,7 +636,6 @@ private fun GeneralSettingsTab(controller: AppController) {
     SmallModelSettingsCard(controller)
 
     if (desktopUi) {
-    CodebaseIndexSettingsCard(controller)
     SettingsCard("Agent 模式", "工具在本地客户端执行（文件、命令、浏览器、电脑操控、MCP、Skill）") {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
             StudioToggleRow(
@@ -673,33 +684,6 @@ private fun GeneralSettingsTab(controller: AppController) {
         }
     }
 
-    SettingsCard("当前工作区目录", "文件与命令工具的相对路径基于该目录解析，自动读取 AGENTS.md / CLAUDE.md") {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            StudioTextField(workspaceDir, { workspaceDir = it; savedHint = null }, label = "目录路径", mono = true)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StudioButton(
-                    "保存目录",
-                    primary = true,
-                    onClick = {
-                        controller.updateActiveWorkspacePath(workspaceDir.trim())
-                        savedHint = "已更新当前工作区目录"
-                    },
-                )
-                if (supportsFileDialogs) {
-                    StudioButton("选择文件夹…", onClick = {
-                        when (val r = pickDirectoryDialog("选择默认工作区文件夹")) {
-                            is PickDirectoryResult.Picked -> workspaceDir = r.path
-                            else -> Unit
-                        }
-                    })
-                }
-                Text(
-                    savedHint ?: "当前工作区：${controller.activeWorkspace()?.name ?: "默认工作区"}",
-                    fontSize = 11.5.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
     }
 
     SettingsCard("系统提示词", "覆盖服务端默认系统提示词；留空则使用服务端配置") {
@@ -1054,53 +1038,6 @@ private fun MiniWindow(isDark: Boolean, compact: Boolean = false) {
 }
 
 @Composable
-private fun CodebaseIndexSettingsCard(controller: AppController) {
-    val colors = MaterialTheme.colorScheme
-    val workspacePath = controller.codebaseWorkspaceDir()
-    LaunchedEffect(workspacePath, controller.settingsOpen) {
-        controller.refreshCodebaseIndexStats()
-    }
-    SettingsCard("代码库索引与检索", "按代码片段构建增量向量索引，供 codebase_search 做语义+关键词混合检索；索引仅保存在本机") {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column {
-                Text(
-                    if (controller.codeIndexStatus.isNotBlank()) controller.codeIndexStatus
-                    else if (controller.codeIndexChunkCount > 0) "已索引 ${controller.codeIndexFileCount} 个文件、${controller.codeIndexChunkCount} 个代码片段"
-                    else "尚未构建代码库索引（首次调用 codebase_search 时也会自动建立）",
-                    fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurface,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text("工作区：$workspacePath", fontSize = 11.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(4.dp))
-                Text("默认使用当前索引模型（网关 auto / AMD Qwen3-Embedding-8B）生成向量；文本会发送至嵌入服务。自动排除 .git、build、node_modules 与二进制文件。", fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                StudioButton(
-                    if (controller.codeIndexChunkCount > 0) "增量更新" else "构建索引",
-                    primary = true,
-                    compact = true,
-                    enabled = !controller.codeIndexBuilding && workspacePath.isNotBlank(),
-                    onClick = { controller.buildCodebaseIndex(forceRebuild = false) },
-                )
-                StudioButton(
-                    "重建",
-                    compact = true,
-                    enabled = !controller.codeIndexBuilding && workspacePath.isNotBlank(),
-                    onClick = { controller.rebuildCodebaseIndex() },
-                )
-                StudioButton(
-                    "清除",
-                    compact = true,
-                    danger = true,
-                    enabled = controller.codeIndexChunkCount > 0 || controller.codeIndexBuilding,
-                    onClick = { controller.clearCodebaseIndex() },
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun SmallModelSettingsCard(controller: AppController) {
     val colors = MaterialTheme.colorScheme
     val settings = controller.config.settings
@@ -1112,7 +1049,7 @@ private fun SmallModelSettingsCard(controller: AppController) {
         candidates = options,
     )
     val selectedLabel = if (settings.smallModel.isBlank()) "自动（同渠道 flash / haiku / mini 等）" else modelLabelOrKey(controller, settings.smallModel)
-    SettingsCard("轻量辅助模型（Small Model）", "用于会话标题生成与「代我审批」低风险操作审查，降低延迟与成本") {
+    SettingsCard("轻量辅助模型（Small Model）", "标题生成、长上下文交接摘要与低风险操作审查可按任务单独指定轻量模型，降低延迟与成本") {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Box {
                 Row(
@@ -1152,9 +1089,67 @@ private fun SmallModelSettingsCard(controller: AppController) {
                 }
             }
             Text(
-                "审查模型当前生效：" + (if (resolved.key.isBlank()) "会话当前模型" else resolved.key) + "。标题仅在配置了轻量模型或找到同渠道轻量档时自动生成，避免额外消耗主模型请求。",
+                "全局轻量模型当前生效：" + (if (resolved.key.isBlank()) "会话当前模型" else resolved.key) + "。以下任务未单独指定时回退到全局设置。",
                 fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant,
             )
+            AuxiliaryModelRow("会话标题生成", settings.auxiliaryModels.title, options,
+                labelFor = { modelLabelOrKey(controller, it) }) { key ->
+                controller.updateSettings(settings.copy(auxiliaryModels = settings.auxiliaryModels.copy(title = key)))
+            }
+            AuxiliaryModelRow("长上下文交接摘要", settings.auxiliaryModels.summary, options,
+                labelFor = { modelLabelOrKey(controller, it) }) { key ->
+                controller.updateSettings(settings.copy(auxiliaryModels = settings.auxiliaryModels.copy(summary = key)))
+            }
+            AuxiliaryModelRow("低风险操作自动审查", settings.auxiliaryModels.review, options,
+                labelFor = { modelLabelOrKey(controller, it) }) { key ->
+                controller.updateSettings(settings.copy(auxiliaryModels = settings.auxiliaryModels.copy(review = key)))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuxiliaryModelRow(
+    label: String,
+    selected: String,
+    options: List<com.abzmdbzb.chat.ModelOption>,
+    labelFor: (String) -> String,
+    onSelect: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(colors.surfaceContainerLow)
+                .clickable { menu = true }.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(label, fontSize = 11.sp, color = colors.onSurfaceVariant)
+                Text(
+                    if (selected.isBlank()) "跟随全局轻量模型" else labelFor(selected),
+                    fontSize = 12.sp, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(AppIcons.Expand, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(
+                text = { Text("跟随全局轻量模型", fontSize = 12.5.sp) },
+                trailingIcon = if (selected.isBlank()) {
+                    { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                } else null,
+                onClick = { menu = false; onSelect("") },
+            )
+            options.forEach { opt ->
+                DropdownMenuItem(
+                    text = { Text(opt.name.ifBlank { opt.key } + " · " + opt.group, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    trailingIcon = if (selected == opt.key) {
+                        { Icon(AppIcons.Check, null, Modifier.size(15.dp), tint = colors.primary) }
+                    } else null,
+                    onClick = { menu = false; onSelect(opt.key) },
+                )
+            }
         }
     }
 }

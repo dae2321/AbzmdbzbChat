@@ -7,9 +7,13 @@ import com.abzmdbzb.chat.core.model.KeyConfig
 import com.abzmdbzb.chat.core.model.ProviderConfig
 import com.abzmdbzb.chat.core.model.ProtocolType
 import com.abzmdbzb.chat.core.store.nowMillis
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -56,6 +60,8 @@ class EmbeddingService(private val engine: GatewayEngine) {
     private var autoRoutes: List<Route> = emptyList()
     private var autoAliases: Map<String, List<String>> = emptyMap()
     private var autoDiscoveredAt: Long = 0L
+    /** 后台刷新中的标记：避免并发请求同时触发整轮上游探测。 */
+    private var autoRefreshing = false
     private var catalogCache: EmbeddingCatalog? = null
     private var catalogCachedAt: Long = 0L
 
@@ -153,17 +159,62 @@ class EmbeddingService(private val engine: GatewayEngine) {
             if (outcome != null) return Result.success(outcome)
         }
 
-        val discovered = discover(config)
-        cacheMutex.withLock {
-            autoRoutes = discovered.first
-            autoAliases = discovered.second
-            autoDiscoveredAt = nowMillis()
+        // 缓存过期时的整轮上游探测可能耗时数十秒（多渠道 × 多候选 × 多把 key），
+        // 若在请求线程里同步做，会占满嵌入信号量并让后续请求排队到 Cloudflare 超时（502）。
+        // 因此：过期只触发「后台刷新」，本次请求仍用上一轮路由兜底；只有从未探测过才同步发现一次。
+        val stale = cacheMutex.withLock {
+            autoRoutes.isEmpty() || nowMillis() - autoDiscoveredAt >= AUTO_ROUTES_TTL_MS
         }
-        if (discovered.first.isEmpty()) {
-            val tail = discovered.third.values.firstOrNull() ?: failures.lastOrNull()
-            return Result.failure(IllegalStateException(tail ?: "上游没有可用的嵌入模型"))
+        if (stale) {
+            val shouldRefresh = cacheMutex.withLock {
+                if (autoRefreshing) false else { autoRefreshing = true; true }
+            }
+            if (shouldRefresh) {
+                val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+                scope.launch {
+                    try {
+                        val discovered = discover(config)
+                        cacheMutex.withLock {
+                            if (discovered.first.isNotEmpty()) {
+                                autoRoutes = discovered.first
+                                autoAliases = discovered.second
+                            }
+                            autoDiscoveredAt = nowMillis()
+                        }
+                    } finally {
+                        cacheMutex.withLock { autoRefreshing = false }
+                    }
+                }
+            }
+            if (cached.isNotEmpty()) {
+                // 旧路由刚试过仍失败：再试一次刚刷新的路由，避免首轮全空
+                val refreshed = cacheMutex.withLock { autoRoutes }
+                if (refreshed.isNotEmpty() && refreshed != cached) {
+                    val outcome = tryRoutes(config, refreshed, inputs, dimensions, failures, inputType, modality)
+                    if (outcome != null) return Result.success(outcome)
+                }
+            }
+            if (cached.isEmpty()) {
+                // 首次（从未探测过）：同步发现一次并立即使用
+                val discovered = discover(config)
+                cacheMutex.withLock {
+                    autoRoutes = discovered.first
+                    autoAliases = discovered.second
+                    autoDiscoveredAt = nowMillis()
+                }
+                if (discovered.first.isEmpty()) {
+                    val tail = discovered.third.values.firstOrNull() ?: failures.lastOrNull()
+                    return Result.failure(IllegalStateException(tail ?: "上游没有可用的嵌入模型"))
+                }
+                val outcome = tryRoutes(config, discovered.first, inputs, dimensions, failures, inputType, modality)
+                return if (outcome != null) Result.success(outcome)
+                else Result.failure(IllegalStateException(failures.lastOrNull() ?: "没有可用的嵌入模型"))
+            }
+            val tail = failures.lastOrNull() ?: "没有可用的嵌入模型"
+            return Result.failure(IllegalStateException(tail))
         }
-        val outcome = tryRoutes(config, discovered.first, inputs, dimensions, failures, inputType, modality)
+
+        val outcome = tryRoutes(config, cached, inputs, dimensions, failures, inputType, modality)
         return if (outcome != null) Result.success(outcome)
         else Result.failure(IllegalStateException(failures.lastOrNull() ?: "没有可用的嵌入模型"))
     }
@@ -363,6 +414,8 @@ class EmbeddingService(private val engine: GatewayEngine) {
         private const val MAX_KEYS_PER_ROUTE = 3
         private const val MAX_CANDIDATES_PER_PROVIDER = 16
         private const val CATALOG_CACHE_TTL_MS = 5 * 60 * 1000L
+        /** auto 路由有效期：到期后后台刷新，不阻塞请求。 */
+        private const val AUTO_ROUTES_TTL_MS = 5 * 60 * 1000L
         private const val MAX_IMAGE_DATA_URI_CHARS = 16_000_000
 
         fun isEmbeddingModelName(modelId: String): Boolean {

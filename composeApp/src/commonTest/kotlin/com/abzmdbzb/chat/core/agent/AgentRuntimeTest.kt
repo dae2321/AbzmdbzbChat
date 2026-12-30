@@ -10,6 +10,7 @@ import com.abzmdbzb.chat.core.net.HttpResult
 import com.abzmdbzb.chat.core.net.HttpTransport
 import com.abzmdbzb.chat.core.remote.DirectApiBackend
 import com.abzmdbzb.chat.core.skill.SkillInfo
+import com.abzmdbzb.chat.core.tools.AGENT_TOOL_OUTPUT_MAX_CHARS
 import com.abzmdbzb.chat.core.tools.ToolDef
 import com.abzmdbzb.chat.core.tools.ToolOutput
 import com.abzmdbzb.chat.core.tools.ToolRegistry
@@ -158,7 +159,7 @@ class AgentRuntimeTest {
     }
 
     @Test
-    fun guidanceBeforeMutationInvalidatesPendingAction() = runTest {
+    fun guidanceBeforeMutationWaitsForToolCompletionAndLoadsAtNextStep() = runTest {
         val registry = ToolRegistry()
         val calls = echoTool(registry, requiresApproval = true)
         val transport = ScriptedTransport(listOf(
@@ -167,16 +168,58 @@ class AgentRuntimeTest {
         ))
         val session = FakeAgentSession()
         transport.onRequest = { index ->
-            if (index == 0) session.guidanceQueue.add(ChatMessage(role = Role.USER, content = "取消修改", guidance = true))
+            if (index == 0) session.guidanceQueue.add(ChatMessage(role = Role.USER, content = "补充约束", guidance = true))
         }
         val result = AgentRuntime(DirectApiBackend(transport), registry).run(
             testConfig(), testModel, listOf(ChatMessage(role = Role.USER, content = "执行任务")),
             registry.list(), session, accessMode = AgentAccessMode.AUTO,
         )
         assertTrue(result.success)
-        assertTrue(calls.isEmpty())
-        assertFalse(session.toolMessages.single().toolOk)
-        assertEquals(1, transport.requests.last().body!!.split("取消修改").size - 1)
+        assertEquals(1, calls.size)
+        assertTrue(session.toolMessages.single().toolOk)
+        assertFalse(transport.requests.first().body!!.contains("补充约束"))
+        val secondBody = transport.requests.last().body!!
+        assertEquals(1, secondBody.split("补充约束").size - 1)
+        assertTrue(secondBody.indexOf("tool-output:prepare") in 0 until secondBody.indexOf("补充约束"), secondBody)
+    }
+
+    @Test
+    fun guidanceDuringCommandExecutionLetsRemainingToolsFinishBeforeInjection() = runTest {
+        val registry = ToolRegistry()
+        val executed = mutableListOf<String>()
+        val session = FakeAgentSession()
+        registry.register(ToolDef("cmd_one", "命令一", buildJsonObject {}, requiresApproval = false,
+            readOnly = false, handler = {
+                executed += "cmd_one"
+                session.guidanceQueue.add(ChatMessage(role = Role.USER, content = "运行中途补充", guidance = true))
+                "cmd_one_done"
+            }))
+        registry.register(ToolDef("cmd_two", "命令二", buildJsonObject {}, requiresApproval = false,
+            readOnly = false, handler = {
+                executed += "cmd_two"
+                "cmd_two_done"
+            }))
+        val transport = ScriptedTransport(listOf(
+            listOf(
+                openAiToolCallChunk("a", "cmd_one", "{}", null, index = 0),
+                openAiToolCallChunk("b", "cmd_two", "{}", "tool_calls", index = 1),
+                "data: [DONE]",
+            ),
+            openAiTextChunks("已全部执行并结合引导"),
+        ))
+        val result = AgentRuntime(DirectApiBackend(transport), registry).run(
+            testConfig(), testModel, listOf(ChatMessage(role = Role.USER, content = "执行两个命令")),
+            registry.list(), session, accessMode = AgentAccessMode.AUTO,
+        )
+        assertTrue(result.success)
+        assertEquals(listOf("cmd_one", "cmd_two"), executed)
+        assertEquals(2, session.toolMessages.size)
+        assertTrue(session.toolMessages.all { it.toolOk })
+        assertFalse(transport.requests.first().body!!.contains("运行中途补充"))
+        val secondBody = transport.requests.last().body!!
+        assertEquals(1, secondBody.split("运行中途补充").size - 1)
+        assertTrue(secondBody.indexOf("cmd_one_done") < secondBody.indexOf("运行中途补充"))
+        assertTrue(secondBody.indexOf("cmd_two_done") < secondBody.indexOf("运行中途补充"))
     }
 
     @Test
@@ -941,7 +984,7 @@ class AgentRuntimeTest {
         registry.register(
             ToolDef(
                 name = "big", description = "长输出", parameters = buildJsonObject { put("type", "object") },
-                handler = { "HEAD_INFO\n" + "H".repeat(20_000) + "\nTAIL_ERROR" },
+                handler = { "HEAD_INFO\n" + "H".repeat(60_000) + "\nTAIL_ERROR" },
             )
         )
         val session = FakeAgentSession()
@@ -956,7 +999,7 @@ class AgentRuntimeTest {
         assertTrue(output.contains("HEAD_INFO"), output.take(100))
         assertTrue(output.contains("TAIL_ERROR"), "长输出末尾的报错必须保留")
         assertTrue(output.contains("中间省略"))
-        assertTrue(output.length <= 17_000, "截断后长度应接近上限，实际 ${output.length}")
+        assertTrue(output.length <= AGENT_TOOL_OUTPUT_MAX_CHARS, "截断后长度应不超过 50,000 上限，实际 ${output.length}")
     }
 
     @Test
@@ -1097,5 +1140,176 @@ class AgentRuntimeTest {
         assertTrue(midLen in 8..60, "paced partial reveal, got $midLen")
         updates.flush()
         assertEquals("A" + "B".repeat(120), frames.last(), "flush always publishes full verified tail")
+    }
+
+    @Test
+    fun agentPromptIncludesEngineeringDiscipline() {
+        val tool = ToolDef(
+            name = "read_file", description = "读文件",
+            parameters = buildJsonObject { put("type", "object") },
+            handler = { "ok" },
+        )
+        val prompt = AgentPrompt.build(GatewayConfig(), listOf(tool))
+        assertTrue(prompt.contains("范围克制"), "应包含只问不改的范围约束")
+        assertTrue(prompt.contains("证据先于结论"), "应包含 Evidence before synthesis")
+        assertTrue(prompt.contains("不添加用户没要求的测试文件"), "应明确不乱加测试文件/文档")
+        assertTrue(prompt.contains("绝不假设某库或框架已安装"), "应明确先查依赖声明")
+        assertTrue(prompt.contains("默认不在代码中添加注释"), "应包含注释纪律")
+        assertTrue(prompt.contains("未经用户明确要求，绝不执行 git commit"), "应禁止主动 commit")
+        assertTrue(prompt.contains("测试框架与命令先查 README"), "测试命令必须先查证")
+    }
+
+    @Test
+    fun llmHandoffSummaryReplacesEarlyHistoryBeforeModelRequest() = kotlinx.coroutines.test.runTest {
+        val structuredSummary = buildString {
+            appendLine("## 目标（Objective）")
+            appendLine("- 完成 HANDOFF_TARGET_9 重构并保证用户要求只做最小改动")
+            appendLine("## 约束与要求（Requirements）")
+            appendLine("- 用户要求不改无关模块 CONSTRAINT_KEEP_77")
+            appendLine("## 工作进展（Work State）")
+            appendLine("### 已完成\n- 已读完模块 A\n### 进行中\n- 正在改模块 B")
+        }
+        val oldMessages = buildList {
+            repeat(12) { i ->
+                add(ChatMessage(role = Role.USER, content = "OLD_REQ_${i}_" + "前".repeat(700)))
+                add(ChatMessage(role = Role.ASSISTANT, content = "旧回复_${i}_" + "答".repeat(700)))
+            }
+            add(ChatMessage(role = Role.USER, content = "当前问题_KEEP_ME"))
+        }
+        val transport = ScriptedTransport(
+            listOf(openAiTextChunks(structuredSummary)) + listOf(openAiTextChunks("完成答复")),
+        )
+        val backend = DirectApiBackend(transport)
+        val runtime = AgentRuntime(
+            backend, ToolRegistry(), contextBudgetChars = 3_000,
+            historySummarizer = LlmHistorySummarizer(backend, timeoutMs = 10_000L),
+        )
+        val session = FakeAgentSession()
+        val result = runtime.run(testConfig(), testModel, oldMessages, emptyList(), session)
+        assertTrue(result.success, result.error)
+        assertTrue(result.compacted)
+        assertEquals(2, transport.requests.size, "应先发一次总结请求，再发一次正式模型请求，实际 ${transport.requests.size}")
+        val summaryReq = transport.requests[0].body!!
+        assertTrue(summaryReq.contains("上下文交接压缩器"), "总结请求应带交接压缩系统提示")
+        val mainReq = transport.requests[1].body!!
+        assertTrue(mainReq.contains("HANDOFF_TARGET_9"), "正式请求应包含 LLM 交接摘要内容")
+        assertTrue(mainReq.contains("CONSTRAINT_KEEP_77"), "正式请求应保留用户约束")
+        assertTrue(mainReq.contains("当前问题_KEEP_ME"), "当前轮用户请求必须保留原文")
+        assertFalse(mainReq.contains("OLD_REQ_0_"), "已被交接摘要替代的早期原文不应再出现")
+        assertTrue(mainReq.contains("早期对话上下文已自动压缩，以下为模型整理的交接摘要"))
+        assertEquals("完成答复", result.content)
+    }
+
+    @Test
+    fun llmHandoffSummaryFallsBackToLocalCompactionWhenInvalidOrThrowing() = kotlinx.coroutines.test.runTest {
+        val oldMessages = buildList {
+            repeat(10) { i ->
+                add(ChatMessage(role = Role.USER, content = "FALLBACK_OLD_${i}_" + "前".repeat(700)))
+                add(ChatMessage(role = Role.ASSISTANT, content = "旧回复_${i}_" + "答".repeat(700)))
+            }
+            add(ChatMessage(role = Role.USER, content = "当前问题"))
+        }
+        // 1) summarizer 返回无效短文本 -> 丢弃总结，回退本地压缩后继续正式请求
+        val t1 = ScriptedTransport(listOf(openAiTextChunks("好的"), openAiTextChunks("回退后正常完成")))
+        val b1 = DirectApiBackend(t1)
+        val r1 = AgentRuntime(b1, ToolRegistry(), contextBudgetChars = 2_500, historySummarizer = LlmHistorySummarizer(b1))
+            .run(testConfig(), testModel, oldMessages, emptyList(), FakeAgentSession())
+        assertTrue(r1.success, r1.error)
+        assertTrue(r1.compacted)
+        assertEquals("回退后正常完成", r1.content)
+        assertEquals(2, t1.requests.size)
+        assertTrue(t1.requests[1].body!!.contains("早期对话上下文已自动压缩"))
+
+        // 2) summarizer 抛异常 -> 回退本地压缩，任务仍正常完成
+        val t2 = ScriptedTransport(listOf(openAiTextChunks("正常回复")))
+        val throwingSummarizer = HistorySummarizer { _, _, _, _ -> throw IllegalStateException("总结模型超时") }
+        val r2 = AgentRuntime(DirectApiBackend(t2), ToolRegistry(), contextBudgetChars = 2_500, historySummarizer = throwingSummarizer)
+            .run(testConfig(), testModel, oldMessages, emptyList(), FakeAgentSession())
+        assertTrue(r2.success, r2.error)
+        assertEquals(1, t2.requests.size, "summarizer 抛异常不应额外发出 LLM 请求或打断主流程")
+        assertTrue(t2.requests[0].body!!.contains("早期对话上下文已自动压缩"))
+    }
+
+    @Test
+    fun handoffPlanNeverSplitsToolCallChainAndMergesPreviousSummary() = kotlinx.coroutines.test.runTest {
+        val messages = buildList {
+            add(ChatMessage(role = Role.SYSTEM, content = ContextCompactor.HANDOFF_NOTICE_PREFIX + "\n\n旧摘要目标 OLD_GOAL_X"))
+            repeat(6) { i ->
+                val cid = "call_$i"
+                add(ChatMessage(role = Role.USER, content = "用户第${i}轮_" + "用".repeat(500)))
+                add(
+                    ChatMessage(
+                        role = Role.ASSISTANT, content = "我来查一下",
+                        toolCalls = listOf(ToolCallItem(id = cid, name = "read_file", arguments = "{\"path\":\"a$i.kt\"}")),
+                    )
+                )
+                add(ChatMessage(role = Role.TOOL, toolCallId = cid, toolName = "read_file", content = "文件内容_" + "数".repeat(900), toolOk = true))
+                add(ChatMessage(role = Role.ASSISTANT, content = "第${i}轮结论_" + "结".repeat(300)))
+            }
+            add(ChatMessage(role = Role.USER, content = "最后一轮要求"))
+        }
+        val plan = ContextCompactor.planHandoff(messages, 4_000)
+        checkNotNull(plan) { "预算 4000 下应生成切分计划" }
+        assertTrue(messages[plan.keepFromIndex].role != Role.TOOL, "切分点不能落在 TOOL 消息上，避免拆散 tool_calls 配对")
+        assertEquals("旧摘要目标 OLD_GOAL_X", plan.previousSummary)
+        assertTrue(plan.toSummarize.none { it.content.startsWith(ContextCompactor.HANDOFF_NOTICE_PREFIX) })
+
+        val merged = ContextCompactor.compactWithHandoff(messages, 4_000, plan, "## 目标（Objective）\n- 合并后目标 NEW_GOAL")
+        val idsSeen = mutableSetOf<String>()
+        for (m in merged.messages) {
+            if (m.role == Role.ASSISTANT) m.toolCalls.forEach { idsSeen += it.id }
+            if (m.role == Role.TOOL) {
+                assertTrue(m.toolCallId in idsSeen, "压缩结果中出现孤儿 TOOL 消息 ${m.toolCallId}（前面找不到对应 assistant tool_calls）")
+            }
+        }
+        assertTrue(merged.messages.count { it.content.startsWith(ContextCompactor.HANDOFF_NOTICE_PREFIX) } == 1, "旧交接摘要应被合并，只保留一份新摘要")
+        assertTrue(merged.messages.last().content == "最后一轮要求")
+    }
+
+    @Test
+    fun sessionGoalContinuesUntilEvaluatorReportsDoneOrLimit() = runTest {
+        val registry = ToolRegistry()
+        val transport = ScriptedTransport(listOf(
+            openAiTextChunks("第一轮结论"),
+            openAiTextChunks("第二轮结论"),
+            openAiTextChunks("第三轮结论"),
+        ))
+        val session = FakeAgentSession()
+        var evaluations = 0
+        val evaluator = GoalEvaluator { goal, hist ->
+            evaluations++
+            assertEquals("修复测试并确认通过", goal.description)
+            assertTrue(hist.any { it.content.contains("结论") })
+            if (evaluations <= 2) GoalVerdict.CONTINUE else GoalVerdict.DONE
+        }
+        val rounds = mutableListOf<Int>()
+        val result = AgentRuntime(DirectApiBackend(transport), registry).run(
+            testConfig(), testModel, listOf(ChatMessage(role = Role.USER, content = "执行任务")),
+            registry.list(), session, accessMode = AgentAccessMode.AUTO,
+            goal = SessionGoal("修复测试并确认通过", maxRounds = 2),
+            goalEvaluator = evaluator,
+            onGoalRound = { rounds += it },
+        )
+        assertTrue(result.success)
+        assertEquals(2, result.goalRounds)
+        assertEquals(listOf(1, 2), rounds)
+        assertEquals(3, transport.requests.size)
+        assertEquals("第三轮结论", result.content)
+        assertTrue(transport.requests[1].body!!.contains("会话目标尚未完成"))
+    }
+
+    @Test
+    fun sessionGoalStopsImmediatelyWhenEvaluatorReportsBlocked() = runTest {
+        val registry = ToolRegistry()
+        val transport = ScriptedTransport(listOf(openAiTextChunks("无法继续")))
+        val result = AgentRuntime(DirectApiBackend(transport), registry).run(
+            testConfig(), testModel, listOf(ChatMessage(role = Role.USER, content = "执行任务")),
+            registry.list(), FakeAgentSession(), accessMode = AgentAccessMode.AUTO,
+            goal = SessionGoal("需要权限的目标", maxRounds = 5),
+            goalEvaluator = GoalEvaluator { _, _ -> GoalVerdict.BLOCKED },
+        )
+        assertTrue(result.success)
+        assertEquals(0, result.goalRounds)
+        assertEquals(1, transport.requests.size)
     }
 }

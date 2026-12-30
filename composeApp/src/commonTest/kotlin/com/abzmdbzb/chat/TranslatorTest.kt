@@ -58,7 +58,8 @@ class TranslatorTest {
         assertEquals("sk-test", req.headers["x-api-key"])
         assertEquals("2023-06-01", req.headers["anthropic-version"])
         assertTrue(req.body.contains("\"max_tokens\":4096"))
-        assertTrue(req.body.contains("\"system\":\"系统设定\""))
+        assertTrue(req.body.contains("\"text\":\"系统设定\""))
+        assertTrue(req.body.contains("\"cache_control\":{\"type\":\"ephemeral\"}"))
         assertTrue(req.body.contains("\"model\":\"claude-sonnet-4\""))
         // 不带 /v1 重复拼接
         val req2 = ProtocolTranslator.buildChatRequest(

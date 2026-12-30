@@ -19,6 +19,19 @@ actual fun currentDateTimeText(): String {
     return "${now.year}年${now.monthValue}月${now.dayOfMonth}日 $weekday ${now.hour}:$minute（${java.util.TimeZone.getDefault().id}）"
 }
 
+actual fun formatLocalDateTime(ms: Long): String {
+    val dt = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+    val hm = "${dt.hour.toString().padStart(2, '0')}:${dt.minute.toString().padStart(2, '0')}"
+    return "${dt.year}年${dt.monthValue}月${dt.dayOfMonth}日 $hm"
+}
+
+actual fun formatLocalMonthDayTime(ms: Long): String {
+    val dt = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+    val md = "${dt.monthValue.toString().padStart(2, '0')}/${dt.dayOfMonth.toString().padStart(2, '0')}"
+    val hm = "${dt.hour.toString().padStart(2, '0')}:${dt.minute.toString().padStart(2, '0')}"
+    return "$md $hm"
+}
+
 actual fun withSnapshotLock(path: String, write: () -> Unit) {
     val lockFile = File(path)
     lockFile.parentFile?.mkdirs()

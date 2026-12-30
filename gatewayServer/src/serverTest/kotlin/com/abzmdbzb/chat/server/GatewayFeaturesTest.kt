@@ -1888,7 +1888,7 @@ class GatewayFeaturesTest {
             assertEquals("low", models.getValue(kimi).reasoning?.offTier)
             assertEquals(listOf("none", "low", "high"), models.getValue(superVl).reasoning?.tiers)
             assertEquals(listOf("none", "medium", "high"), models.getValue(ultra).reasoning?.tiers)
-            assertEquals(1_000_000, models.getValue(mini).contextLength)
+            assertEquals(1_048_576, models.getValue(mini).contextLength)
             assertEquals(true, models.getValue(mini).vision)
             assertEquals(true, models.getValue(small).vision)
             assertEquals("switch", models.getValue("qwen/qwen4-35b-a3b").reasoning?.style)

@@ -27,7 +27,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 private val quotaMessage = Regex(
-    """\binsufficient[ _-]+(?:user[ _-]+)?(?:quota|balance|credits?)\b|\b(?:billing_hard_limit_reached|user quota exhausted)\b|余额不足|用户额度不足|账户额度已耗尽""",
+    """\binsufficient[ _-]+(?:user[ _-]+)?(?:quota|balance|credits?)\b|\b(?:billing_hard_limit_reached|user quota exhausted)\b|\bdaily[ _-]+(?:cost|spend|usage|quota)[ _-]+(?:limit|quota)(?:[ _-]+(?:reached|exceeded|exhausted))?\b|\bdaily[ _-]+(?:limit|quota)[ _-]+(?:reached|exceeded|exhausted)\b|\bcost[ _-]+limit[ _-]+(?:reached|exceeded)\b|\bcredits?[ _-]+(?:exhausted|exceeded|depleted)\b|余额不足|用户额度不足|账户额度已耗尽""",
     RegexOption.IGNORE_CASE,
 )
 

@@ -4,6 +4,7 @@ import com.abzmdbzb.chat.core.catalog.ModelValidator
 import com.abzmdbzb.chat.core.engine.ChatResult
 import com.abzmdbzb.chat.core.protocol.ToolSpec
 import com.abzmdbzb.chat.core.model.ReasoningResolver
+import com.abzmdbzb.chat.core.chat.ContextOverflowRecovery
 import com.abzmdbzb.chat.core.protocol.GenerationControls
 import com.abzmdbzb.chat.core.protocol.OutputSchema
 import com.abzmdbzb.chat.core.protocol.linkToolResults
@@ -126,7 +127,12 @@ class GatewayHttpServer(
     private var executor = newPool()
 
     fun start() {
-        val srv = HttpServer.create(InetSocketAddress(settings.host, settings.port), 48)
+        val host = settings.host.trim().ifBlank { "127.0.0.1" }
+        val loopback = host == "127.0.0.1" || host.equals("localhost", ignoreCase = true) || host == "::1"
+        if (!loopback && settings.accessToken.isBlank()) {
+            System.err.println("[Gateway] 警告：监听地址 $host 不是本机回环且未设置访问令牌；同网络设备可无鉴权调用本机工具与模型接口。请设置访问令牌或改回 127.0.0.1。")
+        }
+        val srv = HttpServer.create(InetSocketAddress(host, settings.port), 48)
         if (executor.isShutdown) executor = newPool()
         val pool = executor
         srv.executor = java.util.concurrent.Executor { task ->
@@ -187,6 +193,7 @@ class GatewayHttpServer(
     }
 
     private class TooLarge : IOException()
+    private class BadBody : IOException()
 
     private fun readBody(ex: HttpExchange): String {
         val limit = if (ex.requestURI.path == "/api/chat/replay") 1024 else maxBody
@@ -197,7 +204,26 @@ class GatewayHttpServer(
         }
         val bytes = ex.requestBody.readNBytes(limit + 1)
         if (bytes.size > limit) throw TooLarge()
-        return bytes.toString(Charsets.UTF_8)
+        val gzip = ex.requestHeaders.getFirst("Content-Encoding")?.contains("gzip", ignoreCase = true) == true
+        if (!gzip) return bytes.toString(Charsets.UTF_8)
+        // 客户端大请求体 gzip 压缩后上传（无损）；解压后按同一上限校验，防止压缩炸弹
+        return try {
+            val out = java.io.ByteArrayOutputStream()
+            java.util.zip.GZIPInputStream(bytes.inputStream()).use { gz ->
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = gz.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    if (out.size() > limit) throw TooLarge()
+                }
+            }
+            out.toString(Charsets.UTF_8.name())
+        } catch (large: TooLarge) {
+            throw large
+        } catch (e: java.io.IOException) {
+            throw BadBody()
+        }
     }
 
     private fun handle(ex: HttpExchange, block: () -> Unit) {
@@ -225,6 +251,8 @@ class GatewayHttpServer(
         } catch (large: TooLarge) {
             ex.responseHeaders.set("Connection", "close")
             runCatching { sendJson(ex, 413, """{"error":"request_too_large","message":"请求体超过网关限制"}""") }
+        } catch (bad: BadBody) {
+            runCatching { sendJson(ex, 400, """{"error":"bad_request","message":"请求体解压失败"}""") }
         } catch (ce: CancellationException) {
             runCatching { ex.close() }
         } catch (t: Exception) {
@@ -1300,6 +1328,46 @@ class GatewayHttpServer(
         }
     }
 
+    /**
+     * 调用模型，遇「上下文超限」时自动降级重试。
+     *
+     * 与客户端 AgentRuntime 共用 `ContextOverflowRecovery`：先裁剪过长工具结果，
+     * 再省略最旧消息（不拆散工具调用与结果）。没有可降级空间时按原错误返回。
+     */
+    private suspend fun chatWithOverflowFallback(
+        resolvedModel: String,
+        parsed: ParsedOpenAiRequest,
+        onDelta: suspend (com.abzmdbzb.chat.core.protocol.ChatDelta) -> Unit = {},
+    ): com.abzmdbzb.chat.core.engine.ChatResult {
+        var messages = parsed.messages
+        var attempt = 0
+        while (true) {
+            val result = controller.chat(
+                model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
+                messages = messages,
+                systemPrompt = "",
+                temperature = parsed.temperature,
+                tools = parsed.tools,
+                maxTokens = parsed.maxTokens,
+                reasoningEffort = parsed.reasoningEffort,
+                reasoningBudget = parsed.reasoningBudget,
+                controls = parsed.controls,
+                onDelta = onDelta,
+            )
+            if (result.success || !ContextOverflowRecovery.isContextOverflow(result.error)) return result
+            if (attempt >= MAX_OVERFLOW_FALLBACKS) return result
+            val degraded = ContextOverflowRecovery.pruneToolResults(messages)
+                ?: ContextOverflowRecovery.omitOldest(messages)
+                ?: return result
+            attempt++
+            messages = degraded.messages
+            controller.engine.scheduler.addLog(
+                nowMillis(), "WARN", resolvedModel, "-",
+                "上下文超限，${degraded.note}，降级重试第 $attempt 次",
+            )
+        }
+    }
+
     private fun handleOpenAiChat(ex: HttpExchange) {
         if (ex.requestMethod != "POST") return methodNotAllowed(ex, "POST")
         if (!authorized(ex)) return sendOpenAiError(ex, 401, "访问令牌无效或缺失", "authentication_error")
@@ -1326,17 +1394,7 @@ class GatewayHttpServer(
         if (!parsed.stream) {
             val result = try {
                 runBlocking {
-                    controller.chat(
-                        model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
-                        messages = parsed.messages,
-                        systemPrompt = "",
-                        temperature = parsed.temperature,
-                        tools = parsed.tools,
-                        maxTokens = parsed.maxTokens,
-                        reasoningEffort = parsed.reasoningEffort,
-                        reasoningBudget = parsed.reasoningBudget,
-                        controls = parsed.controls,
-                    )
+                    chatWithOverflowFallback(resolvedModel, parsed)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1431,48 +1489,37 @@ class GatewayHttpServer(
                     out.flush()
                 }
             }) {
-                controller.chat(
-                    model = resolvedModel, queueMs = queueDelay.get() ?: 0L, serviceDefaults = false,
-                    messages = parsed.messages,
-                    systemPrompt = "",
-                    temperature = parsed.temperature,
-                    tools = parsed.tools,
-                    maxTokens = parsed.maxTokens,
-                    reasoningEffort = parsed.reasoningEffort,
-                    reasoningBudget = parsed.reasoningBudget,
-                    controls = parsed.controls,
-                    onDelta = { d ->
-                        if (d.content.isNotEmpty() || d.reasoning.isNotEmpty() || d.toolCalls.isNotEmpty()) {
-                            emittedAny = true
-                            val delta = buildJsonObject {
-                                if (!roleSent) {
-                                    put("role", "assistant")
-                                    roleSent = true
-                                }
-                                if (d.content.isNotEmpty()) put("content", d.content)
-                                if (d.reasoning.isNotEmpty()) put("reasoning_content", d.reasoning)
-                                if (d.toolCalls.isNotEmpty()) {
-                                    putJsonArray("tool_calls") {
-                                        d.toolCalls.forEach { tc ->
-                                            addJsonObject {
-                                                put("index", tc.index)
-                                                if (tc.id.isNotEmpty()) {
-                                                    put("id", tc.id)
-                                                    put("type", "function")
-                                                }
-                                                putJsonObject("function") {
-                                                    if (tc.name.isNotEmpty()) put("name", tc.name)
-                                                    put("arguments", tc.arguments)
-                                                }
+                chatWithOverflowFallback(resolvedModel, parsed) { d ->
+                    if (d.content.isNotEmpty() || d.reasoning.isNotEmpty() || d.toolCalls.isNotEmpty()) {
+                        emittedAny = true
+                        val delta = buildJsonObject {
+                            if (!roleSent) {
+                                put("role", "assistant")
+                                roleSent = true
+                            }
+                            if (d.content.isNotEmpty()) put("content", d.content)
+                            if (d.reasoning.isNotEmpty()) put("reasoning_content", d.reasoning)
+                            if (d.toolCalls.isNotEmpty()) {
+                                putJsonArray("tool_calls") {
+                                    d.toolCalls.forEach { tc ->
+                                        addJsonObject {
+                                            put("index", tc.index)
+                                            if (tc.id.isNotEmpty()) {
+                                                put("id", tc.id)
+                                                put("type", "function")
+                                            }
+                                            putJsonObject("function") {
+                                                if (tc.name.isNotEmpty()) put("name", tc.name)
+                                                put("arguments", tc.arguments)
                                             }
                                         }
                                     }
                                 }
                             }
-                            emitData(chunkBody(d.actualModel.ifEmpty { resolvedModel }, delta))
                         }
-                    },
-                )
+                        emitData(chunkBody(d.actualModel.ifEmpty { resolvedModel }, delta))
+                    }
+                }
             }
             controller.tick()
             val modelName = result.model.ifBlank { resolvedModel }
@@ -2390,7 +2437,9 @@ class GatewayHttpServer(
     }
 
     companion object {
-        const val VERSION = "1.3.0"
+        const val VERSION = "1.4.0"
+        /** 上下文超限时的最大降级重试次数。 */
+        private const val MAX_OVERFLOW_FALLBACKS = 2
     }
 }
 

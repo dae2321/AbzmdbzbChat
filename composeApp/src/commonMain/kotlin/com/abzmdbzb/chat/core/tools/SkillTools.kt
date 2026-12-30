@@ -13,7 +13,10 @@ import kotlinx.serialization.json.putJsonObject
 
 /** `load_skill` 工具：按技能名称读取 SKILL.md 正文与目录资源清单，实现渐进式按需加载。 */
 object SkillTools {
-    fun loadSkillDef(workspaceDir: () -> String): ToolDef = ToolDef(
+    /**
+     * [scopedRoots] 非空时只扫描这些目录（模式会话隔离用），否则保持普通对话的全局/工作区/额外目录逻辑。
+     */
+    fun loadSkillDef(workspaceDir: () -> String, scopedRoots: (() -> List<String>)? = null): ToolDef = ToolDef(
         name = "load_skill",
         description = "加载一个技能（Skill）的完整说明与资源路径。系统提示中列出了可用技能名称；任务匹配某个技能时先调用本工具读取说明，再按步骤执行。",
         parameters = buildJsonObject {
@@ -31,10 +34,15 @@ object SkillTools {
             if (name.isEmpty()) throw IllegalArgumentException("缺少技能名称参数 name")
             val workspace = workspaceDir().ifBlank { defaultWorkspaceDir() }
             val extra = AgentWorkspace.extraSkillsDir
-            val skill = SkillCatalog.find(name, workspace, extra)
-                ?: throw IllegalArgumentException(
-                    "未找到技能「$name」。可用技能：${SkillCatalog.discover(workspace, extra).joinToString("、") { it.name }.ifBlank { "无" }}"
-                )
+            val roots = scopedRoots?.invoke()
+            val all = if (roots != null) SkillCatalog.discoverRoots(roots) else SkillCatalog.discover(workspace, extra)
+            val skill = if (roots != null) {
+                SkillCatalog.findInRoots(name, roots)
+            } else {
+                SkillCatalog.find(name, workspace, extra)
+            } ?: throw IllegalArgumentException(
+                "未找到技能「$name」。可用技能：${all.joinToString("、") { it.name }.ifBlank { "无" }}"
+            )
             val raw = readTextFile(skill.path) ?: throw IllegalArgumentException("无法读取技能文件：${skill.path}")
             val clipped = if (raw.length > MAX_SKILL_CHARS) {
                 raw.take(MAX_SKILL_CHARS) + "\n…（技能说明过长，已截断，原长 ${raw.length} 字符）"

@@ -58,19 +58,26 @@ class OkHttpTransport(proxyUrl: String = "") : HttpTransport {
         .apply { clientProxy?.let { proxy(it) } }
         .build()
 
+    private fun gzipBody(text: String): ByteArray {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val out = java.io.ByteArrayOutputStream(bytes.size / 4 + 64)
+        java.util.zip.GZIPOutputStream(out).use { gz -> gz.write(bytes) }
+        return out.toByteArray()
+    }
+
     private fun buildRequest(req: HttpRequest): Request {
         val builder = Request.Builder().url(req.url)
         req.headers.forEach { (k, v) -> builder.header(k, v) }
         val method = req.method.uppercase()
+        val raw = req.body ?: ""
+        val compressed = if (req.gzipBody && raw.isNotEmpty()) gzipBody(raw) else null
+        if (compressed != null) builder.header("Content-Encoding", "gzip")
+        val body = (compressed ?: raw.toByteArray(Charsets.UTF_8))
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
         when (method) {
             "GET" -> builder.get()
-            "POST" -> builder.post(
-                (req.body ?: "").toRequestBody("application/json; charset=utf-8".toMediaType())
-            )
-            else -> builder.method(
-                method,
-                (req.body ?: "").toRequestBody("application/json; charset=utf-8".toMediaType())
-            )
+            "POST" -> builder.post(body)
+            else -> builder.method(method, body)
         }
         return builder.build()
     }

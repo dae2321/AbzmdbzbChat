@@ -31,6 +31,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 class BrowserException(message: String) : RuntimeException(message)
 
+/** 页面加载与 DOM 静默等待结果：settled=false 表示超时前页面仍有动态变化，结果仍可参考但模型应知晓。 */
+data class PageSettleResult(val settled: Boolean, val waitedMs: Long)
+
 /** 查找本机可用的 Chromium 内核浏览器（Edge / Chrome / Chromium）。 */
 internal fun findBrowserExecutable(): String? {
     val env = System.getenv()
@@ -208,8 +211,27 @@ class BrowserSession private constructor(
         return resp["result"] as? JsonObject ?: JsonObject(emptyMap())
     }
 
-    /** 在页面中执行 JS 表达式，返回字符串/数字等原始值；Promise 会自动等待。 */
+    /** 在页面中执行 JS 表达式，返回字符串/数字等原始值；Promise 会自动等待。页面跳转导致上下文销毁时自动重试。 */
     fun evaluate(expression: String, timeoutMs: Long = 30_000): String {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            try {
+                val budget = (deadline - System.currentTimeMillis()).coerceAtLeast(1_000)
+                return evaluateOnce(expression, budget)
+            } catch (e: BrowserException) {
+                if (!isContextNavError(e.message) || System.currentTimeMillis() >= deadline) throw e
+                Thread.sleep(150)
+            }
+        }
+    }
+
+    private fun isContextNavError(message: String?): Boolean {
+        val m = message.orEmpty()
+        return "Execution context was destroyed" in m || "Cannot find context with specified id" in m ||
+            "Inspected target navigated or closed" in m
+    }
+
+    private fun evaluateOnce(expression: String, timeoutMs: Long): String {
         val res = send(
             "Runtime.evaluate",
             buildJsonObject {
@@ -235,13 +257,105 @@ class BrowserSession private constructor(
         }
     }
 
-    fun navigate(rawUrl: String) {
+    fun navigate(rawUrl: String, budgetMs: Long = 30_000, quietMaxMs: Long = 5_000): PageSettleResult {
         val url = normalizeUrl(rawUrl)
         val res = send("Page.navigate", buildJsonObject { put("url", url) }, 30_000)
         val err = (res["errorText"] as? JsonPrimitive)?.content
         if (!err.isNullOrBlank()) throw BrowserException("无法打开页面：$err")
-        waitReady()
+        return waitForPageSettled(budgetMs, quietMs = 500, quietMaxMs = quietMaxMs)
     }
+
+    /**
+     * 参考 OpenChamber 的两段式页面稳定等待：
+     * 1) 等 document.readyState == complete（最多 min(timeoutMs - quietMaxMs, 25s)，每 120ms 轮询）；
+     * 2) 再等 DOM 变更 / 资源请求 / 有限动画进入静默窗口（连续 quietMs 无变化即稳定，最多 quietMaxMs）。
+     * 超时不报错，返回 settled=false 由调用方如实提示。
+     */
+    fun waitForPageSettled(timeoutMs: Long = 30_000, quietMs: Long = 500, quietMaxMs: Long = 5_000): PageSettleResult {
+        val start = System.currentTimeMillis()
+        val loadBudget = (timeoutMs - quietMaxMs).coerceAtLeast(quietMs * 2).coerceAtMost(25_000)
+        val loadDeadline = minOf(start + loadBudget, start + timeoutMs)
+        while (System.currentTimeMillis() < loadDeadline) {
+            val state = runCatching { evaluate("document.readyState", 3_000) }.getOrDefault("loading")
+            if (state == "complete") break
+            Thread.sleep(120)
+        }
+        val remaining = timeoutMs - (System.currentTimeMillis() - start)
+        if (remaining <= quietMs / 2) return PageSettleResult(false, System.currentTimeMillis() - start)
+        val quietBudget = minOf(quietMaxMs, remaining - 50).coerceAtLeast(quietMs)
+        val script = quietScript(quietMs, quietBudget)
+        repeat(2) { attempt ->
+            try {
+                val raw = evaluate(script, quietBudget + 4_000)
+                val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                val quiet = (obj?.get("quiet") as? JsonPrimitive)?.booleanOrNull == true
+                val waited = System.currentTimeMillis() - start
+                if (quiet) return PageSettleResult(true, waited)
+                // 非静默超时或预算耗尽时，仅在预算确实未用完且非页面跳转抖动下结束，与 OpenChamber 一致不无限等待。
+                return PageSettleResult(false, waited)
+            } catch (e: BrowserException) {
+                if (attempt == 0 && isContextNavError(e.message) && timeoutMs - (System.currentTimeMillis() - start) > quietMs * 2) {
+                    Thread.sleep(200)
+                } else {
+                    return PageSettleResult(false, System.currentTimeMillis() - start)
+                }
+            }
+        }
+        return PageSettleResult(false, System.currentTimeMillis() - start)
+    }
+
+    private fun quietScript(quietMs: Long, maxMs: Long): String = """
+        (() => {
+          var quietMs = $quietMs, maxMs = $maxMs;
+          var startedAt = performance.now(), lastChange = startedAt;
+          var bump = function () { lastChange = performance.now(); };
+          var mutations = null;
+          try {
+            mutations = new MutationObserver(bump);
+            mutations.observe(document, { subtree: true, childList: true, characterData: true });
+          } catch (e) {}
+          var resources = null;
+          try { resources = new PerformanceObserver(bump); resources.observe({ type: 'resource' }); } catch (e) {}
+          var animating = function () {
+            try {
+              if (typeof document.getAnimations !== 'function') return false;
+              var list = document.getAnimations();
+              for (var i = 0; i < list.length; i += 1) {
+                var a = list[i];
+                if (a.playState !== 'running' && !a.pending) continue;
+                if (a.timeline && a.timeline !== document.timeline) continue;
+                var t = a.effect && a.effect.getTiming ? a.effect.getTiming() : null;
+                if (t && t.iterations === Infinity) continue;
+                return true;
+              }
+            } catch (e) { return false; }
+            return false;
+          };
+          return new Promise(function (resolve) {
+            var done = false;
+            var finish = function (quiet) {
+              if (done) return; done = true;
+              if (mutations) mutations.disconnect();
+              if (resources) resources.disconnect();
+              resolve(JSON.stringify({ quiet: quiet, ms: Math.round(performance.now() - startedAt) }));
+            };
+            var check = function () {
+              if (done) return;
+              var now = performance.now();
+              if (animating()) lastChange = now;
+              if (now - lastChange >= quietMs) { finish(true); return; }
+              if (now - startedAt >= maxMs) { finish(false); return; }
+              setTimeout(check, Math.max(16, Math.min(quietMs - (now - lastChange), maxMs - (now - startedAt))));
+            };
+            setTimeout(check, quietMs);
+            setTimeout(function () { finish(false); }, maxMs + 500);
+          });
+        })()
+    """.trimIndent()
+
+    private fun settleNote(r: PageSettleResult): String =
+        if (r.settled) "页面已加载稳定（耗时 ${r.waitedMs} ms）。"
+        else "页面在 ${r.waitedMs} ms 内仍有动态内容更新（未完全静默），以下为当前快照；若目标内容尚未出现，请用 browser_wait 等待指定文本或元素，不要凭空猜测。"
 
     fun waitReady(timeoutMs: Long = 20_000) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -274,20 +388,20 @@ class BrowserSession private constructor(
 
     fun reload() {
         send("Page.reload", buildJsonObject { put("ignoreCache", false) })
-        Thread.sleep(300)
-        runCatching { waitReady() }
+        Thread.sleep(150)
+        runCatching { waitForPageSettled(10_000, quietMs = 500, quietMaxMs = 3_000) }
     }
 
     fun goBack() {
         evaluate("history.back(); 'OK'")
-        Thread.sleep(350)
-        runCatching { waitReady(6_000) }
+        Thread.sleep(150)
+        runCatching { waitForPageSettled(8_000, quietMs = 500, quietMaxMs = 3_000) }
     }
 
     fun goForward() {
         evaluate("history.forward(); 'OK'")
-        Thread.sleep(350)
-        runCatching { waitReady(6_000) }
+        Thread.sleep(150)
+        runCatching { waitForPageSettled(8_000, quietMs = 500, quietMaxMs = 3_000) }
     }
 
     fun clickAt(x: Int, y: Int) {
@@ -354,9 +468,68 @@ class BrowserSession private constructor(
             r == "MISSING" -> throw BrowserException("找不到编号为 $index 的元素，请先调用 browser_snapshot 获取最新编号")
             r.startsWith("ERR:") -> throw BrowserException("点击失败：${r.removePrefix("ERR:")}")
         }
-        Thread.sleep(800)
-        runCatching { waitReady(8_000) }
-        return "已点击元素 [$index]。\n" + snapshot(5000)
+        Thread.sleep(150)
+        val settle = runCatching { waitForPageSettled(8_000, quietMs = 500, quietMaxMs = 3_000) }
+            .getOrDefault(PageSettleResult(false, 0))
+        return "已点击元素 [$index]。${settleNote(settle)}\n" + snapshot(5000)
+    }
+
+    /**
+     * 等待页面条件满足（参考 OpenChamber browser.wait）：
+     * text 匹配正文可见文本（忽略多余空白与大小写），index 匹配快照元素编号，selector 匹配 CSS 选择器；
+     * 每 250ms 检查一次，gone=true 表示等待其消失/不可见。满足后返回最新短快照，超时抛出明确原因。
+     */
+    fun waitForCondition(text: String? = null, index: Int? = null, selector: String? = null, gone: Boolean = false, timeoutMs: Long = 15_000): String {
+        val cleanText = text?.trim().orEmpty()
+        val cleanSelector = selector?.trim().orEmpty()
+        if (cleanText.isEmpty() && cleanSelector.isEmpty() && index == null) {
+            throw IllegalArgumentException("browser_wait 至少需要提供 text、index 或 selector 其中一个条件")
+        }
+        val limit = timeoutMs.coerceIn(500L, 15_000L)
+        val desc = when {
+            cleanText.isNotEmpty() -> "文本「${cleanText.take(60)}」"
+            cleanSelector.isNotEmpty() -> "选择器 $cleanSelector"
+            else -> "元素 [$index]"
+        }
+        val js = """
+            (() => {
+              const needle = ${JsonPrimitive(cleanText).toString()}.replace(/\s+/g, ' ').trim().toLowerCase();
+              const sel = ${JsonPrimitive(cleanSelector).toString()};
+              const idx = ${index?.toString() ?: "null"};
+              const visible = function (el) {
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const s = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+              };
+              if (sel) {
+                let el = null;
+                try { el = document.querySelector(sel); } catch (e) { return 'BAD_SELECTOR:' + (e && e.message ? e.message : e); }
+                return visible(el) ? '1' : '0';
+              }
+              if (idx !== null) {
+                return visible(document.querySelector('[data-abz-idx="' + idx + '"]')) ? '1' : '0';
+              }
+              const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').trim().toLowerCase();
+              return bodyText.indexOf(needle) !== -1 ? '1' : '0';
+            })()
+        """.trimIndent()
+        val start = System.currentTimeMillis()
+        while (true) {
+            val raw = runCatching { evaluate(js, 3_000) }.getOrDefault("0")
+            if (raw.startsWith("BAD_SELECTOR:")) throw BrowserException("无效的 CSS 选择器：${raw.removePrefix("BAD_SELECTOR:")}")
+            val present = raw == "1"
+            val elapsed = System.currentTimeMillis() - start
+            if (present != gone) {
+                runCatching { waitForPageSettled(3_000, quietMs = 400, quietMaxMs = 1_500) }
+                val stateDesc = if (gone) "已消失" else "已出现"
+                return "等待条件满足：$desc$stateDesc（耗时 ${elapsed} ms）。\n" + snapshot(5000)
+            }
+            if (elapsed >= limit) {
+                throw BrowserException("等待超时：等了 ${"%.1f".format(elapsed / 1000.0)} 秒，$desc${if (gone) "仍然存在（未消失）" else "未出现"}。可调用 browser_snapshot 查看当前页面状态。")
+            }
+            Thread.sleep(minOf(250L, (limit - elapsed).coerceAtLeast(20L)))
+        }
     }
 
     fun type(index: Int, text: String, enter: Boolean = false, clear: Boolean = true): String {
@@ -400,13 +573,15 @@ class BrowserSession private constructor(
             r == "MISSING" -> throw BrowserException("找不到编号为 $index 的元素，请先调用 browser_snapshot 获取最新编号")
             r == "NOT_EDITABLE" -> throw BrowserException("编号为 $index 的元素不是输入框，无法输入文本")
         }
+        var settle = PageSettleResult(true, 0)
         if (enter) {
             pressEnter()
-            Thread.sleep(800)
-            runCatching { waitReady(8_000) }
+            Thread.sleep(150)
+            settle = runCatching { waitForPageSettled(8_000, quietMs = 500, quietMaxMs = 3_000) }
+                .getOrDefault(PageSettleResult(false, 0))
         }
         return if (enter) {
-            "已在元素 [$index] 输入文本并按下回车。\n" + snapshot(5000)
+            "已在元素 [$index] 输入文本并按下回车。${settleNote(settle)}\n" + snapshot(5000)
         } else {
             "已在元素 [$index] 输入文本：${text.take(80)}"
         }
@@ -436,10 +611,13 @@ class BrowserSession private constructor(
 
     private fun pressEnter() = sendKeyEvent(BrowserKeySpec("Enter", "Enter", 13, "\r"))
 
-    fun pressKey(raw: String) {
+    fun pressKey(raw: String): String {
         val spec = browserKeySpec(raw) ?: throw BrowserException("不支持的按键：$raw（可用：enter、tab、esc、space、backspace、delete、arrowup/down/left/right、home、end、pageup、pagedown）")
         sendKeyEvent(spec)
-        Thread.sleep(300)
+        Thread.sleep(150)
+        val settle = runCatching { waitForPageSettled(8_000, quietMs = 500, quietMaxMs = 3_000) }
+            .getOrDefault(PageSettleResult(false, 0))
+        return settleNote(settle)
     }
 
     fun evaluateScript(expression: String, maxChars: Int = 8000): String {
@@ -457,11 +635,61 @@ class BrowserSession private constructor(
             else -> pages
         }
         evaluate("(() => { window.scrollBy(0, ${factor * 700.0}); return 'OK'; })()")
-        Thread.sleep(350)
+        runCatching { waitForPageSettled(3_000, quietMs = 400, quietMaxMs = 1_500) }
         return "已滚动（$direction）。\n" + snapshot(5000)
     }
 
+    /**
+     * 元素级检查（对齐 OpenChamber Preview）：按选择器或坐标点返回元素文本、位置/尺寸、
+     * computed styles、HTML 片段与页面 JS 错误，并附带当前页面截图供视觉核对。
+     */
+    fun inspectElement(selector: String = "", x: Int? = null, y: Int? = null, withScreenshot: Boolean = true): String {
+        runCatching {
+            evaluate(
+                "(() => { if (!window.__abzInspectErrors) { window.__abzInspectErrors = []; " +
+                    "window.addEventListener('error', e => { if (window.__abzInspectErrors.length < 30) " +
+                    "window.__abzInspectErrors.push(String(e.message || 'error')); }); " +
+                    "window.addEventListener('unhandledrejection', e => { if (window.__abzInspectErrors.length < 30) " +
+                    "window.__abzInspectErrors.push('unhandledrejection: ' + String(e.reason)); }); } return 'OK'; })()",
+            )
+        }
+        val findExpr = when {
+            selector.isNotBlank() -> {
+                val safeSel = selector.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                "document.querySelector(\"$safeSel\")"
+            }
+            x != null && y != null -> "document.elementFromPoint($x, $y)"
+            else -> "document.body"
+        }
+        val js = """(() => {
+      const el = $findExpr;
+      if (!el) return JSON.stringify({ error: '未找到匹配元素' });
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const keys = ['color','backgroundColor','fontFamily','fontSize','fontWeight','padding','margin','border','display','position','width','height','opacity','visibility','zIndex'];
+      const styles = {};
+      for (const k of keys) styles[k] = cs[k];
+      return JSON.stringify({
+        tag: el.tagName.toLowerCase(),
+        id: el.id || '',
+        className: typeof el.className === 'string' ? el.className : '',
+        text: (el.innerText || el.textContent || '').trim().slice(0, 300),
+        rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
+        styles: styles,
+        outerHTML: el.outerHTML.slice(0, 600),
+        consoleErrors: (window.__abzInspectErrors || []).slice(-10)
+      });
+    })()"""
+        val info = evaluate(js)
+        val shot = if (withScreenshot) runCatching { screenshot() }.getOrNull().orEmpty() else ""
+        return buildString {
+            append("元素检查结果（样式 + 位置 + 页面 JS 错误）：\n").append(info)
+            if (shot.isNotBlank()) append("\n").append(shot)
+        }
+    }
+
     fun screenshot(): String {
+        runCatching { waitForPageSettled(4_000, quietMs = 500, quietMaxMs = 3_000) }
         val res = send("Page.captureScreenshot", buildJsonObject { put("format", "png") }, 30_000)
         val b64 = (res["data"] as? JsonPrimitive)?.content ?: throw BrowserException("截图失败：浏览器未返回图片数据")
         val dir = File(platformDataDir(), "browser-screenshots").apply { mkdirs() }

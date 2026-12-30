@@ -15,7 +15,10 @@ import com.abzmdbzb.chat.core.model.AgentModelPolicy
 import com.abzmdbzb.chat.core.model.generationFor
 import com.abzmdbzb.chat.core.model.effectiveTemperature
 import com.abzmdbzb.chat.core.engine.requiredCapabilities
+import com.abzmdbzb.chat.core.scheduler.SurgeScheduler
 import com.abzmdbzb.chat.core.chat.MessageTokens
+import com.abzmdbzb.chat.core.chat.TokenBudget
+import com.abzmdbzb.chat.core.chat.ContextBudget
 import com.abzmdbzb.chat.core.protocol.ToolSpec
 import com.abzmdbzb.chat.core.protocol.GenerationControls
 import com.abzmdbzb.chat.core.remote.RemoteModelsResponse
@@ -66,6 +69,13 @@ internal class ModelRequest(
     val controls: GenerationControls = GenerationControls(),
 ) {
     val capabilities = requiredCapabilities(messages, tools)
+
+    /**
+     * 输入是否装得下。
+     *
+     * 语义保持不变：总输入 token 不超过模型声明的输入上限，且不超过上下文窗口。
+     * 计量口径由 [TokenBudget] 统一提供，客户端与网关看到同一组数字。
+     */
     fun fits(record: ModelCapabilityRecord?): Boolean {
         val inputLimit = record?.maxInputTokens?.takeIf { it > 0 }
         val context = record?.contextLength?.takeIf { it > 0 }
@@ -73,9 +83,31 @@ internal class ModelRequest(
     }
 
     val inputTokens: Int by lazy {
-        val overhead = tools.sumOf { it.name.length + it.description.length + it.parameters.toString().length + 32 }
-        MessageTokens.estimateTokens(messages) + MessageTokens.estimateTextTokens(systemPrompt.length + overhead + (controls.format?.toString()?.length ?: 0))
+        MessageTokens.estimateTokens(messages) +
+            TokenBudget.textTokens(systemPromptChars + toolSchemaChars + formatChars)
     }
+
+    /**
+     * 超限说明：带上具体 token 数，便于客户端判断该降级多少。
+     *
+     * 文案含「超过模型上下文」等关键词，客户端 `ContextOverflowRecovery.isContextOverflow`
+     * 能识别并自动降级重试。
+     */
+    fun overflowMessage(record: ModelCapabilityRecord?): String {
+        val context = record?.contextLength?.takeIf { it > 0 } ?: 0
+        return "输入内容超过模型上下文，未提交上游（估算 $inputTokens token" +
+            (if (context > 0) "，窗口 $context token" else "") + "）"
+    }
+
+    /** 系统提示词字符数。 */
+    val systemPromptChars: Int get() = systemPrompt.length
+
+    /** 工具定义序列化后的字符数。 */
+    val toolSchemaChars: Int get() =
+        tools.sumOf { it.name.length + it.description.length + it.parameters.toString().length + TokenBudget.TOOL_OVERHEAD }
+
+    /** 附加控制参数（response_format 等）的字符数。 */
+    val formatChars: Int get() = controls.format?.toString()?.length ?: 0
 }
 
 @Serializable
@@ -141,6 +173,10 @@ class ServerController(
     val amdUsage: AmdUsageService = AmdUsageService(dataDir, configProvider = { config })
     override val engine: GatewayEngine = GatewayEngine(
         createHttpTransport(),
+        scheduler = SurgeScheduler(
+            upstreamRpmLimit = { providerId, keyId -> upstreamRpmLimitFor(providerId, keyId) },
+            upstreamBlockedUntil = { providerId, keyId -> upstreamBlockedUntilFor(providerId, keyId) },
+        ),
         modelTransportResolver = { p, m -> proxyOptimizer.transportForModel(p, m) },
     )
     val embedding: EmbeddingService = EmbeddingService(engine)
@@ -150,6 +186,9 @@ class ServerController(
 
     override var config by mutableStateOf(loadConfig())
         private set
+
+    /** providerId|keyId → 上游逐 Key RPM 硬上限；-1 表示按时读取 AMD `/usage` 动态值。 */
+    @Volatile private var upstreamPolicies: Map<String, Int> = emptyMap()
 
     var serverSettings by mutableStateOf(readServerSettings(dataDir, headless))
         private set
@@ -175,6 +214,7 @@ class ServerController(
     }
 
     init {
+        rebuildUpstreamPolicies(config)
         // 引擎失败回调 → 能力自学习（仅在服务端装配）
         engine.routeForAttempt = proxyOptimizer::routeForAttempt
         engine.onAttemptFailure = { model, errorText, statusCode ->
@@ -184,6 +224,10 @@ class ServerController(
         // 引擎成功回调 → 对应能力拒绝计数清零 + 撤销自学习限制
         engine.onAttemptSuccess = { model, usedKinds ->
             automation.onUpstreamSuccess(model, usedKinds)
+        }
+        // 引擎失败回调 → 把上游原始响应落盘，排查「上游到底返回了什么」用
+        engine.onRawResponse = { requestId, model, lines ->
+            diagnostics.saveRawResponse(requestId, model, lines)
         }
         if (autoStart) {
             startServerInternal()
@@ -245,9 +289,41 @@ class ServerController(
     @Synchronized
     fun updateConfig(newConfig: GatewayConfig) {
         config = newConfig
+        rebuildUpstreamPolicies(newConfig)
         runCatching { configStore.save(newConfig) }
         ticker++
     }
+
+    /** 按上游当前免费策略构建逐 Key 限速表，配置变化时重建，避免调度热路径反复遍历 900+ Key。 */
+    private fun rebuildUpstreamPolicies(cfg: GatewayConfig) {
+        val out = HashMap<String, Int>()
+        for (p in cfg.providers) {
+            if (!p.enabled) continue
+            val channel = LegacyBridge.officialChannel(p) ?: continue
+            for (k in p.keys) {
+                if (!k.enabled || k.apiKey.isBlank()) continue
+                val limit = when (channel) {
+                    // NIM：约 40 RPM/Key，跨模型共享；保留 2 RPM 安全余量
+                    "nvidia" -> (k.switchThreshold.takeIf { it > 0 } ?: 38).coerceAtMost(40)
+                    // Agnes：免费档 RPM 动态调整，以控制台/现有保守阈值 8 RPM 为准，跨模型共享
+                    "agnes" -> k.switchThreshold.takeIf { it > 0 } ?: 8
+                    // AMD：由 `/usage` 的 rpm_limit 动态决定，缺失时按基础档 4 RPM 保底
+                    "amd" -> -1
+                    else -> 0
+                }
+                if (limit != 0) out["${p.id}|${k.id}"] = limit
+            }
+        }
+        upstreamPolicies = out
+    }
+
+    private fun upstreamRpmLimitFor(providerId: String, keyId: String): Int? {
+        val limit = upstreamPolicies["$providerId|$keyId"] ?: return null
+        return if (limit < 0) amdUsage.rpmLimitFor(providerId, keyId) ?: 4 else limit
+    }
+
+    private fun upstreamBlockedUntilFor(providerId: String, keyId: String): Long =
+        if (upstreamPolicies["$providerId|$keyId"] == -1) amdUsage.blockedUntilFor(providerId, keyId) else 0L
 
     fun updateSettings(settings: AppSettings) {
         updateConfig(config.copy(settings = settings))
@@ -332,6 +408,8 @@ class ServerController(
         var selectedAttempt = ""
         var state = "error"
         var toolStatus = ""
+        /** 失败原因，写入诊断日志，便于排查「连接中断 / 502」时看到上游真实错误。 */
+        var failureReason: String? = null
         try {
             val response = withTimeoutOrNull(serverSettings.requestTimeoutSec.coerceIn(1, 900) * 1000L) {
                 withContext(context + attempts) {
@@ -380,6 +458,7 @@ class ServerController(
                 text.isNotEmpty() || thinking.isNotEmpty() -> "interrupted"
                 else -> "failed"
             }
+            if (!result.success) failureReason = result.error ?: state
             return result.copy(
                 requestId = requestId, attempts = minOf(count.get(), limit), elapsedMs = nowMillis() - start,
                 attemptId = selectedAttempt, model = selected,
@@ -387,9 +466,12 @@ class ServerController(
         } catch (e: CancellationException) {
             state = if (e.message == "client disconnected") "disconnected" else "cancelled"
             throw e
+        } catch (t: Throwable) {
+            failureReason = t.message ?: t::class.simpleName
+            throw t
         } finally {
             diagnostics.record(context, selected, selectedAttempt, state, toolStatus, minOf(count.get(), limit),
-                queueMs, firstMs, lastMs, nowMillis() - start)
+                queueMs, firstMs, lastMs, nowMillis() - start, error = failureReason)
         }
     }
 
@@ -488,7 +570,9 @@ class ServerController(
             generation.maxTokens.takeIf { it > 0 } ?: maximum?.takeUnless { it == meta?.contextLength }
         } else null
         val room = meta?.contextLength?.takeIf { it > 0 }?.let { it - request.inputTokens }
-        if (!request.fits(meta)) return ChatResult(false, model = model, error = "输入内容超过模型上下文，未提交上游")
+        if (!request.fits(meta)) return ChatResult(false, model = model, error = request.overflowMessage(meta))
+        // 输出上限：沿用原有语义——只有明确给出 desired 时才发送 max_tokens，
+        // 并同时受「模型声明上限」与「上下文剩余空间」约束（口径与客户端一致）。
         val maxTokens = desired?.coerceAtMost(maximum ?: Int.MAX_VALUE)?.coerceAtMost(room ?: Int.MAX_VALUE)
         val checked: suspend (ChatDelta) -> Unit = { delta ->
             if (delta.toolCalls.isNotEmpty()) {
@@ -730,14 +814,67 @@ internal class GatewayDiagnostics(dataDir: String) {
     private val toolAttempts = ArrayDeque<Sample>()
     private val log = File(dataDir, "requests.log")
 
+    /** 原始上游响应落盘目录：排查「上游到底返回了什么」时直接看文件。 */
+    private val responseDir = File(dataDir, "responses")
+
     private fun prune(now: Long) {
         while (recent.isNotEmpty() && (recent.size > 256 || now - recent.first().time > 300_000L)) recent.removeFirst()
+    }
+
+    /**
+     * 落盘一次请求的原始上游响应行。
+     *
+     * 只在失败时调用：成功请求的原始响应没有必要留，避免磁盘膨胀。
+     * 每个请求一个文件，按请求 ID 命名，保留 [MAX_RESPONSE_FILES] 个、每个最大
+     * [MAX_RESPONSE_BYTES]，并清理过期文件。
+     */
+    @Synchronized
+    fun saveRawResponse(requestId: String, model: String, lines: List<String>) {
+        if (lines.isEmpty()) return
+        runCatching {
+            if (!responseDir.isDirectory && !responseDir.mkdirs()) return
+            val safeId = requestId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64).ifBlank { "unknown" }
+            val stamp = nowMillis()
+            val file = File(responseDir, "$safeId-$stamp.ndjson")
+            val head = buildString {
+                append("# requestId=").append(requestId).append('\n')
+                append("# model=").append(model).append('\n')
+                append("# at=").append(stamp).append('\n')
+                append("# lines=").append(lines.size).append('\n')
+            }
+            var bytes = head.toByteArray(Charsets.UTF_8).size
+            val sb = StringBuilder(head)
+            for (line in lines) {
+                val chunk = line + "\n"
+                val size = chunk.toByteArray(Charsets.UTF_8).size
+                if (bytes + size > MAX_RESPONSE_BYTES) {
+                    sb.append("# …已截断，后续内容未保存\n")
+                    break
+                }
+                bytes += size
+                sb.append(chunk)
+            }
+            file.writeText(sb.toString(), Charsets.UTF_8)
+            file.setReadable(false, false)
+            file.setReadable(true, true)
+            pruneResponses()
+        }
+    }
+
+    /** 清理过期与超量的原始响应文件。 */
+    private fun pruneResponses() {
+        val files = runCatching { responseDir.listFiles { f -> f.isFile && f.name.endsWith(".ndjson") } }
+            .getOrNull()?.sortedBy { it.lastModified() } ?: return
+        val keep = files.takeLast(MAX_RESPONSE_FILES)
+        files.dropLast(keep.size).forEach { runCatching { it.delete() } }
+        val cutoff = nowMillis() - RESPONSE_RETENTION_MS
+        keep.filter { it.lastModified() < cutoff }.forEach { runCatching { it.delete() } }
     }
 
     @Synchronized
     fun record(
         context: ChatRequestContext, model: String, attempt: String, state: String, tool: String,
-        attempts: Int, queueMs: Long, first: Long?, last: Long, elapsed: Long,
+        attempts: Int, queueMs: Long, first: Long?, last: Long, elapsed: Long, error: String? = null,
     ) {
         val now = nowMillis()
         recent.addLast(Sample(now, model, state, tool, first))
@@ -748,6 +885,7 @@ internal class GatewayDiagnostics(dataDir: String) {
             put("requestId", identifier(context.requestId))
             put("runId", identifier(context.runId))
             put("stepId", identifier(context.stepId))
+            put("model", model.take(120))
             put("attempt", attempt)
             put("state", state)
             put("tool", tool)
@@ -756,6 +894,8 @@ internal class GatewayDiagnostics(dataDir: String) {
             if (first != null) put("firstMs", first)
             put("lastMs", last)
             put("elapsedMs", elapsed)
+            // 失败原因：排查「连接中断 / 502」时能直接看到上游返回的真实错误。
+            if (!error.isNullOrBlank()) put("error", error.take(300))
         }
         runCatching {
             if (log.length() > 2_000_000L) java.nio.file.Files.move(
@@ -806,5 +946,16 @@ internal class GatewayDiagnostics(dataDir: String) {
             recentCancellations = recent.size - results.size,
             firstDeltaP95Ms = first.getOrNull((first.size * 95 + 99) / 100 - 1),
         )
+    }
+
+    companion object {
+        /** 原始响应最多保留的文件数。 */
+        const val MAX_RESPONSE_FILES: Int = 50
+
+        /** 单个原始响应文件的最大字节数。 */
+        const val MAX_RESPONSE_BYTES: Int = 512 * 1024
+
+        /** 原始响应文件保留时长（毫秒）：7 天。 */
+        const val RESPONSE_RETENTION_MS: Long = 7L * 24L * 60L * 60L * 1000L
     }
 }

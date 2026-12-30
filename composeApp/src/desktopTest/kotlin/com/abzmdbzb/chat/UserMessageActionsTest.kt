@@ -5,6 +5,7 @@ import com.abzmdbzb.chat.core.model.DirectProviderConfig
 import com.abzmdbzb.chat.core.model.directModelKey
 import com.abzmdbzb.chat.core.store.ConfigStore
 import com.abzmdbzb.chat.core.store.ConversationStore
+import com.abzmdbzb.chat.model.ChatAttachment
 import com.abzmdbzb.chat.model.ChatMessage
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.model.ConversationStoreData
@@ -98,6 +99,68 @@ class UserMessageActionsTest {
             controller.store.conversations.single { it.id == conv.id }.messages.map { it.id })
         assertEquals(before.conversations.single { it.id == conv.id }.runs.map { it.id },
             controller.store.conversations.single { it.id == conv.id }.runs.map { it.id })
+    }
+
+    @Test
+    fun editPreservesOriginalAttachmentsAndContext() = runBlocking {
+        val tempHome = Files.createTempDirectory("abz-edit-attach").toFile()
+        val priorData = System.setProperty("abzmdbzb.dataDir", File(tempHome, ".abzmdbzb-chat").absolutePath)
+        val priorHome = System.setProperty("user.home", tempHome.absolutePath)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        server.createContext("/") { ex ->
+            ex.use {
+                it.requestBody.bufferedReader().readText()
+                val body = "data: {\"choices\":[{\"delta\":{\"content\":\"收到\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".toByteArray()
+                it.responseHeaders.set("Content-Type", "text/event-stream")
+                it.sendResponseHeaders(200, body.size.toLong())
+                it.responseBody.use { stream -> stream.write(body) }
+            }
+        }
+        try {
+            server.start()
+            val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            val cfg = localTestConfig()
+            ConfigStore().save(cfg.copy(
+                defaultModel = directModelKey("test", "fixed"),
+                directProviders = listOf(DirectProviderConfig(
+                    id = "test", baseUrl = "http://127.0.0.1:${server.address.port}/v1", apiKey = "local", models = listOf("fixed"),
+                )),
+                settings = cfg.settings.copy(agentAccessMode = AgentAccessMode.ASK, agentEnabled = false),
+            ))
+            val u1 = ChatMessage(
+                role = Role.USER, content = "原始问题", runId = "r1",
+                attachments = listOf(ChatAttachment(name = "screen.png", kind = "image", imageBase64 = png, mime = "image/png")),
+                attachmentContext = "图片提取出的文字上下文",
+            )
+            val a1 = ChatMessage(role = Role.ASSISTANT, content = "原始回答", runId = "r1")
+            val conv = Conversation(id = "conv-edit-att", messages = listOf(u1, a1))
+            ConversationStore().save(ConversationStoreData(listOf(conv), conv.id, version = 2)).getOrThrow()
+            val controller = AppController(scope, workspaceMode = false)
+            try {
+                assertEquals(SendResult.ACCEPTED, controller.editUserMessage(conv.id, u1.id, "改写后的提问"))
+                withTimeout(15_000) {
+                    while (controller.generatingConversationId != null || controller.activeConversation().messages.lastOrNull()?.content?.contains("收到") != true) {
+                        delay(50)
+                    }
+                }
+                val msgs = controller.activeConversation().messages
+                val newUser = msgs.firstOrNull { it.role == Role.USER && it.content == "改写后的提问" }
+                assertTrue(newUser != null, "应生成改写后的用户提问：${msgs.map { it.content }}")
+                assertEquals(1, newUser?.attachments?.size)
+                assertEquals("screen.png", newUser?.attachments?.firstOrNull()?.name)
+                assertEquals("图片提取出的文字上下文", newUser?.attachmentContext)
+                assertTrue(msgs.none { it.content == "原始回答" }, "原回答之后的旧记录应被移除")
+            } finally {
+                controller.shutdown()
+            }
+        } finally {
+            scope.cancel()
+            server.stop(0)
+            if (priorData == null) System.clearProperty("abzmdbzb.dataDir") else System.setProperty("abzmdbzb.dataDir", priorData)
+            if (priorHome == null) System.clearProperty("user.home") else System.setProperty("user.home", priorHome)
+            tempHome.deleteRecursively()
+        }
     }
 
     @Test

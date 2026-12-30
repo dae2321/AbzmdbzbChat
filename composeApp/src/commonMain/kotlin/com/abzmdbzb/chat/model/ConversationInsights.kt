@@ -104,6 +104,55 @@ fun conversationTurnStats(conv: Conversation, running: Boolean, nowMs: Long = 0L
     )
 }
 
+/** 上下文面板「轮次统计」扩展指标：全部由当前轮消息的真实耗时、usage 与延迟元数据计算。 */
+data class TurnDetailStats(
+    val elapsedMs: Long = 0L,
+    val modelMs: Long = 0L,
+    val toolMs: Long = 0L,
+    /** 整个请求生成吞吐（本轮 completionTokens 总和 / 本轮已用时间），无输出 token 时为 null。 */
+    val throughputTps: Double? = null,
+    /** 本轮助手消息 firstDeltaMs（首个分片延迟）均值，无记录时为 null。 */
+    val avgFirstDeltaMs: Long? = null,
+    /** 本轮助手消息步数。 */
+    val steps: Int = 0,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cacheReadTokens: Int = 0,
+    val hasUsage: Boolean = false,
+) {
+    /** 本轮缓存命中率：cachedTokens / promptTokens；未上报用量时返回 null。 */
+    val cacheHitPercentText: String
+        get() = if (hasUsage && promptTokens > 0) {
+            "%.1f%%".format(cacheReadTokens * 100.0 / promptTokens).replace(".0%", "%").replace(",0%", "%")
+        } else "—"
+}
+
+fun conversationTurnDetail(conv: Conversation, running: Boolean, nowMs: Long = 0L): TurnDetailStats {
+    val base = conversationTurnStats(conv, running, nowMs)
+    val start = conv.messages.indexOfLast { it.role == Role.USER && !it.guidance }
+    if (start < 0) return TurnDetailStats(elapsedMs = base.elapsedMs, modelMs = base.modelMs, toolMs = base.toolMs)
+    val turn = conv.messages.drop(start)
+    val assistant = turn.filter { it.role == Role.ASSISTANT }
+    val usages = assistant.mapNotNull { it.usage }
+    val prompt = usages.sumOf { it.promptTokens }
+    val completion = usages.sumOf { it.completionTokens }
+    val cacheRead = usages.sumOf { it.cachedTokens }
+    val deltas = assistant.mapNotNull { it.firstDeltaMs?.takeIf { v -> v >= 0L } }
+    val throughput = if (completion > 0 && base.elapsedMs >= 200L) completion * 1000.0 / base.elapsedMs else null
+    return TurnDetailStats(
+        elapsedMs = base.elapsedMs,
+        modelMs = base.modelMs,
+        toolMs = base.toolMs,
+        throughputTps = throughput,
+        avgFirstDeltaMs = if (deltas.isEmpty()) null else deltas.sum() / deltas.size,
+        steps = assistant.size,
+        promptTokens = prompt,
+        completionTokens = completion,
+        cacheReadTokens = cacheRead,
+        hasUsage = usages.isNotEmpty(),
+    )
+}
+
 fun Conversation.currentRun(): TaskRun? {
     val goal = messages.lastOrNull { it.role == Role.USER && !it.guidance } ?: return null
     return runs.lastOrNull { it.goalId == goal.id && it.id == goal.runId }

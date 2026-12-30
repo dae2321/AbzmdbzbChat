@@ -1,8 +1,8 @@
 package com.abzmdbzb.chat
 
 /** 客户端版本信息：与 composeApp/build.gradle.kts 中的 versionName / versionCode 保持一致。 */
-const val APP_VERSION_NAME: String = "1.8.1"
-const val APP_VERSION_CODE: Int = 27
+const val APP_VERSION_NAME: String = "1.9.0"
+const val APP_VERSION_CODE: Int = 28
 
 /** 客户端更新仓库。 */
 const val APP_GITHUB_REPO: String = "dae2321/AbzmdbzbChat"

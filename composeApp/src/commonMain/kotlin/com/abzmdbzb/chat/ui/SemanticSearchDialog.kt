@@ -1,15 +1,18 @@
 package com.abzmdbzb.chat.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -70,13 +73,23 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         shown = true
-        runCatching { focusRequester.requestFocus() }
+        if (!controller.workspaceMode) runCatching { focusRequester.requestFocus() }
     }
     LaunchedEffect(query) {
         if (query.isNotBlank()) delay(320)
         controller.searchSemantic(query)
     }
     val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(160), label = "searchAlpha")
+    val scale by animateFloatAsState(
+        if (shown) 1f else 0.965f,
+        spring(dampingRatio = 0.86f, stiffness = 540f),
+        label = "searchScale",
+    )
+    val slide by animateFloatAsState(
+        if (shown) 0f else 10f,
+        spring(dampingRatio = 0.86f, stiffness = 540f),
+        label = "searchSlide",
+    )
     val results = if (query.trim() == controller.semanticSearchQuery.trim()) controller.semanticSearchResults else emptyList()
     var selected by remember(query) { mutableStateOf(0) }
     val list = rememberLazyListState()
@@ -95,10 +108,16 @@ fun SemanticSearchDialog(controller: AppController, onDismiss: () -> Unit) {
     }
 
     Dialog(onDismissRequest = ::closeAndClear, properties = DialogProperties(usePlatformDefaultWidth = !controller.workspaceMode)) {
-        Box(Modifier.padding(20.dp)) {
+        if (controller.workspaceMode) LaunchedEffect(focusRequester) { focusRequester.requestFocus() }
+        BoxWithConstraints(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
             Column(
-                Modifier.widthIn(max = 670.dp).fillMaxWidth()
-                    .graphicsLayer { this.alpha = alpha }
+                Modifier.widthIn(max = 670.dp).fillMaxWidth().heightIn(max = maxHeight)
+                    .graphicsLayer {
+                        this.alpha = alpha
+                        scaleX = scale
+                        scaleY = scale
+                        translationY = slide.dp.toPx()
+                    }
                     .shadow(14.dp, RoundedCornerShape(12.dp), ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
                     .clip(RoundedCornerShape(12.dp))
                     .background(studioDialogSurface())

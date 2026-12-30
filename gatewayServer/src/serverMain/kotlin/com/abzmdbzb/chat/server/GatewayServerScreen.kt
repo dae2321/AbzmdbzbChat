@@ -844,7 +844,7 @@ private fun ServerKeysTab(controller: ServerController) {
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    "${ref.apiKey.take(6)}••••${ref.apiKey.takeLast(4)} · 权重 ${(ref.weight * 100).toInt() / 100.0} · 阈值 ${ref.switchThreshold.takeIf { it > 0 } ?: 38} RPM",
+                                    "${ref.apiKey.take(6)}••••${ref.apiKey.takeLast(4)} · 权重 ${(ref.weight * 100).toInt() / 100.0} · 阈值 ${controller.engine.scheduler.effectiveThreshold(ref.providerId, ref.keyId, ref.switchThreshold)} RPM",
                                     fontSize = 10.5.sp,
                                     color = colors.onSurfaceVariant,
                                     fontFamily = appMonoFont(),

@@ -8,6 +8,10 @@ import com.abzmdbzb.chat.core.chat.ContextWindow
 import com.abzmdbzb.chat.core.chat.MobileChatPolicy
 import com.abzmdbzb.chat.core.agent.AgentRunResult
 import com.abzmdbzb.chat.core.agent.AgentRuntime
+import com.abzmdbzb.chat.core.agent.AuxiliaryTask
+import com.abzmdbzb.chat.core.agent.GoalEvaluator
+import com.abzmdbzb.chat.core.agent.GoalVerdict
+import com.abzmdbzb.chat.core.agent.SessionGoal
 import com.abzmdbzb.chat.core.agent.SmallModelResolution
 import com.abzmdbzb.chat.core.agent.SmallModelResolver
 import com.abzmdbzb.chat.core.agent.StreamingReply
@@ -29,6 +33,7 @@ import com.abzmdbzb.chat.core.remote.StreamProgress
 import com.abzmdbzb.chat.core.model.AgentModelPolicy
 import com.abzmdbzb.chat.core.agent.AgentSession
 import com.abzmdbzb.chat.core.agent.InstructionsLoader
+import com.abzmdbzb.chat.core.agent.LlmHistorySummarizer
 import com.abzmdbzb.chat.core.engine.ChatBackend
 import com.abzmdbzb.chat.core.memory.MemoryEntry
 import com.abzmdbzb.chat.core.memory.SemanticHit
@@ -56,6 +61,10 @@ import com.abzmdbzb.chat.core.model.workspaceNameFromPath
 import com.abzmdbzb.chat.core.model.McpServerConfig
 import com.abzmdbzb.chat.core.model.McpServerStatus
 import com.abzmdbzb.chat.core.model.McpSyncResult
+import com.abzmdbzb.chat.core.model.ModeConfig
+import com.abzmdbzb.chat.core.model.ModeToolGroups
+import com.abzmdbzb.chat.core.model.builtInModeConfigs
+import com.abzmdbzb.chat.core.model.ensureModes
 import com.abzmdbzb.chat.core.model.ModelGenerationSettings
 import com.abzmdbzb.chat.core.model.generationFor
 import com.abzmdbzb.chat.core.model.migrateLegacyGatewayUrl
@@ -67,6 +76,8 @@ import com.abzmdbzb.chat.core.remote.RemoteMediaModel
 import com.abzmdbzb.chat.core.remote.RemoteMediaModelsResponse
 import com.abzmdbzb.chat.core.remote.RemoteVideoRequest
 import com.abzmdbzb.chat.core.skill.SkillCatalog
+import com.abzmdbzb.chat.core.skill.SkillInfo
+import com.abzmdbzb.chat.core.tools.SkillTools
 import com.abzmdbzb.chat.core.model.newId
 import com.abzmdbzb.chat.core.remote.DirectApiBackend
 import com.abzmdbzb.chat.core.remote.PirtenBackend
@@ -80,6 +91,12 @@ import com.abzmdbzb.chat.core.plugin.ExternalPluginHostBridge
 import com.abzmdbzb.chat.core.plugin.ExternalPluginInfo
 import com.abzmdbzb.chat.core.plugin.ExternalPluginManager
 import com.abzmdbzb.chat.core.plugin.PluginManager
+import com.abzmdbzb.chat.core.plugin.DESKTOP_HOST_SERVICE
+import com.abzmdbzb.chat.core.plugin.DesktopHostService
+import com.abzmdbzb.chat.core.plugin.SESSION_INSIGHTS_SERVICE
+import com.abzmdbzb.chat.core.plugin.desktopHostPlugin
+import com.abzmdbzb.chat.core.plugin.SessionInsightsService
+import com.abzmdbzb.chat.core.plugin.sessionInsightsPlugin
 import com.abzmdbzb.chat.core.plugin.PluginMarketEntry
 import com.abzmdbzb.chat.core.plugin.PluginMarketIndex
 import com.abzmdbzb.chat.core.plugin.PluginMarketplace
@@ -101,6 +118,9 @@ import com.abzmdbzb.chat.core.store.currentDateTimeText
 import com.abzmdbzb.chat.core.store.defaultWorkspaceDir
 import com.abzmdbzb.chat.core.store.fileExists
 import com.abzmdbzb.chat.core.store.isDesktopPlatform
+import com.abzmdbzb.chat.core.store.TrajectoryDraft
+import com.abzmdbzb.chat.core.store.TrajectoryKind
+import com.abzmdbzb.chat.core.store.TrajectoryStore
 import com.abzmdbzb.chat.core.store.nowMillis
 import com.abzmdbzb.chat.core.tools.AgentWorkspace
 import com.abzmdbzb.chat.core.tools.BuiltinTools
@@ -168,6 +188,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.io.encoding.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -248,8 +269,18 @@ internal fun Conversation.branchAt(messageId: String): Conversation? {
         )
     }
     return Conversation(title = title.take(60) + " · 分支", model = model,
-        workspaceId = workspaceId, agentId = agentId, messages = history)
+        workspaceId = workspaceId, agentId = agentId, modeId = modeId, messages = history)
 }
+
+internal fun modeMcpConfigSignature(servers: List<McpServerConfig>): String =
+    servers.filter { it.enabled }.joinToString("\u001e") { s ->
+        listOf(
+            s.id, s.name, s.transport.name, s.command,
+            s.args.joinToString("\u001f"),
+            s.env.toSortedMap().entries.joinToString("\u001f") { "${it.key}=${it.value}" },
+            s.cwd, s.url, s.token, s.autoApprove.toString(),
+        ).joinToString("\u001d")
+    }
 
 enum class SendResult { ACCEPTED, QUEUED, REJECTED }
 
@@ -266,6 +297,8 @@ private const val MEMORY_RECALL_MIN_SCORE = 0.42f
  * 全局状态控制器：配置、会话、生成任务。所有状态写操作都在 Compose 主线程协程里执行。
  * 底层能力来自 Cordis 微内核插件；对话通过远程网关或第三方 API 直连。
  */
+const val PIRTEN_GEMINI_PROVIDER_ID: String = "pirten_gemini"
+
 class AppController internal constructor(private val scope: CoroutineScope, val workspaceMode: Boolean) {
     constructor(scope: CoroutineScope) : this(scope, isDesktopPlatform)
 
@@ -281,7 +314,7 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
             supplementSearch = { config.settings.duckDuckGoEnabled },
             mediaGenerationHost = if (workspaceMode) ControllerMediaGenerationHost() else null,
             extraTools = if (workspaceMode) listOf(subagentTool, codebaseSearchTool) else emptyList(),
-        ) + builtinUiPlugins()
+        ) + builtinUiPlugins() + listOf(sessionInsightsPlugin())
     )
 
     private val fallbackConfigStore by lazy { ConfigStore() }
@@ -292,38 +325,85 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     private val directApiBackend = DirectApiBackend(createHttpTransport())
     internal var pirtenBackend: PirtenBackend? = null
     private val pirtenKeys = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    private var currentPirtenGeminiKey: String = ""
+    private val pirtenGeminiBackend = com.abzmdbzb.chat.core.remote.PirtenGeminiBackend(createHttpTransport()) {
+        currentPirtenGeminiKey
+    }
     val pirtenActive: Boolean get() = store.activeId.startsWith("pirten_")
     val pirtenConnected: Boolean get() = pirtenActive && store.activeId in pirtenKeys
+    /** 当前是否为 GPT（OpenAI 分组）的 Codex CLI 会话；Gemini 会话走客户端自己的 Gemini 原生接口。 */
+    val pirtenCodexActive: Boolean
+        get() = pirtenActive && (activeConversation().pirten?.channel ?: "openai") == "openai"
 
-    fun openPirten(key: String, create: Boolean) {
-        if (!workspaceMode || key.isBlank() || key.trim().any { it.isWhitespace() }) {
-            notice = "请在桌面端填写有效的 Pirten 密钥"
+    fun pirtenStoredKey(): String = pirtenKeys[store.activeId].orEmpty()
+
+    fun openPirten(key: String, create: Boolean, channel: String = "openai", model: String = "", effort: String = "auto") {
+        val cleanKey = key.trim()
+        if (!workspaceMode || cleanKey.isBlank() || cleanKey.any { it.isWhitespace() }) {
+            notice = "请在桌面端填写有效的 Pirten 分组密钥"
             return
         }
-        if (!create && !pirtenActive) return
-        val conv = if (create) emptyConversation(activeWorkspaceId(), PirtenBackend.MODEL).copy(
-            id = newId("pirten"), model = PirtenBackend.MODEL, title = "Pirten 编程",
-            pirten = PirtenSession(activeWorkspace().path.trim()),
-        ) else activeConversation()
-        if (create && conv.pirten?.directory.isNullOrBlank()) {
+        val isGemini = channel == "gemini"
+        val chosenModel = model.trim().ifBlank {
+            if (isGemini) PirtenBackend.GEMINI_DEFAULT_MODEL else PirtenBackend.MODEL
+        }
+        val convModel = if (isGemini) directModelKey(PIRTEN_GEMINI_PROVIDER_ID, chosenModel) else chosenModel
+        // 切换了渠道或请求新建会话时，新建对应渠道的独立会话，避免 Codex 线程与 Gemini 历史混用
+        val needNew = create || !pirtenActive || (activeConversation().pirten?.channel ?: "openai") != channel
+        val conv = if (needNew) emptyConversation(activeWorkspaceId(), convModel).copy(
+            id = newId("pirten"), model = convModel, title = if (isGemini) "Pirten · Gemini" else "Pirten 编程",
+            pirten = PirtenSession(activeWorkspace().path.trim(), channel = channel, model = chosenModel, effort = effort),
+        ) else {
+            val current = activeConversation()
+            current.copy(
+                model = convModel,
+                pirten = (current.pirten ?: PirtenSession(activeWorkspace().path.trim(), channel = channel, model = chosenModel))
+                    .copy(channel = channel, model = chosenModel, effort = effort),
+            )
+        }
+        if (conv.pirten?.directory.isNullOrBlank()) {
             notice = "请先选择可公开的个人项目目录"
             return
         }
-        if (create) {
-            val next = store.copy(conversations = listOf(conv) + store.conversations, activeId = conv.id)
-            if (conversationStore.save(next).isFailure) {
-                notice = "无法保存 Pirten 新会话"
-                return
-            }
-            store = next
+        val list = if (needNew) listOf(conv) + store.conversations else store.conversations.map { if (it.id == conv.id) conv else it }
+        val next = store.copy(conversations = list, activeId = conv.id)
+        if (conversationStore.save(next).isFailure) {
+            notice = "无法保存 Pirten 新会话"
+            return
         }
-        pirtenKeys[conv.id] = key.trim()
+        store = next
+        pirtenKeys[conv.id] = cleanKey
+        currentPirtenGeminiKey = cleanKey
         notice = null
+    }
+
+    /** 在 Pirten 会话内切换渠道内模型（GPT 渠道切换 Codex 模型，Gemini 渠道切换原生接口模型）。 */
+    fun choosePirtenModel(modelId: String) {
+        if (!pirtenActive || modelId.isBlank()) return
+        val conv = activeConversation()
+        val ps = conv.pirten ?: return
+        val chosen = modelId.trim()
+        val convModel = if (ps.channel == "gemini") directModelKey(PIRTEN_GEMINI_PROVIDER_ID, chosen) else chosen
+        val updated = conv.copy(model = convModel, pirten = ps.copy(model = chosen), updatedAt = nowMillis())
+        val next = store.copy(conversations = store.conversations.map { if (it.id == conv.id) updated else it })
+        if (conversationStore.save(next).isSuccess) store = next
+        ticker++
+    }
+
+    /** Codex 会话设置思考档位：下一轮 turn/start 直接传给 CLI。 */
+    fun choosePirtenEffort(effort: String) {
+        if (!pirtenCodexActive) return
+        val conv = activeConversation()
+        val ps = conv.pirten ?: return
+        val updated = conv.copy(pirten = ps.copy(effort = effort), updatedAt = nowMillis())
+        val next = store.copy(conversations = store.conversations.map { if (it.id == conv.id) updated else it })
+        if (conversationStore.save(next).isSuccess) store = next
     }
 
     fun disconnectPirten() {
         if (!pirtenActive) return
         pirtenKeys.remove(store.activeId)
+        currentPirtenGeminiKey = ""
         if (generatingConversationId == store.activeId) stopGeneration()
         notice = "已移除本会话的临时密钥"
     }
@@ -417,17 +497,143 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
 
     var config by mutableStateOf(loadConfig())
         private set
+    /** 尚未发送的新对话草稿：只存在于内存和当前输入框，不写入会话列表。 */
+    private var draftConversation by mutableStateOf<Conversation?>(null)
     var store by mutableStateOf(initStore())
         private set
     var selectedModel by mutableStateOf(config.defaultModel)
         private set
     var settingsOpen by mutableStateOf(false)
     var settingsTab by mutableStateOf("connection")
+    /** 设置页「模式管理」当前聚焦的模式 ID（由会话/模式入口跳转时设置） */
+    var settingsModeId by mutableStateOf("")
     internal var generationStatus by mutableStateOf("")
         private set
     /** 最近一次模型请求的上下文构成（用于桌面端上下文用量面板）。 */
+    /** 仅追加会话轨迹日志（独立 JSONL，不改 Conversation 存储格式）。 */
+    val trajectoryStore = TrajectoryStore()
+
+    private fun trajectorySink(convId: String): (TrajectoryDraft) -> Unit = { draft ->
+        runCatching { trajectoryStore.append(convId, draft) }
+    }
+
     private val usageByConversation = androidx.compose.runtime.mutableStateMapOf<String, ContextUsageSnapshot>()
-    val contextUsage: ContextUsageSnapshot? get() = usageByConversation[store.activeId]
+    val contextUsage: ContextUsageSnapshot? get() = contextUsageFor(store.activeId)
+
+    /**
+     * 当前会话上下文用量：优先用本轮采集的上游用量；重启或切回历史会话导致内存快照缺失时，
+     * 用最后一条带 usage 的助手消息 + 会话消息字符估算兜底，避免圆环与面板显示「暂无数据」或 0。
+     */
+    fun contextUsageFor(conversationId: String): ContextUsageSnapshot? {
+        val id = conversationId.ifBlank { store.activeId }
+        val cached = usageByConversation[id]
+        val conv = store.conversations.firstOrNull { it.id == id } ?: return cached
+        val limit = contextWindowLimitFor(conv)
+        if (cached != null && cached.totalTokens > 0) {
+            return if (cached.limitTokens > 0 || limit <= 0) cached else cached.copy(limitTokens = limit)
+        }
+        val sysChars = config.settings.systemPrompt.length +
+            conv.messages.filter { it.role == Role.SYSTEM }.sumOf { it.content.length }
+        val msgChars = conv.messages.filter { it.role != Role.SYSTEM }.sumOf {
+            it.content.length + it.reasoning.length + it.attachmentContext.length +
+                it.toolCalls.sumOf { call -> call.arguments.length }
+        }
+        val estimate = ContextUsageSnapshot.fromChars(
+            systemPromptChars = sysChars,
+            messagesChars = msgChars,
+            limitTokens = limit,
+            model = conv.model,
+        )
+        val lastUsage = conv.messages.lastOrNull { it.role == Role.ASSISTANT && (it.usage?.promptTokens ?: 0) > 0 }?.usage
+        return if (lastUsage != null) {
+            estimate.withReported(lastUsage.promptTokens).copy(cachedPromptTokens = lastUsage.cachedTokens)
+        } else {
+            estimate
+        }
+    }
+
+    /** 当前会话生效的上下文窗口上限（用户配置与模型元数据取小，未配置时取模型上限；未知为 0）。 */
+    fun contextWindowLimitFor(conv: Conversation): Int {
+        val model = conv.model.ifBlank { activeChatModel }
+        val meta = modelInfo(model)
+        return resolveContextWindowTokens(config.settings.generationFor(model).contextWindowTokens, meta?.contextLength)
+            .takeIf { it > 0 } ?: meta?.contextLength ?: 0
+    }
+
+    /** 设置或清除会话目标（OpenChamber Session Goals）；留空即清除。 */
+    fun setSessionGoal(convId: String, description: String, maxRounds: Int = 5) {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+        val goal = description.trim()
+        admitConversation(
+            conv.copy(goal = goal, goalRounds = 0, goalMaxRounds = if (goal.isNotEmpty()) maxRounds.coerceIn(1, 10) else 0),
+            activate = false,
+        )
+        ticker++
+    }
+
+    fun clearSessionGoal(convId: String) = setSessionGoal(convId, "")
+
+    private fun updateGoalRound(convId: String, round: Int) {
+        val conv = store.conversations.firstOrNull { it.id == convId } ?: return
+        admitConversation(conv.copy(goalRounds = round), activate = false)
+    }
+
+    /** 用轻量模型按真实工具证据判定目标是否达成或阻塞；不可用时按达成处理，避免无限续跑。 */
+    private suspend fun evaluateSessionGoal(
+        goal: SessionGoal,
+        history: List<ChatMessage>,
+        sessionModel: String,
+    ): GoalVerdict {
+        val target = resolveSmallModelTarget(sessionModel, task = AuxiliaryTask.REVIEW) ?: return GoalVerdict.DONE
+        val evidence = history.takeLast(8).joinToString("\n") { m ->
+            val body = when (m.role) {
+                Role.TOOL -> "工具 ${m.toolName}（${if (m.toolOk) "成功" else "失败"}）：${m.content.take(600)}"
+                Role.ASSISTANT -> "助手：${m.content.take(400)}"
+                Role.USER -> "用户：${m.content.take(200)}"
+                else -> return@joinToString ""
+            }
+            body.replace('\n', ' ')
+        }
+        val prompt = buildString {
+            append("目标：").append(goal.description).append('\n')
+            append("已完成的第 ${goal.maxRounds} 轮上限内，请只根据下面真实工具证据判断目标是否达成或明确阻塞。\n")
+            append("证据：\n").append(evidence).append('\n')
+            append("只输出严格 JSON：{\"done\":true|false,\"blocked\":true|false}，不要解释。")
+        }
+        val text = withTimeoutOrNull(15_000L) {
+            target.first.chat(
+                config = config,
+                model = target.second,
+                messages = listOf(ChatMessage(role = Role.USER, content = prompt)),
+                systemPrompt = "你是会话目标审查员，只依据真实工具结果判定，不臆测未验证的进度。",
+                temperature = 0f,
+                maxTokens = 64,
+            ).content
+        }.orEmpty()
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        if (start < 0 || end <= start) return GoalVerdict.DONE
+        val obj = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(text.substring(start, end + 1)).jsonObject
+        }.getOrNull() ?: return GoalVerdict.DONE
+        val blocked = obj["blocked"]?.jsonPrimitive?.booleanOrNull == true
+        if (blocked) return GoalVerdict.BLOCKED
+        val done = obj["done"]?.jsonPrimitive?.booleanOrNull == true
+        return if (done) GoalVerdict.DONE else GoalVerdict.CONTINUE
+    }
+
+    /** 桌面入口注入受控桌面服务；可在插件设置中启停，未注入时返回 null。 */
+    fun attachDesktopHost(service: DesktopHostService) {
+        pluginManager.register(desktopHostPlugin(service))
+    }
+
+    fun desktopHostService(): DesktopHostService? =
+        ticker.let { pluginManager.kernel.root.get(DESKTOP_HOST_SERVICE) as? DesktopHostService }
+
+    /** 「会话洞察」原生插件提供的服务；插件停用或服务未挂载时返回 null（读取 ticker 以订阅启停变化）。 */
+    fun sessionInsightsService(): SessionInsightsService? = ticker.let {
+        pluginManager.kernel.root.get(SESSION_INSIGHTS_SERVICE) as? SessionInsightsService
+    }
     internal var stopping by mutableStateOf(false)
         private set
     private val streamProgress = StreamProgress { phase ->
@@ -536,10 +742,32 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     var mcpSyncing by mutableStateOf(false)
         private set
 
+    private data class ModeMcpState(
+        val modeId: String,
+        val runtime: McpRuntime,
+        var signature: String = "",
+        var tools: List<ToolDef> = emptyList(),
+        var statuses: Map<String, McpServerStatus> = emptyMap(),
+        var errors: List<String> = emptyList(),
+    )
+
+    internal data class ModeToolScope(
+        val mode: ModeConfig,
+        val tools: List<ToolDef>,
+        val registry: ToolRegistry,
+        val skills: List<SkillInfo>,
+        val skillRoots: List<String>,
+        val mcpErrors: List<String> = emptyList(),
+    )
+
+    private val modeMcpLock = Any()
+    private val modeMcpStates = HashMap<String, ModeMcpState>()
+
     private fun loadConfig(): GatewayConfig {
         val loaded = configStore.load()
         val migrated = loaded.settings.migrateLegacyGatewayUrl()
-        val settings = if (workspaceMode) ensureAgents(ensureWorkspaces(migrated, defaultWorkspaceDir())) else migrated
+        val withModes = ensureModes(migrated)
+        val settings = if (workspaceMode) ensureAgents(ensureWorkspaces(withModes, defaultWorkspaceDir())) else withModes
         if (settings == loaded.settings) return loaded
         val updated = loaded.copy(settings = settings)
         configStore.save(updated)
@@ -549,25 +777,29 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
     private fun initStore(): ConversationStoreData {
         val loaded = conversationStore.load()
         if (loaded.conversations.isNotEmpty()) {
-            val recovered = loaded.copy(conversations = loaded.conversations.map { conv ->
-                val task = conv.currentRun()
-                val last = conv.messages.lastOrNull()
-                when {
-                    task?.stage?.active == true -> conv.interruptRun(TaskStage.INTERRUPTED, "上次运行意外中断")
-                    task != null || last == null || last.role != Role.ASSISTANT || last.error != null -> conv
-                    last.mediaMode.isNotBlank() && last.media.isEmpty() && last.mediaStatus in setOf("queued", "in_progress") ->
-                        conv.copy(messages = conv.messages.dropLast(1) + last.copy(
-                            mediaStatus = "failed", error = "生成进度已中断，服务端可能仍在处理。重试前请先核对结果。",
-                        ))
-                    last.runId.isNotBlank() && last.content.isBlank() && last.reasoning.isBlank() &&
-                        last.toolCalls.isEmpty() && last.mediaMode.isBlank() && last.generationDurationMs == 0L &&
-                        conv.messages.getOrNull(conv.messages.lastIndex - 1)?.let {
-                            it.role == Role.USER && it.runId == last.runId
-                        } == true -> conv.copy(messages = conv.messages.dropLast(1) +
-                            last.copy(error = "上次回复已中断，原消息和附件已保留。"))
-                    else -> conv
-                }
-            })
+            val recovered = loaded.copy(
+                activeId = loaded.activeId.takeIf { id -> loaded.conversations.any { it.id == id } }
+                    ?: loaded.conversations.first().id,
+                conversations = loaded.conversations.map { conv ->
+                    val task = conv.currentRun()
+                    val last = conv.messages.lastOrNull()
+                    when {
+                        task?.stage?.active == true -> conv.interruptRun(TaskStage.INTERRUPTED, "上次运行意外中断")
+                        task != null || last == null || last.role != Role.ASSISTANT || last.error != null -> conv
+                        last.mediaMode.isNotBlank() && last.media.isEmpty() && last.mediaStatus in setOf("queued", "in_progress") ->
+                            conv.copy(messages = conv.messages.dropLast(1) + last.copy(
+                                mediaStatus = "failed", error = "生成进度已中断，服务端可能仍在处理。重试前请先核对结果。",
+                            ))
+                        last.runId.isNotBlank() && last.content.isBlank() && last.reasoning.isBlank() &&
+                            last.toolCalls.isEmpty() && last.mediaMode.isBlank() && last.generationDurationMs == 0L &&
+                            conv.messages.getOrNull(conv.messages.lastIndex - 1)?.let {
+                                it.role == Role.USER && it.runId == last.runId
+                            } == true -> conv.copy(messages = conv.messages.dropLast(1) +
+                                last.copy(error = "上次回复已中断，原消息和附件已保留。"))
+                        else -> conv
+                    }
+                },
+            )
             if (recovered != loaded) conversationStore.save(recovered)
             else if (loaded.conversations.any { c -> c.messages.any { m ->
                 m.media.any { it.base64.length > com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS } || m.attachments.any { maxOf(it.imageBase64.length, it.videoBase64.length, it.audioBase64.length) >= com.abzmdbzb.chat.core.store.ImageBlobs.MIN_EXTERNALIZE_CHARS }
@@ -578,9 +810,8 @@ class AppController internal constructor(private val scope: CoroutineScope, val 
             return recovered
         }
         val c = emptyConversation(activeWorkspaceId(), config.defaultModel)
-        val data = ConversationStoreData(conversations = listOf(c), activeId = c.id)
-        conversationStore.save(data)
-        return data
+        draftConversation = c
+        return ConversationStoreData(conversations = emptyList(), activeId = c.id)
     }
 
     // ------------------------------------------------------------------
@@ -784,11 +1015,19 @@ fun archivedConversations(): List<Conversation> =
     /** 切换当前会话使用的智能体，同时记为后续新对话的默认智能体。 */
     fun selectAgentForActiveConversation(agentId: String) {
         val agent = agents().firstOrNull { it.id == agentId } ?: return
+        val conv = activeConversation()
+        if (conv.modeId.isNotBlank()) {
+            notice = "当前会话已锁定模式，使用模式专有指令，不能切换智能体"
+            return
+        }
         if (config.settings.activeAgentId != agent.id) {
             updateSettings(config.settings.copy(activeAgentId = agent.id))
         }
-        val conv = activeConversation()
         if (conv.agentId != agent.id) {
+            if (draftConversation?.id == conv.id) {
+                draftConversation = draftConversation?.copy(agentId = agent.id)
+                return
+            }
             store = store.copy(conversations = store.conversations.map {
                 if (it.id == conv.id) it.copy(agentId = agent.id, updatedAt = nowMillis()) else it
             })
@@ -826,6 +1065,110 @@ fun archivedConversations(): List<Conversation> =
         return true
     }
 
+    // ------------------------------------------------------------------
+    // 会话模式（Mode）
+    // ------------------------------------------------------------------
+
+    fun modes(): List<ModeConfig> =
+        config.settings.modes.ifEmpty { builtInModeConfigs() }
+
+    fun modeById(id: String): ModeConfig? = modes().firstOrNull { it.id == id }
+
+    fun modeForConversation(conv: Conversation): ModeConfig? =
+        conv.modeId.takeIf { it.isNotBlank() }?.let { modeById(it) }
+
+    fun modeInUse(modeId: String): Boolean =
+        store.conversations.any { it.modeId == modeId } ||
+            draftConversation?.modeId == modeId
+
+    /** 只有新建空会话可以选择模式；选择后立即锁定，之后不能改其它模式也不能退出。 */
+    fun selectConversationMode(modeId: String): Boolean {
+        val conv = activeConversation()
+        if (conv.modeId.isNotBlank()) {
+            val currentName = modeById(conv.modeId)?.name ?: conv.modeId
+            notice = "当前会话已锁定为「$currentName」，不能切换其它模式或退出模式"
+            return false
+        }
+        val mode = modeById(modeId) ?: run {
+            notice = "模式不存在或已删除"
+            return false
+        }
+        if (conv.messages.isNotEmpty() || conv.currentRun() != null) {
+            notice = "已有内容的会话不能选择模式，请新建对话"
+            return false
+        }
+        if (!workspaceMode) {
+            notice = "模式仅支持桌面端"
+            return false
+        }
+        val updated = conv.copy(modeId = mode.id)
+        if (draftConversation?.id == conv.id) {
+            draftConversation = updated
+        } else {
+            store = store.copy(conversations = store.conversations.map { if (it.id == conv.id) updated else it })
+            conversationStore.save(store)
+        }
+        notice = "已锁定模式「${mode.name}」，当前会话不能切换或退出模式"
+        ticker++
+        return true
+    }
+
+    /** 新增或更新模式。内置模式工具组固定，只允许用户修改提示词、MCP 与 Skill 目录。 */
+    fun upsertModeConfig(mode: ModeConfig): Boolean {
+        val id = mode.id.trim()
+        val name = mode.name.trim()
+        if (id.isEmpty() || name.isEmpty()) {
+            notice = "模式名称不能为空"
+            return false
+        }
+        val current = modes()
+        val existing = current.firstOrNull { it.id == id }
+        val cleanedDirs = mode.skillDirs.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val next = if (existing?.builtIn == true) {
+            existing.copy(
+                name = name,
+                description = mode.description.trim(),
+                systemPrompt = mode.systemPrompt,
+                mcpServers = mode.mcpServers,
+                skillDirs = cleanedDirs,
+            )
+        } else {
+            mode.copy(
+                id = id,
+                name = name,
+                description = mode.description.trim(),
+                builtIn = false,
+                toolGroups = ModeToolGroups.normalize(mode.toolGroups).ifEmpty { ModeToolGroups.defaultCustomGroups() },
+                skillDirs = cleanedDirs,
+            )
+        }
+        val nextModes = if (existing == null) current + next else current.map { if (it.id == id) next else it }
+        updateSettings(config.settings.copy(modes = nextModes))
+        notice = "已保存模式「$name」"
+        ticker++
+        return true
+    }
+
+    fun deleteModeConfig(modeId: String): Boolean {
+        val current = modes()
+        val target = current.firstOrNull { it.id == modeId } ?: return false
+        if (target.builtIn) {
+            notice = "内置模式不能删除"
+            return false
+        }
+        if (modeInUse(modeId)) {
+            notice = "该模式正在被会话使用，不能删除；如需弃用请新建会话并更换模式"
+            return false
+        }
+        updateSettings(config.settings.copy(modes = current.filterNot { it.id == modeId }))
+        synchronized(modeMcpLock) {
+            modeMcpStates.remove(modeId)?.let { state -> runCatching { state.runtime.shutdown() } }
+        }
+        notice = "已删除模式「${target.name}」"
+        ticker++
+        return true
+    }
+
     private fun syncActiveWorkspaceWithConversation(conv: Conversation) {
         if (!workspaceMode) return
         val ws = workspaceFor(conv)
@@ -852,7 +1195,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** 新增工作区并立即选中；路径已存在时直接选中已有工作区。 */
-    fun createWorkspace(path: String): WorkspaceConfig? {
+    fun createWorkspace(path: String, preferredName: String? = null): WorkspaceConfig? {
         val raw = path.trim()
         if (raw.isEmpty()) return null
         fun normalize(p: String): String = p.trim().trimEnd('/', '\\').lowercase()
@@ -861,7 +1204,7 @@ fun archivedConversations(): List<Conversation> =
             selectWorkspace(existing.id)
             return existing
         }
-        val baseName = workspaceNameFromPath(raw)
+        val baseName = preferredName?.trim()?.takeIf { it.isNotEmpty() } ?: workspaceNameFromPath(raw)
         val usedNames = workspaces().map { it.name }.toMutableSet()
         var name = baseName
         var seq = 2
@@ -910,6 +1253,9 @@ fun archivedConversations(): List<Conversation> =
         val moved = store.conversations.map {
             if (workspaceFor(it).id == id) it.copy(workspaceId = DEFAULT_WORKSPACE_ID) else it
         }
+        draftConversation?.takeIf { workspaceFor(it).id == id }?.let {
+            draftConversation = it.copy(workspaceId = DEFAULT_WORKSPACE_ID)
+        }
         store = store.copy(conversations = moved)
         conversationStore.save(store)
         val activeDeleted = currentActiveId == id
@@ -944,12 +1290,17 @@ fun archivedConversations(): List<Conversation> =
     fun availableModelOptions(): List<ModelOption> = catalog.options(config)
 
     private fun chatAgent(conv: Conversation): AgentConfig? =
-        if (workspaceMode && config.settings.agentEnabled) agentForConversation(conv) else null
+        if (workspaceMode && config.settings.agentEnabled && conv.modeId.isBlank()) agentForConversation(conv) else null
 
     private fun chatModel(agent: AgentConfig?, fallback: String = selectedModel): String =
         agent?.model?.trim().orEmpty().ifBlank { fallback.trim() }
 
-    val activeChatModel: String get() = if (pirtenActive) PirtenBackend.MODEL else chatModel(chatAgent(activeConversation()))
+    val activeChatModel: String
+        get() = if (pirtenActive) {
+            val ps = activeConversation().pirten
+            val id = ps?.model.orEmpty().ifBlank { PirtenBackend.MODEL }
+            if (ps?.channel == "gemini") directModelKey(PIRTEN_GEMINI_PROVIDER_ID, id) else id
+        } else chatModel(chatAgent(activeConversation()))
 
     fun chooseModel(model: String) {
         selectedModel = model.ifBlank { serviceDefaultModel }
@@ -964,6 +1315,7 @@ fun archivedConversations(): List<Conversation> =
     fun modelLabel(key: String): String {
         if (key.isBlank()) return "未选择模型"
         val pair = parseDirectModelKey(key) ?: return key
+        if (pair.first == PIRTEN_GEMINI_PROVIDER_ID) return "Pirten / ${pair.second}"
         val provider = config.directProviders.firstOrNull { it.id == pair.first }
         val name = provider?.name?.trim().orEmpty().ifBlank { "第三方服务" }
         return "$name / ${pair.second}"
@@ -1310,10 +1662,17 @@ fun archivedConversations(): List<Conversation> =
     // 会话管理
     // ------------------------------------------------------------------
 
-    fun activeConversation(): Conversation =
-        store.conversations.firstOrNull { it.id == store.activeId }
-            ?: store.conversations.firstOrNull()
-            ?: emptyConversation(activeWorkspaceId(), selectedModel)
+    fun activeConversation(): Conversation {
+        store.conversations.firstOrNull { it.id == store.activeId }?.let { return it }
+        draftConversation?.takeIf { it.id == store.activeId }?.let { return it }
+        if (store.conversations.isNotEmpty()) return store.conversations.first()
+        return draftConversation ?: emptyConversation(activeWorkspaceId(), selectedModel).also { draftConversation = it }
+    }
+
+    private fun draftConversationById(id: String): Conversation? = draftConversation?.takeIf { it.id == id }
+
+    private fun findConversation(id: String): Conversation? =
+        draftConversationById(id) ?: store.conversations.firstOrNull { it.id == id }
 
     private fun emptyConversation(workspaceId: String, model: String): Conversation {
         if (!workspaceMode) return Conversation(model = model)
@@ -1326,7 +1685,7 @@ fun archivedConversations(): List<Conversation> =
     }
 
     internal fun forkConversation(messageId: String) {
-        if (pirtenActive) {
+        if (pirtenCodexActive) {
             notice = "Pirten 会话不复制历史，请新建独立任务"
             return
         }
@@ -1345,7 +1704,8 @@ fun archivedConversations(): List<Conversation> =
 
     /** 移除指定用户提问及其之后的全部消息与对应运行记录；返回被移除的提问。 */
     private fun truncateFromMessage(convId: String, msgId: String): ChatMessage? {
-        if (convId.startsWith("pirten_")) {
+        val targetConv = store.conversations.firstOrNull { it.id == convId }
+        if (convId.startsWith("pirten_") && (targetConv?.pirten?.channel ?: "openai") == "openai") {
             notice = "Codex 原生线程保留历史，请直接追加更正"
             return null
         }
@@ -1388,8 +1748,10 @@ fun archivedConversations(): List<Conversation> =
             return SendResult.REJECTED
         }
         val previous = store
-        if (truncateFromMessage(convId, msgId) == null) return SendResult.REJECTED
-        val result = startMessage(text, targetConversationId = convId)
+        val removed = truncateFromMessage(convId, msgId) ?: return SendResult.REJECTED
+        // 沿用原提问的附件、附件提取文本与引用来源，编辑文字重发不丢附件
+        val snapshot = removed.copy(content = text)
+        val result = startMessage(text, targetConversationId = convId, original = snapshot)
         if (result == SendResult.REJECTED) {
             store = previous
             conversationStore.save(store)
@@ -1425,13 +1787,34 @@ fun archivedConversations(): List<Conversation> =
         return true
     }
 
+    /**
+     * 新建对话（参考 OpenChamber 的草稿会话）。
+     *
+     * 尚未发送的新对话只作为内存草稿存在，不立刻加入侧边栏或写入会话存储；
+     * 第一次发送时才正式落到目标项目并排在该项目会话列表最前。
+     * 已存在未发送草稿时再次点击新对话会继续编辑它，输入框里的文字和附件保持不动。
+     */
     fun newConversation(workspaceId: String = activeWorkspaceId()) {
         notice = null
-        val targetWorkspaceId = workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
-        val c = emptyConversation(targetWorkspaceId, selectedModel)
-        syncActiveWorkspaceWithConversation(c)
-        store = store.copy(conversations = listOf(c) + store.conversations, activeId = c.id)
-        conversationStore.save(store)
+        val targetWorkspaceId = if (workspaceMode) {
+            workspaces().firstOrNull { it.id == workspaceId }?.id ?: activeWorkspaceId()
+        } else ""
+        val current = activeConversation()
+        val currentIsDraft = draftConversation?.id == current.id
+        val draft = (draftConversation ?: emptyConversation(targetWorkspaceId, selectedModel))
+            .let { if (!workspaceMode || it.workspaceId == targetWorkspaceId) it else it.copy(workspaceId = targetWorkspaceId) }
+        if (!currentIsDraft && current.id != draft.id) {
+            // 从已有会话点新对话：把当前输入框里的未发送草稿带过去继续编辑；
+            // 当前会话没有草稿而之前的新对话草稿还在时，继续编辑之前那份草稿。
+            val visibleDraft = drafts[current.id]
+            if (visibleDraft != null && visibleDraft.hasContent()) {
+                drafts[draft.id] = visibleDraft
+                drafts.remove(current.id)
+            }
+        }
+        draftConversation = draft
+        syncActiveWorkspaceWithConversation(draft)
+        store = store.copy(activeId = draft.id)
     }
 
     /** 归档 / 取消归档会话；归档当前会话后自动切到同工作区的下一个未归档会话。 */
@@ -1442,19 +1825,29 @@ fun archivedConversations(): List<Conversation> =
         val updated = conv.copy(archived = archived, updatedAt = nowMillis())
         var nextActive = store.activeId
         var list = store.conversations.map { if (it.id == id) updated else it }
+        var createdDraft: Conversation? = null
         if (archived && store.activeId == id) {
             val wsId = if (workspaceMode) workspaceFor(conv).id else ""
             val next = list.firstOrNull { !it.archived && (!workspaceMode || workspaceFor(it).id == wsId) }
                 ?: list.firstOrNull { !it.archived }
-                ?: emptyConversation(wsId, selectedModel)
-            if (list.none { it.id == next.id }) list = listOf(next) + list
-            nextActive = next.id
+            if (next != null) {
+                nextActive = next.id
+            } else {
+                // 所有会话都归档后回到未发送草稿，不额外写入空白对话。
+                val fresh = draftConversation?.takeIf { !workspaceMode || workspaceFor(it).id == wsId }
+                    ?: emptyConversation(wsId, selectedModel)
+                createdDraft = fresh
+                draftConversation = fresh
+                nextActive = fresh.id
+            }
         } else if (!archived && store.activeId == id) {
             nextActive = id
         }
         store = store.copy(conversations = list, activeId = nextActive)
         conversationStore.save(store)
-        if (archived && store.activeId != id) syncActiveWorkspaceWithConversation(activeConversation())
+        if (createdDraft != null) {
+            syncActiveWorkspaceWithConversation(createdDraft)
+        } else if (archived && store.activeId != id) syncActiveWorkspaceWithConversation(activeConversation())
     }
 
     fun selectConversation(id: String) {
@@ -1470,26 +1863,39 @@ fun archivedConversations(): List<Conversation> =
         pirtenKeys.remove(id)
         val activeDeleted = store.activeId == id
         if (generatingConversationId == id) stopGeneration()
+        val deletedDraft = draftConversationById(id)
         drafts.remove(id)
         clearQueuedMessages(id)
+        if (deletedDraft != null) {
+            val wsId = if (workspaceMode) workspaceFor(deletedDraft).id else ""
+            val fresh = emptyConversation(wsId, selectedModel)
+            draftConversation = fresh
+            store = store.copy(activeId = if (activeDeleted) fresh.id else store.activeId)
+            if (activeDeleted) syncActiveWorkspaceWithConversation(fresh)
+            return
+        }
         val deleted = store.conversations.firstOrNull { it.id == id }
         val fallbackWorkspaceId = if (workspaceMode) deleted?.let { workspaceFor(it).id } ?: activeWorkspaceId() else ""
-        val remaining = store.conversations.filterNot { it.id == id }.let {
-            if (it.isEmpty()) {
-                listOf(emptyConversation(fallbackWorkspaceId, selectedModel))
-            } else {
-                it
-            }
+        val remaining = store.conversations.filterNot { it.id == id }
+        val nextActive: String
+        if (remaining.isEmpty()) {
+            val fresh = draftConversation?.takeIf { !workspaceMode || workspaceFor(it).id == fallbackWorkspaceId }
+                ?: emptyConversation(fallbackWorkspaceId, selectedModel)
+            draftConversation = fresh
+            nextActive = fresh.id
+        } else {
+            nextActive = if (activeDeleted) {
+                remaining.firstOrNull { !it.archived && (!workspaceMode || workspaceFor(it).id == fallbackWorkspaceId) }?.id
+                    ?: remaining.firstOrNull { !it.archived }?.id
+                    ?: remaining.first().id
+            } else store.activeId
         }
-        val nextActive = if (activeDeleted) {
-            remaining.firstOrNull { !it.archived && (!workspaceMode || workspaceFor(it).id == fallbackWorkspaceId) }?.id
-                ?: remaining.firstOrNull { !it.archived }?.id
-                ?: remaining.first().id
-        } else store.activeId
-        store = store.copy(conversations = remaining,
-            activeId = nextActive,
-        )
-        conversationStore.save(store)
+        if (remaining.isEmpty()) {
+            store = store.copy(conversations = emptyList(), activeId = nextActive)
+        } else {
+            store = store.copy(conversations = remaining, activeId = nextActive)
+            conversationStore.save(store)
+        }
         ensureMemoryLoaded()
         updateConversationMemory(id, emptyList())
         if (activeDeleted) syncActiveWorkspaceWithConversation(activeConversation())
@@ -1497,6 +1903,10 @@ fun archivedConversations(): List<Conversation> =
 
     fun renameConversation(id: String, title: String) {
         val newTitle = title.trim().ifBlank { "新对话" }
+        if (draftConversation?.id == id) {
+            draftConversation = draftConversation?.copy(title = newTitle)
+            return
+        }
         manualTitleConvIds.add(id)
         synchronized(titleJobs) { titleJobs.remove(id)?.cancel() }
         store = store.copy(conversations = store.conversations.map {
@@ -1986,6 +2396,7 @@ fun archivedConversations(): List<Conversation> =
         searchEnabled: Boolean,
         original: ChatMessage?,
         attachments: List<PastedAttachment>,
+        includeMemory: Boolean = true,
     ) = coroutineScope {
         generationStatus = "准备上下文"
         val search = async {
@@ -1996,7 +2407,7 @@ fun archivedConversations(): List<Conversation> =
                 ""
             }
         }
-        val memory = withTimeoutOrNull(2_500) { buildMemoryContext(text, conversationId) }.orEmpty()
+        val memory = if (includeMemory) withTimeoutOrNull(2_500) { buildMemoryContext(text, conversationId) }.orEmpty() else ""
         val extra = original?.attachmentReference ?: if (attachments.none {
             it.kind == "text" && it.textContent.length > ATTACHMENT_INLINE_LIMIT_CHARS
         }) "" else {
@@ -2067,25 +2478,34 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** 上游返回真实 promptTokens 时，按已采集的分类占比校准上下文用量。 */
-    private fun recordUsage(id: String, usage: UsageInfo?) {
+    private fun recordUsage(id: String, usage: UsageInfo?, limitTokens: Int = 0) {
         val promptTokens = usage?.promptTokens?.takeIf { it > 0 } ?: return
         val cachedTokens = usage.cachedTokens.coerceIn(0, promptTokens)
-        val current = usageByConversation[id]
+        val current = contextUsageFor(id)
+        val resolvedLimit = limitTokens.takeIf { it > 0 }
+            ?: current?.limitTokens?.takeIf { it > 0 }
+            ?: modelInfo(activeChatModel)?.contextLength ?: 0
         usageByConversation[id] = if (current != null) {
-            current.withReported(promptTokens).copy(cachedPromptTokens = cachedTokens)
+            current.withReported(promptTokens).copy(limitTokens = resolvedLimit, cachedPromptTokens = cachedTokens)
         } else {
             ContextUsageSnapshot(
                 reportedPromptTokens = promptTokens,
                 cachedPromptTokens = cachedTokens,
-                limitTokens = modelInfo(activeChatModel)?.contextLength ?: 0,
+                limitTokens = resolvedLimit,
                 model = activeChatModel,
             )
         }
     }
 
     private fun admitConversation(updated: Conversation, activate: Boolean): Boolean {
+        val exists = store.conversations.any { it.id == updated.id }
         val next = store.copy(
-            conversations = store.conversations.map { if (it.id == updated.id) updated else it },
+            conversations = if (exists) {
+                store.conversations.map { if (it.id == updated.id) updated else it }
+            } else {
+                // 草稿第一次发送才正式加入会话列表，并在所属项目里排最前。
+                listOf(updated) + store.conversations
+            },
             activeId = if (activate) updated.id else store.activeId,
         )
         conversationStore.save(next).onFailure {
@@ -2098,6 +2518,7 @@ fun archivedConversations(): List<Conversation> =
             if (notice == previous?.currentRun()?.error || notice == previous?.messages?.lastOrNull()?.error) notice = null
         }
         store = next
+        if (draftConversation?.id == updated.id) draftConversation = null
         return true
     }
 
@@ -2129,8 +2550,9 @@ fun archivedConversations(): List<Conversation> =
         val runner = pirtenBackend ?: return SendResult.REJECTED
         val token = pirtenKeys[conv.id] ?: return SendResult.REJECTED
         val session = conv.pirten ?: PirtenSession(workspaceFor(conv).path.trim())
+        val codexModel = session.model.ifBlank { PirtenBackend.MODEL }
         val user = ChatMessage(role = Role.USER, content = text)
-        val reply = ChatMessage(role = Role.ASSISTANT, model = "Pirten / ${PirtenBackend.MODEL}", generationStartedAtMs = nowMillis())
+        val reply = ChatMessage(role = Role.ASSISTANT, model = "Pirten / $codexModel", generationStartedAtMs = nowMillis())
         val updated = conv.copy(messages = conv.messages + user + reply, updatedAt = nowMillis(), pirten = session,
             title = if (conv.messages.isEmpty()) text.lineSequence().first().take(24) else conv.title)
         if (!admitConversation(updated, activate)) return SendResult.REJECTED
@@ -2144,7 +2566,7 @@ fun archivedConversations(): List<Conversation> =
             var failure: String? = null
             try {
                 yield()
-                runner.run(conv.id, session, token, text, readOnly, persist = { state ->
+                runner.run(conv.id, session, token, text, readOnly, model = codexModel, effort = session.effort, persist = { state ->
                     val current = store.conversations.firstOrNull { it.id == conv.id } ?: throw CancellationException()
                     check(admitConversation(current.copy(pirten = state), false)) { "会话检查点保存失败，已暂停" }
                 }, render = { content, status, usage ->
@@ -2205,9 +2627,30 @@ fun archivedConversations(): List<Conversation> =
         val desktopUi = workspaceMode
         val baseCfg = config
         val conv = if (targetConversationId != null) {
-            store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
+            findConversation(targetConversationId) ?: return SendResult.REJECTED
         } else activeConversation()
-        val pirten = conv.id.startsWith("pirten_")
+        val lockedMode = conv.modeId.takeIf { it.isNotBlank() }?.let { id -> modeById(id) }
+        if (conv.modeId.isNotBlank() && lockedMode == null) {
+            notice = "当前会话绑定的模式不存在或已删除（${conv.modeId}），无法继续发送"
+            return SendResult.REJECTED
+        }
+        val activeModePrompt = lockedMode?.let { it.systemPrompt.trim().ifBlank { "你当前处于「${it.name}」模式。" } }
+        val pirten = conv.id.startsWith("pirten_") && (conv.pirten?.channel ?: "openai") == "openai"
+        val isPirtenGemini = conv.id.startsWith("pirten_") && conv.pirten?.channel == "gemini"
+        if (isPirtenGemini) {
+            val geminiKey = pirtenKeys[conv.id].orEmpty()
+            when {
+                !desktopUi || geminiKey.isBlank() -> {
+                    notice = "请从侧栏「Pirten 编程」填写 Gemini 分组密钥"
+                    return SendResult.REJECTED
+                }
+                text.contains(geminiKey) -> {
+                    notice = "消息可能含有密钥，已阻止发送"
+                    return SendResult.REJECTED
+                }
+            }
+            currentPirtenGeminiKey = geminiKey
+        }
         if (pirten) {
             val reason = when {
                 !desktopUi || conv.id !in pirtenKeys -> "请从侧栏「Pirten 编程」为本会话填写临时密钥"
@@ -2250,20 +2693,22 @@ fun archivedConversations(): List<Conversation> =
         }
         if (pirten) return startPirten(conv, text, activate)
         val agent = chatAgent(conv)
-        // 桌面端：智能体提示词优先，其后追加用户自定义系统提示词；
-        // 移动端为豆包式纯对话：明确声明无 Agent/工具能力，避免旧会话历史诱导模型自称具备本地工具。
-        var mergedPrompt = if (desktopUi) {
-            listOf(agent?.systemPrompt.orEmpty().trim(), baseCfg.settings.systemPrompt.trim())
+        // 模式会话只使用模式专有指令；普通桌面端保持“智能体提示词 + 用户自定义提示词”；
+        // 移动端普通对话为豆包式纯对话：明确声明无 Agent/工具能力，避免旧会话历史诱导模型自称具备本地工具。
+        var mergedPrompt = when {
+            activeModePrompt != null -> activeModePrompt
+            desktopUi -> listOf(agent?.systemPrompt.orEmpty().trim(), baseCfg.settings.systemPrompt.trim())
                 .filter { it.isNotEmpty() }.joinToString("\n\n")
-        } else {
-            listOf(
+            else -> listOf(
                 MobileChatPolicy.buildPrompt(currentDateTimeText()),
                 baseCfg.settings.systemPrompt.trim(),
             ).filter { it.isNotEmpty() }.joinToString("\n\n")
         }
-        var modelKey = chatModel(agent)
-        // 外部插件可完整改写发送前的系统提示词与模型选择
-        runCatching {
+        var modelKey = if (isPirtenGemini) {
+            directModelKey(PIRTEN_GEMINI_PROVIDER_ID, conv.pirten?.model.orEmpty().ifBlank { PirtenBackend.GEMINI_DEFAULT_MODEL })
+        } else chatModel(agent)
+        // 外部插件可完整改写普通对话发送前的系统提示词与模型选择；模式会话不加载公共插件 hook
+        if (lockedMode == null) runCatching {
             val hookPayload = buildJsonObject {
                 put("systemPrompt", mergedPrompt)
                 put("userText", text)
@@ -2290,7 +2735,14 @@ fun archivedConversations(): List<Conversation> =
         val backend: ChatBackend
         val displayModel: String
         var resolvedGatewayModel: String? = null
-        if (directPair != null) {
+        if (directPair != null && directPair.first == PIRTEN_GEMINI_PROVIDER_ID) {
+            if (currentPirtenGeminiKey.isBlank()) {
+                notice = "请先填写 Gemini 分组密钥"
+                return SendResult.REJECTED
+            }
+            backend = pirtenGeminiBackend
+            displayModel = "Pirten / ${directPair.second}"
+        } else if (directPair != null) {
             val provider = baseCfg.directProviders.firstOrNull { it.id == directPair.first && it.enabled }
             if (provider == null) {
                 notice = "所选第三方模型服务已删除或停用，请重新选择模型"
@@ -2384,14 +2836,19 @@ fun archivedConversations(): List<Conversation> =
         val allAgentTools = if (agent != null) toolRegistry?.list().orEmpty() else emptyList()
         // 只读权限模式：只向模型提供只读工具
         val agentTools = if (accessMode == AgentAccessMode.READ_ONLY) allAgentTools.filter { it.readOnly } else allAgentTools
-        val useAgent = agent != null && agentTools.isNotEmpty()
+        // 模式会话：桌面端只要模式白名单里有内置工具/技能，或配置了启用的 MCP，就进入 Agent 循环
+        val modePreviewTools = if (lockedMode != null) modeToolPreview(lockedMode.id) else emptyList()
+        val modeHasTools = lockedMode != null && desktopUi &&
+            (modePreviewTools.isNotEmpty() || lockedMode.mcpServers.any { it.enabled })
+        val useAgent = if (lockedMode != null) modeHasTools else agent != null && agentTools.isNotEmpty()
         if (useAgent && modelMeta?.tools == false) {
-            notice = "当前模型不支持工具调用。请选择支持工具的模型，或关闭智能体后聊天。"
+            notice = if (lockedMode != null) "当前模式需要工具调用，但所选模型不支持工具调用。请切换支持工具的模型。"
+            else "当前模型不支持工具调用。请选择支持工具的模型，或关闭智能体后聊天。"
             return SendResult.REJECTED
         }
-
-        if (resume != null && (!useAgent || resume.model != model || resume.agentId != agent.id)) {
-            notice = "请恢复原任务的模型和智能体后继续。"
+        val taskAgentId = if (lockedMode != null) "mode:${lockedMode.id}" else agent?.id.orEmpty()
+        if (resume != null && (!useAgent || resume.model != model || resume.agentId != taskAgentId)) {
+            notice = if (lockedMode != null) "请恢复原任务的模型和模式后继续。" else "请恢复原任务的模型和智能体后继续。"
             return SendResult.REJECTED
         }
         if (useAgent) {
@@ -2402,7 +2859,7 @@ fun archivedConversations(): List<Conversation> =
             generationStartedAtMs = nowMillis()
             val task = (resume ?: TaskRun(
                 id = runId, goalId = userMsg.id, workspaceId = workspaceFor(conv).id,
-                workspaceDir = runWorkspaceDir, model = model, accessMode = accessMode.name, agentId = agent.id,
+                workspaceDir = runWorkspaceDir, model = model, accessMode = accessMode.name, agentId = taskAgentId,
             )).let { it.copy(
                 stage = TaskStage.PREPARING, error = null, activeCallId = "", preview = null,
                 events = it.events + TaskEvent(
@@ -2411,7 +2868,8 @@ fun archivedConversations(): List<Conversation> =
                 ),
             ) }
             val updated = conv.copy(
-                messages = inputMessages, updatedAt = nowMillis(), model = model, title = title, agentId = agent.id,
+                messages = inputMessages, updatedAt = nowMillis(), model = model, title = title,
+                agentId = agent?.id ?: conv.agentId,
                 runs = conv.runs.filterNot { it.id == runId } + task, plan = task.plan,
             )
             if (!admitConversation(updated, activate)) {
@@ -2428,8 +2886,10 @@ fun archivedConversations(): List<Conversation> =
                 guidanceAvailable = true
                 try {
                     yield()
+                    val searchAllowed = lockedMode == null || ModeToolGroups.SEARCH in lockedMode.toolGroups
                     val (memoryContext, attachmentExtra, searchContext) = prepareReferences(
-                        text, updated.id, userMsg.id, cfg.settings.webSearchEnabled, original, pastedAttachments,
+                        text, updated.id, userMsg.id, cfg.settings.webSearchEnabled && searchAllowed, original, pastedAttachments,
+                        includeMemory = lockedMode == null,
                     )
                     val recoveryContext = if (resume == null) "" else buildString {
                         appendLine("从任务检查点继续，保留原目标和所有补充要求。先核对已有工具回执，勿重复执行已产生副作用的操作。")
@@ -2442,16 +2902,32 @@ fun archivedConversations(): List<Conversation> =
                     val runCfg = if (backend === builtInModels) cfg else cfg.copy(
                         settings = AgentModelPolicy.applyForAgent(cfg.settings, model, modelMeta),
                     )
+                    val modeScope = if (lockedMode != null) {
+                        runCatching { buildModeToolScope(lockedMode, runWorkspaceDir, accessMode) }.getOrElse { t ->
+                            throw IllegalStateException("模式能力初始化失败：${t.message ?: "未知错误"}", t)
+                        }
+                    } else null
+                    if (modeScope != null && modeScope.mcpErrors.isNotEmpty() && notice == null) {
+                        notice = "部分 MCP 连接失败：${modeScope.mcpErrors.take(2).joinToString("；")}"
+                    }
                     val runtime = AgentRuntime(
-                        backend, toolRegistry!!, maxSteps = (AgentRuntime.MAX_STEPS - task.steps).coerceAtLeast(0),
+                        backend, modeScope?.registry ?: toolRegistry!!, maxSteps = (AgentRuntime.MAX_STEPS - task.steps).coerceAtLeast(0),
                         contextTokens = effectiveContextTokens,
+                        historySummarizer = LlmHistorySummarizer(
+                            backend,
+                            resolveModel = { resolveSmallModelTarget(it, task = AuxiliaryTask.SUMMARY) },
+                        ),
+                        trajectory = trajectorySink(updated.id),
                     )
-                    val skills = withContext(Dispatchers.Default) {
+                    val activeGoal = SessionGoal(updated.goal, updated.goalMaxRounds)
+                        .takeIf { it.isActive && updated.goalRounds < it.maxRounds }
+                    val skills = if (modeScope != null) modeScope.skills else withContext(Dispatchers.Default) {
                         SkillCatalog.discover(runWorkspaceDir, cfg.settings.skillsDir)
                     }
+                    val runTools = modeScope?.tools ?: agentTools
                     val history = hydrateHistoryImages(historyRaw, model)
                     val run = runtime.run(
-                        runCfg, model, history, agentTools, session, skills, accessMode, displayModel,
+                        runCfg, model, history, runTools, session, skills, accessMode, displayModel,
                         maxOutputTokens = modelMetaMaxOutput,
                         referenceContext = referenceContext,
                         onContextUsage = { snapshot ->
@@ -2460,6 +2936,16 @@ fun archivedConversations(): List<Conversation> =
                                 model = displayModel,
                             )
                         },
+                        goal = activeGoal,
+                        goalEvaluator = activeGoal?.let { g ->
+                            GoalEvaluator { goal, hist ->
+                                val verdict = evaluateSessionGoal(goal, hist, model)
+                                if (verdict != GoalVerdict.CONTINUE) clearSessionGoal(updated.id)
+                                verdict
+                            }
+                        },
+                        onGoalRound = { round -> updateGoalRound(updated.id, round) },
+                        modePrompt = activeModePrompt,
                     )
                     if (run.success) {
                         session.finish()
@@ -2522,13 +3008,22 @@ fun archivedConversations(): List<Conversation> =
         chatJob = scope.launch(streamProgress, start = CoroutineStart.UNDISPATCHED) {
             try {
                 yield()
+                val searchAllowed = lockedMode == null || ModeToolGroups.SEARCH in lockedMode.toolGroups
                 val (memoryContext, attachmentExtra, searchContext) = prepareReferences(
-                    text, updated.id, userMsg.id, cfg.settings.webSearchEnabled, original, pastedAttachments,
+                    text, updated.id, userMsg.id, cfg.settings.webSearchEnabled && searchAllowed, original, pastedAttachments,
+                    includeMemory = lockedMode == null,
                 )
                 val runCfg = appendSystemPrompt(
                     cfg,
                     listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.joinToString("\n\n"),
                 )
+                trajectorySink(updated.id).let { emit ->
+                    emit(TrajectoryDraft(TrajectoryKind.SYSTEM_PROMPT, "harness", runCfg.settings.systemPrompt, runId))
+                    emit(TrajectoryDraft(TrajectoryKind.USER, "user", userMsg.content, runId))
+                    listOf(memoryContext, attachmentExtra, searchContext).filter { it.isNotBlank() }.forEach { extra ->
+                        emit(TrajectoryDraft(TrajectoryKind.CONTEXT_INJECTION, "harness", extra, runId))
+                    }
+                }
                 usageByConversation[updated.id] = ContextUsageSnapshot.fromChars(
                     systemPromptChars = runCfg.settings.systemPrompt.length,
                     messagesChars = trimmedForModel.sumOf { it.content.length + it.reasoning.length + it.attachmentContext.length } +
@@ -2589,6 +3084,26 @@ fun archivedConversations(): List<Conversation> =
                         generationStartedAtMs = 0L,
                     )
                 }
+                val finalUsage = result.usage ?: updates.usage
+                trajectorySink(updated.id).let { emit ->
+                    val source = result.model.ifBlank { displayModel }
+                    emit(TrajectoryDraft(TrajectoryKind.ASSISTANT, source, result.content, runId, assistantMsg.id))
+                    if (result.reasoning.isNotBlank()) {
+                        emit(TrajectoryDraft(TrajectoryKind.REASONING, source, result.reasoning, runId, assistantMsg.id))
+                    }
+                    if (finalUsage != null) {
+                        emit(
+                            TrajectoryDraft(
+                                TrajectoryKind.USAGE, source,
+                                "输入 ${finalUsage.promptTokens} / 输出 ${finalUsage.completionTokens} / 缓存读取 ${finalUsage.cachedTokens}",
+                                runId, assistantMsg.id,
+                                inputTokens = finalUsage.promptTokens, outputTokens = finalUsage.completionTokens,
+                                cachedTokens = finalUsage.cachedTokens,
+                            ),
+                        )
+                    }
+                }
+                recordUsage(updated.id, finalUsage, effectiveContextTokens)
                 if (result.success) {
                     maybeGenerateConversationTitle(updated.id, isFirstUser, title, text, model, result.content)
                 }
@@ -2819,7 +3334,7 @@ fun archivedConversations(): List<Conversation> =
         if (text.isEmpty()) return SendResult.REJECTED
         val kind = if (mode == "video") "video" else if (mode == "image") "image" else return SendResult.REJECTED
         val conv = if (targetConversationId != null) {
-            store.conversations.firstOrNull { it.id == targetConversationId } ?: return SendResult.REJECTED
+            findConversation(targetConversationId) ?: return SendResult.REJECTED
         } else activeConversation()
         if (conv.id.startsWith("pirten_")) return SendResult.REJECTED
         if (generatingConversationId != null) {
@@ -3151,8 +3666,7 @@ fun archivedConversations(): List<Conversation> =
         )
         if (!admitConversation(conv.copy(messages = conv.messages + msg, updatedAt = nowMillis()), false)) return SendResult.REJECTED
         session.enqueueGuidance(msg)
-        rejectPendingApproval()
-        notice = "已记录引导，将在下一步使用"
+        notice = "已记录引导，将在当前思考与命令完成后生效"
         return SendResult.ACCEPTED
     }
 
@@ -3166,7 +3680,7 @@ fun archivedConversations(): List<Conversation> =
         if (generatingConversationId != null || queuePaused) return
         val activeId = store.activeId
         val next = queuedMessages.firstOrNull { it.conversationId == activeId } ?: queuedMessages.firstOrNull() ?: return
-        val current = store.conversations.firstOrNull { it.id == next.conversationId }?.let { queuedTarget(it, next.mediaMode) }
+        val current = findConversation(next.conversationId)?.let { queuedTarget(it, next.mediaMode) }
         val target = next.target
         val reason = when {
             current == null -> "原对话已不可用"
@@ -3259,6 +3773,13 @@ fun archivedConversations(): List<Conversation> =
     var subagentRuns by mutableStateOf<List<SubagentRunInfo>>(emptyList())
         private set
 
+    /** 选择项目文件夹后等待确认的「配置工作区」目录（仅内存 UI 状态）。 */
+    var pendingWorkspacePath by mutableStateOf<String?>(null)
+    /** 侧边栏打开当前工作区「目录与代码索引」弹窗的开关。 */
+    var workspaceSettingsDialogOpen by mutableStateOf(false)
+    /** Pirten 编程入口弹窗（侧栏与底栏模型菜单共用）。 */
+    var pirtenDialogOpen by mutableStateOf(false)
+
     var codeIndexBuilding by mutableStateOf(false)
         private set
     var codeIndexStatus by mutableStateOf("")
@@ -3266,6 +3787,11 @@ fun archivedConversations(): List<Conversation> =
     var codeIndexFileCount by mutableStateOf(0)
         private set
     var codeIndexChunkCount by mutableStateOf(0)
+        private set
+    /** 索引构建进度：已处理片段数 / 总片段数（总数为 0 表示尚未开始统计）。 */
+    var codeIndexProgressDone by mutableStateOf(0)
+        private set
+    var codeIndexProgressTotal by mutableStateOf(0)
         private set
 
     private var codeIndexJob: Job? = null
@@ -3323,6 +3849,8 @@ fun archivedConversations(): List<Conversation> =
             ?: config.settings.agentAccessMode
         val parentModel = session?.task?.model?.ifBlank { null } ?: chatModel(conv?.let { chatAgent(it) })
         val parentCallId = activeTools.lastOrNull { it.toolName == "subagent" }?.callId.orEmpty()
+        val parentModeId = session?.let { s -> store.conversations.firstOrNull { it.id == s.convId }?.modeId }
+            ?: conv?.modeId.orEmpty()
 
         val handle = subagentHost.launch(
             SubagentRunInput(
@@ -3334,8 +3862,10 @@ fun archivedConversations(): List<Conversation> =
                 parentModel = parentModel,
                 parentAccessMode = parentMode,
                 parentJob = chatJob.takeIf { it?.isActive == true },
+                parentModeId = parentModeId,
             ),
-            customAgents = agents(),
+            // 模式会话不允许子智能体选择全局自定义智能体（避免加载公共智能体指令）
+            customAgents = if (parentModeId.isNotBlank()) emptyList() else agents(),
             background = background,
         )
         if (!handle.success) {
@@ -3386,18 +3916,36 @@ fun archivedConversations(): List<Conversation> =
         val modelKey = agent.model.trim().ifBlank { run.model }
         val target = resolveModelTarget(modelKey)
             ?: return AgentRunResult(success = false, error = "子智能体模型服务不可用：$modelKey")
-        val registryAndTools = buildSubagentToolRegistry(run.typeId, accessMode, run.workspaceDir)
+        val parentMode = run.modeId.takeIf { it.isNotBlank() }?.let { id -> config.settings.modes.firstOrNull { it.id == id } }
+        if (run.modeId.isNotBlank() && parentMode == null) {
+            return AgentRunResult(success = false, error = "父会话绑定的模式不存在或已删除（${run.modeId}），子智能体停止执行")
+        }
+        val modeScope = parentMode?.let { mode -> buildModeToolScope(mode, run.workspaceDir, accessMode) }
+        val registryAndTools = if (modeScope != null) {
+            val filtered = SubagentPolicy.filterTools(run.typeId, accessMode, modeScope.tools)
+                .filter { it.name != "subagent" }
+                .distinctBy { it.name }
+            val scoped = ToolRegistry()
+            for (tool in filtered) scoped.register(tool)
+            scoped to filtered
+        } else {
+            buildSubagentToolRegistry(run.typeId, accessMode, run.workspaceDir)
+        }
         val registry = registryAndTools.first
         val tools = registryAndTools.second
         val modelMeta = modelInfo(target.model)
-        val systemPrompt = SubagentPolicy.buildSystemPrompt(agent, run.workspaceDir)
+        val subagentRolePrompt = SubagentPolicy.buildSystemPrompt(agent, run.workspaceDir)
+        val modePrompt = parentMode?.let { mode ->
+            mode.systemPrompt.trim().ifBlank { "你当前处于「${mode.name}」模式。" } + "\n\n" + subagentRolePrompt
+        }
+        val systemPrompt = modePrompt ?: subagentRolePrompt
         val childSettings = config.settings.copy(systemPrompt = systemPrompt)
         val runSettings = if (target.backend === builtInModels) childSettings
             else AgentModelPolicy.applyForAgent(childSettings, target.model, modelMeta)
         val childCfg = config.copy(settings = runSettings)
         val session = SubagentChildSession(run, accessMode, report)
         try {
-            val skills = runCatching {
+            val skills = if (modeScope != null) modeScope.skills else runCatching {
                 withContext(Dispatchers.Default) { SkillCatalog.discover(run.workspaceDir, config.settings.skillsDir) }
             }.getOrDefault(emptyList())
             report("开始子任务推理", 0)
@@ -3406,6 +3954,11 @@ fun archivedConversations(): List<Conversation> =
                 registry = registry,
                 maxSteps = 30,
                 contextTokens = modelMeta?.contextLength?.takeIf { it > 0 } ?: 0,
+                historySummarizer = LlmHistorySummarizer(
+                    target.backend,
+                    resolveModel = { resolveSmallModelTarget(it, task = AuxiliaryTask.SUMMARY) },
+                ),
+                trajectory = trajectorySink(run.parentConversationId),
             )
             return runtime.run(
                 config = childCfg,
@@ -3417,6 +3970,7 @@ fun archivedConversations(): List<Conversation> =
                 accessMode = accessMode,
                 displayModel = target.displayModel,
                 maxOutputTokens = modelMeta?.maxOutputTokens?.takeIf { it > 0 },
+                modePrompt = modePrompt,
             )
         } finally {
             synchronized(subagentExtraLock) {
@@ -3549,7 +4103,7 @@ fun archivedConversations(): List<Conversation> =
             currentCoroutineContext().ensureActive()
             val effective = SubagentPolicy.minMode(childAccessMode, config.settings.agentAccessMode)
             return when {
-                !config.settings.agentEnabled -> "Agent 功能已关闭，子智能体停止执行。"
+                !config.settings.agentEnabled && !conversationIsMode(runInfo.parentConversationId) -> "Agent 功能已关闭，子智能体停止执行。"
                 store.conversations.none { it.id == runInfo.parentConversationId } -> "父会话已不存在，子智能体停止执行。"
                 effective == AgentAccessMode.READ_ONLY && !tool.readOnly -> "当前权限为只读，子智能体不可执行 ${tool.name}。"
                 effective != AgentAccessMode.AUTO && tool.requiresApproval && approvedTool != tool.name ->
@@ -3575,6 +4129,10 @@ fun archivedConversations(): List<Conversation> =
         }
     }
 
+    private fun conversationIsMode(convId: String): Boolean =
+        (store.conversations.firstOrNull { it.id == convId } ?: draftConversation?.takeIf { it.id == convId })
+            ?.modeId?.isNotBlank() == true
+
     private suspend fun requestSubagentApproval(
         runInfo: SubagentRunInfo,
         tool: ToolDef,
@@ -3582,7 +4140,7 @@ fun archivedConversations(): List<Conversation> =
         workspaceDir: String,
         effectiveMode: AgentAccessMode,
     ): ApprovalDecision {
-        if (!config.settings.agentEnabled || effectiveMode == AgentAccessMode.READ_ONLY) return ApprovalDecision.REJECT
+        if ((!config.settings.agentEnabled && !conversationIsMode(runInfo.parentConversationId)) || effectiveMode == AgentAccessMode.READ_ONLY) return ApprovalDecision.REJECT
         val conv = store.conversations.firstOrNull { it.id == runInfo.parentConversationId }
         if (tool.name in config.settings.alwaysAllowTools || tool.name in conv?.approvedTools.orEmpty()) {
             return if (tool.name in config.settings.alwaysAllowTools) ApprovalDecision.ALLOW_ALWAYS else ApprovalDecision.ALLOW_CONVERSATION
@@ -3656,7 +4214,7 @@ fun archivedConversations(): List<Conversation> =
             append("规则：工作区外写入、删除、破坏性命令、联网下载执行、提交表单或操控鼠标键盘一律不允许。")
             append("只输出严格 JSON：{\"allow\":true} 或 {\"allow\":false}，不要解释。")
         }
-        val smallTarget = resolveSmallModelTarget(runInfo.model)
+        val smallTarget = resolveSmallModelTarget(runInfo.model, task = AuxiliaryTask.REVIEW)
         val result = withTimeoutOrNull(12_000L) {
             (smallTarget?.first ?: remoteGateway).chat(
                 config = config,
@@ -3738,17 +4296,22 @@ fun archivedConversations(): List<Conversation> =
             return
         }
         codeIndexBuilding = true
+        codeIndexProgressDone = 0
+        codeIndexProgressTotal = 0
         codeIndexStatus = "正在扫描并分块工作区代码…"
         codeIndexJob = scope.launch {
             codeIndexMutex.lock()
             try {
                 val data = withContext(Dispatchers.Default) {
                     buildCodebaseIndexInternal(dir, forceRebuild, allowUnembedded = false) { total, embedded ->
+                        codeIndexProgressTotal = total
+                        codeIndexProgressDone = embedded
                         codeIndexStatus = "正在构建向量索引：已处理 $embedded / $total 个片段（已复用未变化片段缓存）"
                     }
                 }
                 codeIndexFileCount = data.fileCount
                 codeIndexChunkCount = data.chunks.size
+                codeIndexProgressDone = codeIndexProgressTotal
                 codeIndexStatus = "索引完成：${data.fileCount} 个文件，${data.chunks.size} 个代码片段（可混合语义+关键词检索）"
             } catch (ce: CancellationException) {
                 codeIndexStatus = "代码库索引构建已取消"
@@ -3908,7 +4471,9 @@ fun archivedConversations(): List<Conversation> =
         val key = modelKey.trim()
         if (key.isEmpty()) return null
         val directPair = parseDirectModelKey(key)
-        return if (directPair != null) {
+        return if (directPair != null && directPair.first == PIRTEN_GEMINI_PROVIDER_ID) {
+            ResolvedModelTarget(pirtenGeminiBackend, key, "Pirten / ${directPair.second}")
+        } else if (directPair != null) {
             val provider = config.directProviders.firstOrNull { it.id == directPair.first && it.enabled } ?: return null
             val providerName = provider.name.trim().ifBlank { "第三方服务" }
             ResolvedModelTarget(directApiBackend, key, "$providerName / ${directPair.second}")
@@ -3919,9 +4484,13 @@ fun archivedConversations(): List<Conversation> =
     }
 
     /** 解析轻量辅助模型目标：显式指定 → 设置覆盖 → 同渠道轻量档 → 会话模型兜底，并映射到对应后端。 */
-    fun resolveSmallModelTarget(sessionModel: String, explicit: String = ""): Pair<ChatBackend, String>? {
+    fun resolveSmallModelTarget(
+        sessionModel: String,
+        explicit: String = "",
+        task: AuxiliaryTask? = null,
+    ): Pair<ChatBackend, String>? {
         val candidates = availableModelOptions()
-        val resolution = SmallModelResolver.resolve(config.settings, sessionModel, candidates, explicit)
+        val resolution = SmallModelResolver.resolveForTask(config.settings, sessionModel, candidates, task, explicit)
         val target = resolveModelTarget(resolution.key) ?: resolveModelTarget(sessionModel)
             ?: candidates.firstOrNull()?.let { resolveModelTarget(it.key) }
         return target?.let { it.backend to it.model }
@@ -3936,7 +4505,9 @@ fun archivedConversations(): List<Conversation> =
         assistantSnippet: String,
     ) {
         if (!isFirstUser || sessionModel.isBlank()) return
-        val resolution = SmallModelResolver.resolve(config.settings, sessionModel, availableModelOptions())
+        val resolution = SmallModelResolver.resolveForTask(
+            config.settings, sessionModel, availableModelOptions(), AuxiliaryTask.TITLE,
+        )
         if (resolution.source == SmallModelResolution.Source.SESSION_FALLBACK) return
         synchronized(titleJobs) {
             if (convId in autoTitleConvIds || convId in manualTitleConvIds || titleJobs.containsKey(convId)) return
@@ -4123,8 +4694,9 @@ fun archivedConversations(): List<Conversation> =
 
         private fun executionBlock(): String? {
             val workspace = workspaceFor(conversation())
+            val modeSession = conversation().modeId.isNotBlank()
             return when {
-                !config.settings.agentEnabled || config.settings.agentAccessMode.name != task.accessMode -> "权限已变更，已暂停执行。"
+                (!config.settings.agentEnabled && !modeSession) || config.settings.agentAccessMode.name != task.accessMode -> "权限已变更，已暂停执行。"
                 task.workspaceId != workspace.id || task.workspaceDir != workspace.path.trim().ifBlank { effectiveWorkspaceDir() } ||
                     AgentWorkspace.effectiveRoot != task.workspaceDir -> "原工作区已变更，已暂停执行。"
                 else -> null
@@ -4184,6 +4756,10 @@ fun archivedConversations(): List<Conversation> =
             checkpoint(TaskStage.EXECUTING)
         }
 
+        override suspend fun onContextSummaryStarted() {
+            if (generatingConversationId == convId) generationStatus = "正在整理早期上下文摘要…"
+        }
+
         override suspend fun onContextCompacted(removedMessages: Int, beforeChars: Int, afterChars: Int) {
             notice = if (removedMessages > 0) {
                 "上下文较长，已自动压缩早期对话（省略 $removedMessages 条消息，约 ${beforeChars / 1000}k → ${afterChars / 1000}k 字符）"
@@ -4210,7 +4786,7 @@ fun archivedConversations(): List<Conversation> =
                 append("规则：工作区外写入、删除、破坏性命令、联网下载执行、提交表单或操控鼠标键盘一律不允许。")
                 append("只输出严格 JSON：{\"allow\":true} 或 {\"allow\":false}，不要解释。")
             }
-            val smallTarget = resolveSmallModelTarget(task.model)
+            val smallTarget = resolveSmallModelTarget(task.model, task = AuxiliaryTask.REVIEW)
             val result = withTimeoutOrNull(12_000L) {
                 (smallTarget?.first ?: reviewBackend).chat(
                     config = config,
@@ -4262,7 +4838,7 @@ fun archivedConversations(): List<Conversation> =
             } finally {
                 if (pendingApproval?.id == approval.id) pendingApproval = null
             }
-            if (executionBlock() != null || guidanceQueue.isNotEmpty()) return ApprovalDecision.REJECT
+            if (executionBlock() != null) return ApprovalDecision.REJECT
             if (decision != ApprovalDecision.REJECT) approvedTool = tool.name
             when (decision) {
                 ApprovalDecision.ALLOW_CONVERSATION -> {
@@ -4352,6 +4928,121 @@ fun archivedConversations(): List<Conversation> =
         val prefix = "mcp__${serverKey}__"
         val maxTool = (64 - prefix.length).coerceAtLeast(8)
         return prefix + t.take(maxTool)
+    }
+
+    private fun uniqueModeMcpServerKey(server: McpServerConfig, used: MutableSet<String>): String {
+        val base = mcpServerKey(server)
+        var candidate = base
+        var suffix = 2
+        while (!used.add(candidate) && suffix < 100) {
+            val tail = "_$suffix"
+            candidate = base.take((40 - tail.length).coerceAtLeast(1)) + tail
+            suffix++
+        }
+        return candidate
+    }
+
+    /** 按模式独立同步 MCP：不触碰全局 mcpRuntime 与 pluginManager.toolRegistry。 */
+    private suspend fun ensureModeMcpTools(mode: ModeConfig): Pair<List<ToolDef>, List<String>> {
+        if (!workspaceMode) return emptyList<ToolDef>() to emptyList()
+        return withContext(Dispatchers.Default) {
+            synchronized(modeMcpLock) {
+                val signature = modeMcpConfigSignature(mode.mcpServers)
+                val state = modeMcpStates.getOrPut(mode.id) {
+                    ModeMcpState(mode.id, createMcpRuntime())
+                }
+                if (state.signature == signature) return@synchronized state.tools to state.errors
+
+                val enabledIds = mode.mcpServers.filter { it.enabled }.map { it.id }.toSet()
+                runCatching { state.runtime.retain(enabledIds) }
+                val tools = ArrayList<ToolDef>()
+                val usedNames = HashSet<String>()
+                val usedKeys = HashSet<String>()
+                val statuses = LinkedHashMap<String, McpServerStatus>()
+                val errors = ArrayList<String>()
+                for (server in mode.mcpServers) {
+                    if (!server.enabled) {
+                        runCatching { state.runtime.disconnect(server.id) }
+                        statuses[server.id] = McpServerStatus(server.id, false, error = "已停用")
+                        continue
+                    }
+                    val result = runCatching { state.runtime.sync(server) }.getOrElse { t ->
+                        McpSyncResult(server.id, false, error = t.message ?: "连接失败")
+                    }
+                    if (!result.ok) {
+                        val msg = result.error ?: "连接失败"
+                        statuses[server.id] = McpServerStatus(server.id, false, error = msg)
+                        errors.add("${server.name.ifBlank { server.id }}：$msg")
+                        continue
+                    }
+                    val serverKey = uniqueModeMcpServerKey(server, usedKeys)
+                    val registered = ArrayList<String>()
+                    for (tool in result.tools) {
+                        val baseName = mcpToolName(serverKey, tool.name)
+                        var candidate = baseName
+                        var suffix = 2
+                        while (candidate in usedNames && suffix < 100) {
+                            candidate = baseName.take(60) + "_" + suffix
+                            suffix++
+                        }
+                        if (!usedNames.add(candidate)) continue
+                        val schema = runCatching { Json.parseToJsonElement(tool.inputSchema).jsonObject }
+                            .getOrElse { buildJsonObject { put("type", kotlinx.serialization.json.JsonPrimitive("object")) } }
+                        val runtime = state.runtime
+                        val def = ToolDef(
+                            name = candidate,
+                            description = "[模式 MCP · ${server.name.ifBlank { server.id }}] ${tool.description}",
+                            parameters = schema,
+                            requiresApproval = !tool.readOnly && !server.autoApprove,
+                            readOnly = tool.readOnly,
+                            handler = { args -> runtime.call(server, tool.name, args) },
+                        )
+                        tools.add(def)
+                        registered.add(candidate)
+                    }
+                    statuses[server.id] = McpServerStatus(server.id, true, registered)
+                }
+                state.signature = signature
+                state.tools = tools
+                state.statuses = statuses
+                state.errors = errors
+                tools to errors
+            }
+        }
+    }
+
+    /** 组装模式隔离运行时：模式白名单内置工具 + 模式 MCP；load_skill 只扫描模式 Skill 目录。 */
+    internal suspend fun buildModeToolScope(
+        mode: ModeConfig,
+        workspaceDir: String,
+        accessMode: AgentAccessMode,
+    ): ModeToolScope {
+        val skillRoots = SkillCatalog.modeRoots(mode.id, mode.skillDirs)
+        val skills = runCatching {
+            withContext(Dispatchers.Default) { SkillCatalog.discoverRoots(skillRoots) }
+        }.getOrDefault(emptyList())
+        val (mcpTools, mcpErrors) = ensureModeMcpTools(mode)
+        val all = ArrayList<ToolDef>()
+        pluginManager.toolRegistry?.list().orEmpty().forEach { tool ->
+            if (tool.name != "load_skill" && ModeToolGroups.allows(mode.toolGroups, tool.name)) all.add(tool)
+        }
+        if (ModeToolGroups.SKILLS in mode.toolGroups) {
+            all.add(SkillTools.loadSkillDef(workspaceDir = { workspaceDir }, scopedRoots = { skillRoots }))
+        }
+        all.addAll(mcpTools)
+        val visible = all.distinctBy { it.name }
+            .filter { accessMode != AgentAccessMode.READ_ONLY || it.readOnly }
+        val registry = ToolRegistry()
+        for (tool in visible) registry.register(tool)
+        return ModeToolScope(mode, visible, registry, skills, skillRoots, mcpErrors)
+    }
+
+    internal fun modeToolPreview(modeId: String): List<String> {
+        val mode = modeById(modeId) ?: return emptyList()
+        val builtins = pluginManager.toolRegistry?.list().orEmpty()
+            .filter { it.name != "load_skill" && ModeToolGroups.allows(mode.toolGroups, it.name) }
+            .map { it.name }
+        return if (ModeToolGroups.SKILLS in mode.toolGroups) builtins + "load_skill" else builtins
     }
 
     /** 重新连接所有启用的 MCP Server，并把它们的工具注册/注销到 ToolRegistry。 */
@@ -4481,6 +5172,10 @@ fun archivedConversations(): List<Conversation> =
         runCatching { externalPlugins.shutdown() }
         mcpGeneration++
         if (workspaceMode) runCatching { mcpRuntime.shutdown() }
+        synchronized(modeMcpLock) {
+            modeMcpStates.values.forEach { state -> runCatching { state.runtime.shutdown() } }
+            modeMcpStates.clear()
+        }
         mediaRefreshJob?.cancel()
         memoryIndexJob?.cancel()
         codeIndexJob?.cancel()

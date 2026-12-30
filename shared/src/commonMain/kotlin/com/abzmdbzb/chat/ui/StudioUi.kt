@@ -87,13 +87,18 @@ object StudioTokens {
 fun studioIsDark(): Boolean = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
 @Composable
-fun studioCardSurface(): Color = MaterialTheme.colorScheme.surface
+fun studioCardSurface(): Color = MaterialTheme.colorScheme.surfaceContainer
 
 @Composable
-fun studioDialogSurface(): Color = MaterialTheme.colorScheme.surface
+fun studioDialogSurface(): Color = MaterialTheme.colorScheme.surfaceContainer
 
 @Composable
 fun studioElevatedHover(): Color = MaterialTheme.colorScheme.surfaceContainerHigh
+
+/** OpenChamber 官方主题用户气泡色（openchamber-dark #2d1c12 / openchamber-light #f3e9e3）。 */
+@Composable
+fun studioUserBubbleColor(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF2D1C12) else Color(0xFFF3E9E3)
 
 @Composable
 fun studioFieldColors() = OutlinedTextFieldDefaults.colors(
@@ -115,16 +120,13 @@ fun StudioSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier:
         checked = checked,
         onCheckedChange = onCheckedChange,
         modifier = modifier.scale(0.86f),
-        thumbContent = {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(if (checked) colors.primary else Color.Transparent))
-        },
         colors = SwitchDefaults.colors(
-            checkedThumbColor = Color.White,
+            checkedThumbColor = Color(0xFFFDFCFA),
             checkedTrackColor = colors.primary,
             checkedBorderColor = Color.Transparent,
-            uncheckedThumbColor = Color.White,
-            uncheckedTrackColor = colors.surfaceContainerHigh,
-            uncheckedBorderColor = colors.outline,
+            uncheckedThumbColor = colors.onSurfaceVariant,
+            uncheckedTrackColor = colors.surfaceContainerHighest,
+            uncheckedBorderColor = Color.Transparent,
         ),
     )
 }
@@ -158,6 +160,12 @@ fun StudioButton(
             hovered -> primaryBg.copy(alpha = 0.86f)
             else -> primaryBg
         }
+        // 危险操作在暗色主题下用实心红底：浅底红字对比度不足，容易被忽略
+        danger && studioIsDark() -> when {
+            pressed -> colors.error.copy(alpha = 0.82f)
+            hovered -> colors.error.copy(alpha = 0.92f)
+            else -> colors.error
+        }
         danger && hovered -> colors.error.copy(alpha = 0.14f)
         danger -> colors.error.copy(alpha = 0.08f)
         hovered -> studioElevatedHover()
@@ -171,16 +179,17 @@ fun StudioButton(
             desktopNeutral -> colors.surface
             else -> Color.White
         }
+        danger && studioIsDark() && enabled -> Color.White
         danger -> colors.error
         else -> if (enabled) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.6f)
     }
-    val shape = RoundedCornerShape(if (LocalDesktopClient.current) 7.dp else StudioTokens.RadiusControl)
+    val shape = RoundedCornerShape(if (LocalDesktopClient.current) 8.dp else StudioTokens.RadiusControl)
     Row(
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(shape)
             .background(bg)
-            .border(1.dp, if (primary || !enabled) Color.Transparent else colors.outline.copy(alpha = if (hovered) 0.95f else 0.75f), shape)
+            .border(1.dp, if (primary || !enabled) Color.Transparent else colors.outlineVariant.copy(alpha = if (hovered) 1f else 0.85f), shape)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             .height(if (compact) 32.dp else 36.dp)
             .padding(horizontal = if (compact) 11.dp else 14.dp),
@@ -527,6 +536,8 @@ fun StudioDialog(
     icon: ImageVector? = null,
     headerTint: Color = MaterialTheme.colorScheme.primary,
     contentScrollable: Boolean = true,
+    /** 紧凑模式：去掉标题下与正文下的分隔线，正文与按钮更贴近，用于轻量确认框。 */
+    compact: Boolean = false,
     modifier: Modifier = Modifier,
     footer: @Composable RowScope.() -> Unit,
     content: @Composable ColumnScope.() -> Unit,
@@ -534,11 +545,36 @@ fun StudioDialog(
     val colors = MaterialTheme.colorScheme
     if (LocalDesktopClient.current) {
         Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            var shown by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { shown = true }
+            val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(160), label = "dlgDesktopAlpha")
+            val scale by animateFloatAsState(
+                if (shown) 1f else 0.965f,
+                spring(dampingRatio = 0.86f, stiffness = 540f),
+                label = "dlgDesktopScale",
+            )
+            val slide by animateFloatAsState(
+                if (shown) 0f else 10f,
+                spring(dampingRatio = 0.86f, stiffness = 540f),
+                label = "dlgDesktopSlide",
+            )
             val outline = RoundedCornerShape(13.dp)
-            Box(Modifier.fillMaxSize().padding(22.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize().padding(horizontal = 22.dp, vertical = 20.dp), contentAlignment = Alignment.Center) {
                 Column(
-                    modifier.widthIn(max = width).fillMaxWidth().shadow(14.dp, outline)
-                        .clip(outline).background(colors.surface).border(1.dp, colors.outlineVariant, outline)
+                    modifier.widthIn(max = width).fillMaxWidth()
+                        .graphicsLayer {
+                            this.alpha = alpha
+                            scaleX = scale
+                            scaleY = scale
+                            translationY = slide.dp.toPx()
+                        }
+                        .shadow(
+                            20.dp,
+                            outline,
+                            ambientColor = Color(0x40000000),
+                            spotColor = if (studioIsDark()) Color(0x9E000000) else Color(0x32000000),
+                        )
+                        .clip(outline).background(colors.surface.copy(alpha = 0.97f)).border(1.dp, colors.outlineVariant.copy(alpha = 0.8f), outline)
                 ) {
                     Row(
                         Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 14.dp),
@@ -559,14 +595,17 @@ fun StudioDialog(
                         }
                         StudioIconButton(AppIcons.Close, "关闭", onClick = onDismiss, size = 31.dp)
                     }
-                    StudioDivider()
+                    if (!compact) StudioDivider()
                     val body = Modifier.fillMaxWidth().weight(1f, fill = false)
                     val bodyScroll = rememberScrollState()
                     Column(modifier = (if (contentScrollable) body.verticalScroll(bodyScroll).touchDragScroll(bodyScroll) else body)
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                        .padding(horizontal = 20.dp, vertical = if (compact) 14.dp else 18.dp),
                         verticalArrangement = Arrangement.spacedBy(13.dp), content = content)
-                    StudioDivider()
-                    Row(Modifier.fillMaxWidth().background(colors.surfaceContainerLow).padding(horizontal = 20.dp, vertical = 12.dp),
+                    if (!compact) StudioDivider()
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .background(if (compact) Color.Transparent else colors.surfaceContainerLow)
+                            .padding(horizontal = 20.dp, vertical = if (compact) 4.dp else 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         verticalAlignment = Alignment.CenterVertically, content = footer)
                 }
@@ -634,7 +673,7 @@ fun StudioDialog(
                     }
                     StudioIconButton(AppIcons.Close, "关闭", onClick = onDismiss, size = 32.dp)
                 }
-                StudioDivider()
+                if (!compact) StudioDivider()
 
                 // 内容
                 val dialogScroll = rememberScrollState()
@@ -642,17 +681,17 @@ fun StudioDialog(
                     if (contentScrollable) m.verticalScroll(dialogScroll).touchDragScroll(dialogScroll) else m
                 }
                 Column(
-                    modifier = contentModifier.padding(horizontal = 22.dp, vertical = 18.dp),
+                    modifier = contentModifier.padding(horizontal = 22.dp, vertical = if (compact) 14.dp else 18.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     content = content,
                 )
 
                 // 底部操作栏
-                StudioDivider()
+                if (!compact) StudioDivider()
                 Box(
                     Modifier.fillMaxWidth()
-                        .background(colors.surfaceContainerLow)
-                        .padding(horizontal = 22.dp, vertical = 13.dp),
+                        .background(if (compact) Color.Transparent else colors.surfaceContainerLow)
+                        .padding(horizontal = 22.dp, vertical = if (compact) 4.dp else 13.dp),
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),

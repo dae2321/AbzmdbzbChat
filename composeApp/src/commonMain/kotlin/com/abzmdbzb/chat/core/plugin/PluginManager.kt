@@ -70,7 +70,8 @@ class PluginManager(
     plugins: List<Plugin>,
     private val store: PluginRowStore = PluginRowStore(),
 ) {
-    val registry: Map<String, Plugin> = plugins.associateBy { it.name }
+    private val mutableRegistry = LinkedHashMap<String, Plugin>(plugins.associateBy { it.name })
+    val registry: Map<String, Plugin> get() = mutableRegistry
     val kernel = Kernel()
     private val fibers = HashMap<String, Fiber>()
 
@@ -113,6 +114,17 @@ class PluginManager(
             provides = plugin?.provides ?: emptyList(),
             effectCount = fiber?.effectLabels()?.size ?: 0,
         )
+    }
+
+    /** 注册运行时插件（例如桌面壳注入的服务），已存在同名插件时忽略。 */
+    fun register(plugin: Plugin) {
+        if (mutableRegistry.containsKey(plugin.name)) return
+        mutableRegistry[plugin.name] = plugin
+        val row = PluginRow(id = plugin.name, plugin = plugin.name)
+        rows = rows + row
+        store.save(rows)
+        startRow(row)
+        onChanged?.invoke()
     }
 
     fun setEnabled(rowId: String, enabled: Boolean) {

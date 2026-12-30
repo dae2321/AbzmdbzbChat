@@ -60,7 +60,8 @@ data class ContextUsageSnapshot(
         if (limitTokens > 0) (value.toFloat() / limitTokens.toFloat()).coerceIn(0f, 1f) * 100f else 0f
 
     companion object {
-        const val CHARS_PER_TOKEN = 3
+        /** 计量口径统一由 TokenBudget 提供，此处仅保留常量名以兼容既有调用。 */
+        const val CHARS_PER_TOKEN = com.abzmdbzb.chat.core.chat.TokenBudget.CHARS_PER_TOKEN
 
         fun fromChars(
             systemPromptChars: Int = 0,
@@ -71,11 +72,11 @@ data class ContextUsageSnapshot(
             limitTokens: Int = 0,
             model: String = "",
         ): ContextUsageSnapshot = ContextUsageSnapshot(
-            systemPromptTokens = systemPromptChars / CHARS_PER_TOKEN,
-            toolsTokens = toolsChars / CHARS_PER_TOKEN,
-            messagesTokens = messagesChars / CHARS_PER_TOKEN,
-            connectorsTokens = connectorsChars / CHARS_PER_TOKEN,
-            skillsTokens = skillsChars / CHARS_PER_TOKEN,
+            systemPromptTokens = com.abzmdbzb.chat.core.chat.TokenBudget.textTokens(systemPromptChars),
+            toolsTokens = com.abzmdbzb.chat.core.chat.TokenBudget.textTokens(toolsChars),
+            messagesTokens = com.abzmdbzb.chat.core.chat.TokenBudget.textTokens(messagesChars),
+            connectorsTokens = com.abzmdbzb.chat.core.chat.TokenBudget.textTokens(connectorsChars),
+            skillsTokens = com.abzmdbzb.chat.core.chat.TokenBudget.textTokens(skillsChars),
             limitTokens = limitTokens,
             model = model,
         )

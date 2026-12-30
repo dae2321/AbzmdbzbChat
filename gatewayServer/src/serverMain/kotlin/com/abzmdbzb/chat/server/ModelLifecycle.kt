@@ -215,8 +215,8 @@ internal object ChannelParameters {
         "nvidia/nemotron-3.5-lightning-30b-a3b" to ParsedModelMeta(maxOutputTokens = 32768, reasoningSpec = withBudget),
         "poolside/laguna-xs-2.1" to ParsedModelMeta(maxOutputTokens = 16384),
         "stepfun-ai/step-5-preview" to ParsedModelMeta(1048576, 1048576, reasoningSpec = always),
-        "thinkingmachines/inkling-2-mini" to ParsedModelMeta(1000000, vision = true, reasoningSpec = all),
-        "thinkingmachines/inkling-2-small" to ParsedModelMeta(1000000, 131072, vision = true, reasoningSpec = all),
+        "thinkingmachines/inkling-2-mini" to ParsedModelMeta(1048576, vision = true, reasoningSpec = all),
+        "thinkingmachines/inkling-2-small" to ParsedModelMeta(1048576, 131072, vision = true, reasoningSpec = all),
         "z-ai/glm-5.3-flash" to ParsedModelMeta(1048576, vision = true, reasoningSpec = levels("low", "high", "max")),
         "qwen/qwen4-35b-a3b" to ParsedModelMeta(1048576, 1048576, vision = true, reasoningSpec = switch),
     )

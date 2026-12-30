@@ -26,10 +26,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.abzmdbzb.chat.AppController
+import com.abzmdbzb.chat.core.store.SidebarPanelPrefs
+import com.abzmdbzb.chat.core.store.SidebarPanelStore
+import com.abzmdbzb.chat.core.store.moveSidebarKey
+import com.abzmdbzb.chat.core.store.normalizeSidebarOrder
 import com.abzmdbzb.chat.model.Conversation
 import com.abzmdbzb.chat.ui.theme.appMonoFont
 
-internal enum class DesktopSidePanel { OVERVIEW, CHANGES, GIT, FILES, BROWSER }
+internal enum class DesktopSidePanel { CONTEXT, GIT, TRACKING, CHANGES, FILES, TERMINAL, BROWSER, OVERVIEW }
 internal enum class ProjectFileMode { TREE, NAMES, CONTENT }
 
 internal interface DesktopExplorer {
@@ -42,8 +46,14 @@ internal val LocalQuote = staticCompositionLocalOf<((String) -> Unit)?> { null }
 internal val LocalComposerFocus = staticCompositionLocalOf<FocusRequester?> { null }
 
 @Stable
-internal class WorkspaceView(val console: WorkspaceConsole) {
-    var pane by mutableStateOf<DesktopSidePanel?>(null)
+internal class WorkspaceView(
+    val console: WorkspaceConsole,
+    private val panelStore: SidebarPanelStore = SidebarPanelStore(),
+) {
+    private val defaultPanelKeys = DesktopSidePanel.entries.map { it.name }
+    var panelPrefs by mutableStateOf(panelStore.load())
+        private set
+
     var filesMode by mutableStateOf(ProjectFileMode.TREE)
     var focusId by mutableStateOf(0)
     var sidebar by mutableStateOf(true)
@@ -54,9 +64,34 @@ internal class WorkspaceView(val console: WorkspaceConsole) {
     var terminalStarted by mutableStateOf(false)
     var shortcuts by mutableStateOf(false)
     var palette by mutableStateOf(false)
+    var lastPanel by mutableStateOf(DesktopSidePanel.CONTEXT)
+        private set
+
+    private var paneState by mutableStateOf<DesktopSidePanel?>(null)
+    var pane: DesktopSidePanel?
+        get() = paneState
+        set(value) {
+            paneState = value
+            if (value != null) lastPanel = value
+            if (value == DesktopSidePanel.TERMINAL) {
+                // 侧栏终端与底部终端共用同一 WorkspaceConsole，避免同时 attach 造成重复会话输出
+                terminal = false
+                terminalStarted = true
+            }
+        }
+
+    val panelOrder: List<DesktopSidePanel>
+        get() = normalizeSidebarOrder(panelPrefs.order, defaultPanelKeys).map(DesktopSidePanel::valueOf)
+
+    val visiblePanels: List<DesktopSidePanel>
+        get() = panelOrder.filterNot { it.name in panelPrefs.hidden }
 
     fun toggle(panel: DesktopSidePanel) {
-        pane = if (pane == panel || (panel == DesktopSidePanel.OVERVIEW && pane == DesktopSidePanel.CHANGES)) null else panel
+        pane = if (pane == panel) null else panel
+    }
+
+    fun openPanel(panel: DesktopSidePanel) {
+        pane = panel
     }
 
     fun files(mode: ProjectFileMode) {
@@ -67,7 +102,29 @@ internal class WorkspaceView(val console: WorkspaceConsole) {
 
     fun toggleTerminal() {
         terminal = !terminal
-        if (terminal) terminalStarted = true
+        if (terminal) {
+            terminalStarted = true
+            if (paneState == DesktopSidePanel.TERMINAL) paneState = null
+        }
+    }
+
+    fun setPanelVisible(panel: DesktopSidePanel, visible: Boolean) {
+        val hidden = if (visible) panelPrefs.hidden - panel.name else (panelPrefs.hidden + panel.name).distinct()
+        updatePanelPrefs(panelPrefs.copy(hidden = hidden))
+    }
+
+    fun movePanel(panel: DesktopSidePanel, offset: Int) {
+        val next = moveSidebarKey(panelOrder.map { it.name }, panel.name, offset)
+        updatePanelPrefs(panelPrefs.copy(order = next))
+    }
+
+    fun showAllPanels() {
+        updatePanelPrefs(panelPrefs.copy(hidden = emptyList()))
+    }
+
+    private fun updatePanelPrefs(next: SidebarPanelPrefs) {
+        panelPrefs = next
+        panelStore.save(next)
     }
 }
 
@@ -136,9 +193,13 @@ internal fun NavItem(icon: ImageVector, title: String, key: String, onClick: () 
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val colors = MaterialTheme.colorScheme
+    val bg by androidx.compose.animation.animateColorAsState(
+        if (hovered) colors.surfaceContainerHigh else Color.Transparent,
+        androidx.compose.animation.core.tween(140), label = "navItemBg",
+    )
     Row(
         Modifier.fillMaxWidth().height(35.dp).clip(RoundedCornerShape(8.dp))
-            .background(if (hovered) colors.surfaceContainerHigh else Color.Transparent)
+            .background(bg)
             .hoverable(interaction).clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -156,12 +217,9 @@ internal fun DesktopHeader(
     openFolder: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val git = LocalDesktopGit.current
-    val explorer = LocalExplorer.current
     var projectMenu by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val labels = maxWidth >= 840.dp
         val showPath = maxWidth >= 560.dp
         Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = if (maxWidth < 480.dp) 6.dp else 14.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -192,6 +250,23 @@ internal fun DesktopHeader(
                 Text(conv.title, color = colors.onSurface, modifier = Modifier.weight(1f, fill = false)
                     .clip(RoundedCornerShape(4.dp)).clickable(onClick = onRename).padding(horizontal = 6.dp, vertical = 5.dp),
                     fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                controller.modeForConversation(conv)?.let { mode ->
+                    Row(
+                        Modifier.padding(start = 4.dp).clip(RoundedCornerShape(5.dp))
+                            .background(colors.primary.copy(alpha = 0.08f))
+                            .clickable {
+                                controller.settingsModeId = mode.id
+                                controller.settingsTab = "modes"
+                                controller.settingsOpen = true
+                            }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(AppIcons.Lock, null, Modifier.size(11.dp), tint = colors.primary)
+                        Text(mode.name, fontSize = 10.5.sp, color = colors.primary, maxLines = 1)
+                    }
+                }
                 Box {
                     StudioIconButton(AppIcons.More, "对话选项", onClick = { menu = true }, size = 28.dp)
                     DropdownMenu(menu, { menu = false }, containerColor = colors.surface) {
@@ -202,24 +277,15 @@ internal fun DesktopHeader(
                         DropdownMenuItem(text = { Text(if (conv.archived) "取消归档" else "归档对话") },
                             onClick = { menu = false; controller.archiveConversation(conv.id, !conv.archived) })
                         StudioDivider()
-                        DropdownMenuItem(text = { Text("会话统计悬浮窗") }, leadingIcon = { Icon(AppIcons.Pin, null, Modifier.size(16.dp)) },
-                            onClick = { menu = false; StatsFloatState.visible = !StatsFloatState.visible })
+                        DropdownMenuItem(text = { Text("上下文统计") }, leadingIcon = { Icon(AppIcons.PieChart, null, Modifier.size(16.dp)) },
+                            onClick = { menu = false; view.openPanel(DesktopSidePanel.CONTEXT) })
+                        DropdownMenuItem(text = { Text("会话洞察与 Token 详情") }, leadingIcon = { Icon(AppIcons.Activity, null, Modifier.size(16.dp)) },
+                            onClick = { menu = false; openSessionInsights(controller, conv.id) })
+                        DropdownMenuItem(text = { Text("轨迹检索与回放") }, leadingIcon = { Icon(AppIcons.Search, null, Modifier.size(16.dp)) },
+                            onClick = { menu = false; openTrajectory(controller, conv.id) })
                         DropdownMenuItem(text = { Text("键盘快捷键") }, onClick = { menu = false; view.shortcuts = true })
                     }
                 }
-            }
-            if (explorer != null) WorkspaceAction(AppIcons.File, "文件", view.pane == DesktopSidePanel.FILES, labels) {
-                if (view.pane == DesktopSidePanel.FILES) view.pane = null else view.files(ProjectFileMode.TREE)
-            }
-            if (git != null) WorkspaceAction(git.icon, "改动", view.pane == DesktopSidePanel.GIT, labels) {
-                view.toggle(DesktopSidePanel.GIT)
-            }
-            WorkspaceAction(AppIcons.Terminal, "终端", view.terminal, labels, view::toggleTerminal)
-            WorkspaceAction(AppIcons.Overview, "摘要", view.pane in listOf(DesktopSidePanel.OVERVIEW, DesktopSidePanel.CHANGES), labels) {
-                view.toggle(DesktopSidePanel.OVERVIEW)
-            }
-            WorkspaceAction(AppIcons.Globe, "浏览器", view.pane == DesktopSidePanel.BROWSER, labels = false) {
-                view.toggle(DesktopSidePanel.BROWSER)
             }
         }
     }

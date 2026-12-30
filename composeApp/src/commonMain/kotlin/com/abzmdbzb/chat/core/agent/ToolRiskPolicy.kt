@@ -25,17 +25,37 @@ object ToolRiskPolicy {
         }
         if (toolName in setOf("write_file", "replace_in_file", "create_file", "delete_file", "rename_file")) {
             val path = args["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val root = workspaceDir.trim().trimEnd('\\', '/')
-            if (root.isNotEmpty() && path.isNotBlank()) {
-                val normalized = path.replace('\\', '/')
-                val rootNorm = root.replace('\\', '/')
-                if (!normalized.startsWith(rootNorm, ignoreCase = true) && !normalized.startsWith("./") &&
-                    !normalized.startsWith("../") && normalized != "." && !normalized.startsWith("/")
-                ) return true
-            }
+            val root = workspaceDir.trim()
+            if (root.isNotEmpty() && path.isNotBlank() && !isInsideWorkspace(path, root)) return true
         }
         if (toolName.startsWith("computer_") && toolName !in setOf("computer_screenshot", "computer_window_list")) return true
         if (toolName.contains("submit") || toolName.contains("click") || toolName.contains("type")) return true
         return false
     }
+}
+
+/** 路径必须归一化后落在工作区内；处理 ./、../、绝对路径与 Windows 盘符/反斜杠（参考 Harness scope 契约）。 */
+internal fun isInsideWorkspace(path: String, workspaceDir: String): Boolean {
+    val rootNorm = normalizePath(workspaceDir)
+    val candidate = if (isAbsolutePath(path)) normalizePath(path) else normalizePath("$workspaceDir/$path")
+    return candidate == rootNorm || candidate.startsWith("$rootNorm/")
+}
+
+private fun isAbsolutePath(path: String): Boolean {
+    val p = path.replace('\\', '/')
+    return p.startsWith("/") || Regex("^[A-Za-z]:/").containsMatchIn(p)
+}
+
+private fun normalizePath(path: String): String {
+    val p = path.replace('\\', '/')
+    val drive = Regex("^[A-Za-z]:/").find(p)?.value
+    val prefix = drive ?: if (p.startsWith("/")) "/" else ""
+    val parts = p.removePrefix(prefix).split('/').fold(ArrayList<String>()) { acc, seg ->
+        when {
+            seg.isEmpty() || seg == "." -> acc
+            seg == ".." -> { if (acc.isNotEmpty()) acc.removeAt(acc.lastIndex); acc }
+            else -> { acc.add(seg); acc }
+        }
+    }
+    return (prefix + parts.joinToString("/")).trimEnd('/').lowercase()
 }

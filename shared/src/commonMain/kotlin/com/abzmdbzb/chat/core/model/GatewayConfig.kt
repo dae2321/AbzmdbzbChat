@@ -105,6 +105,14 @@ data class EmbeddingProviderConfig(
     val enabled: Boolean = true,
 )
 
+/** 辅助任务模型高低搭配：标题、长上下文交接摘要、自动审查各自指定轻量模型。 */
+@Serializable
+data class AuxiliaryModels(
+    val title: String = "",
+    val summary: String = "",
+    val review: String = "",
+)
+
 @Serializable
 data class AppSettings(
     val themeMode: String = "system", // dark / light / system
@@ -125,6 +133,8 @@ data class AppSettings(
     val agents: List<AgentConfig> = emptyList(),
     /** 当前选中的智能体 ID */
     val activeAgentId: String = "",
+    /** 会话模式列表；内置三个模式，加载配置时由 ensureModes() 补齐 */
+    val modes: List<ModeConfig> = emptyList(),
     /** 额外 Skill 扫描目录（SKILL.md 所在技能的父目录）；留空只扫默认目录 */
     val skillsDir: String = "",
     /** 远程网关服务端地址 */
@@ -140,6 +150,8 @@ data class AppSettings(
     val indexModel: String = "",
     /** 轻量辅助模型：用于会话标题生成与「代我审批」审查；留空自动选择同渠道轻量模型 */
     val smallModel: String = "",
+    /** 按辅助任务分别覆盖轻量模型；留空回退到 smallModel，再回退到同渠道轻量档。 */
+    val auxiliaryModels: AuxiliaryModels = AuxiliaryModels(),
     /** 用户自行添加的第三方索引 / 嵌入模型服务（OpenAI 兼容 /embeddings） */
     val embeddingProviders: List<EmbeddingProviderConfig> = emptyList(),
     /** 全局兜底思考程度：auto / off / none / minimal / low / medium / high / xhigh / max */

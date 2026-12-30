@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -168,7 +170,12 @@ internal fun TerminalPanel(
             Modifier.fillMaxWidth().height(36.dp).padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(if (running) colors.primary else colors.outline, size = 7.dp)
+            Icon(
+                AppIcons.Terminal,
+                null,
+                Modifier.size(13.dp),
+                tint = if (running) colors.primary else colors.outline,
+            )
             Spacer(Modifier.width(7.dp))
             StudioButton(if (agent) "返回本地" else "智能体终端", onClick = { agent = !agent }, compact = true)
             Text(if (agent) "  只读" else "  本地", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant)

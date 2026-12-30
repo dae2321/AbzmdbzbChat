@@ -10,6 +10,8 @@ data class HttpRequest(
     val body: String? = null,
     val readTimeoutMs: Long = 180_000,
     val gatewayStream: Boolean = false,
+    /** 请求体是否以 gzip 压缩发送（仅当传输层实现支持时生效）。 */
+    val gzipBody: Boolean = false,
 )
 
 data class HttpResult(

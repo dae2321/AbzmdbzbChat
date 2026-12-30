@@ -15,6 +15,87 @@ object ContextCompactor {
 
     fun estimateChars(messages: List<ChatMessage>): Int = messages.sumOf { estimateOne(it) }
 
+    const val HANDOFF_NOTICE_PREFIX = "早期对话上下文已自动压缩，以下为模型整理的交接摘要。"
+
+    /** 交给 LLM 总结前的切分计划：keepFromIndex 之前的早期记录用于总结，其后保留原文。 */
+    data class HandoffPlan(
+        val toSummarize: List<ChatMessage>,
+        val previousSummary: String,
+        val keepFromIndex: Int,
+    )
+
+    /**
+     * 规划 LLM 交接总结：以「非引导的用户消息 / 普通系统消息」为完整轮次边界切分，
+     * 保证 assistant 的 tool_calls 与其对应的 TOOL 结果不会被拆散（避免上游协议 400）。
+     * 最近保留区占预算约 60%（至少保留最后一轮），其余早期记录交给 LLM 总结。
+     */
+    fun planHandoff(messages: List<ChatMessage>, budgetChars: Int): HandoffPlan? {
+        if (budgetChars <= 0 || estimateChars(messages) <= budgetChars) return null
+        val handoffIndices = mutableListOf<Int>()
+        var previousSummary = ""
+        messages.forEachIndexed { index, m ->
+            if (m.role == Role.SYSTEM && m.content.startsWith(HANDOFF_NOTICE_PREFIX)) {
+                handoffIndices += index
+                previousSummary = m.content.removePrefix(HANDOFF_NOTICE_PREFIX)
+                    .substringBefore("（注：以上早期工具细节请按需核对原文件")
+                    .trim()
+            }
+        }
+
+        val boundaries = mutableListOf<Int>()
+        messages.forEachIndexed { index, m ->
+            val isHandoff = m.role == Role.SYSTEM && m.content.startsWith(HANDOFF_NOTICE_PREFIX)
+            if (!isHandoff && ((m.role == Role.USER && !m.guidance) || m.role == Role.SYSTEM)) {
+                boundaries += index
+            }
+        }
+        // 末尾边界的结束位置是 messages.size；确保至少保留最后一个非引导用户消息所在的完整轮次
+        if (boundaries.isEmpty()) return null
+
+        val keepBudget = (budgetChars * 0.6f).toInt()
+        var keepFrom = boundaries.last()
+        var used = estimateChars(messages.subList(keepFrom, messages.size))
+        for (i in boundaries.lastIndex - 1 downTo 0) {
+            val b = boundaries[i]
+            val cost = estimateChars(messages.subList(b, keepFrom))
+            if (used + cost > keepBudget && b <= messages.indexOfLast { it.role == Role.USER && !it.guidance }) {
+                break
+            }
+            used += cost
+            keepFrom = b
+        }
+
+        val toSummarize = messages.subList(0, keepFrom).filterIndexed { idx, _ -> idx !in handoffIndices }
+        val summarizeChars = estimateChars(toSummarize)
+        if (toSummarize.isEmpty() || (summarizeChars < 1_200 && previousSummary.isBlank())) return null
+        return HandoffPlan(toSummarize, previousSummary, keepFrom)
+    }
+
+    /** 用 LLM 交接摘要替换早期历史，并在近期原文仍超预算时回退本地裁剪，保证最终尽量不超过预算。 */
+    fun compactWithHandoff(
+        messages: List<ChatMessage>,
+        budgetChars: Int,
+        plan: HandoffPlan,
+        handoffSummary: String,
+    ): Result {
+        val before = estimateChars(messages)
+        val notice = ChatMessage(
+            role = Role.SYSTEM,
+            content = "$HANDOFF_NOTICE_PREFIX\n\n${handoffSummary.trim()}\n\n" +
+                "（注：以上早期工具细节请按需核对原文件，不要重复执行已完成的操作。）",
+        )
+        val tail = messages.subList(plan.keepFromIndex, messages.size)
+            .filterNot { it.role == Role.SYSTEM && it.content.startsWith(HANDOFF_NOTICE_PREFIX) }
+        val noticeChars = estimateOne(notice)
+        val tailResult = if (noticeChars + estimateChars(tail) > budgetChars) {
+            compact(tail, (budgetChars - noticeChars).coerceAtLeast(1_000)).messages
+        } else tail
+        val result = listOf(notice) + tailResult
+        val after = estimateChars(result)
+        val removed = (messages.size - tailResult.size).coerceAtLeast(0)
+        return Result(result, true, removed, before, after)
+    }
+
     private fun estimateOne(m: ChatMessage): Int {
         val reasoning = if (m.role == Role.ASSISTANT && m.toolCalls.isNotEmpty()) m.reasoning.length else 0
         val images = m.imagesBase64.size + m.attachments.count { it.imageBase64.isNotBlank() }

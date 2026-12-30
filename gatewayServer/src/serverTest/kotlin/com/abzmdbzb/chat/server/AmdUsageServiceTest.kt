@@ -10,6 +10,7 @@ import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AmdUsageServiceTest {
@@ -58,6 +59,13 @@ class AmdUsageServiceTest {
             assertEquals("k1", s.keys[0].keyId)
             assertTrue(s.keys[0].maskedKey.contains("••••"))
             assertTrue(!s.keys[0].maskedKey.contains("key-a"))
+            // 调度器读取逐 Key 的 rpm_limit（AMD 当前基础档为 4 RPM）
+            assertEquals(4, svc.rpmLimitFor("legacy-amd", "k1"))
+            assertNull(svc.rpmLimitFor("other-provider", "k1"))
+            // 每日额度用尽的 Key 阻塞到重置时间，重置后自动恢复
+            assertEquals(1798473600000L, svc.blockedUntilFor("legacy-amd", "k2", now = 1_000_000L))
+            assertEquals(0L, svc.blockedUntilFor("legacy-amd", "k1", now = 1_000_000L))
+            assertEquals(0L, svc.blockedUntilFor("legacy-amd", "k2", now = 1798473600000L))
             // 汇总转换成远程 DTO 结构一致
             val remote = s.toRemoteAmdUsage()
             assertEquals(0.8, remote.totalDailyRemainingUsd, 1e-6)

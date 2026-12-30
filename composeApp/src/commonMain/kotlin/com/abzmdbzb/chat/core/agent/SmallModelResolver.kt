@@ -11,7 +11,10 @@ data class SmallModelResolution(
     enum class Source { EXPLICIT, SETTINGS, SAME_CHANNEL_LIGHT, SESSION_FALLBACK }
 }
 
-/** 轻量模型解析：请求显式指定 → 设置覆盖 → 同渠道 flash/haiku/mini 等轻量档 → 会话模型兜底。 */
+/** 可单独指定轻量模型的辅助任务（参考 DeepSeek Harness 辅助模型高低搭配）。 */
+enum class AuxiliaryTask { TITLE, SUMMARY, REVIEW }
+
+/** 轻量模型解析：请求显式指定 → 任务级覆盖 → 全局设置覆盖 → 同渠道 flash/haiku/mini 等轻量档 → 会话模型兜底。 */
 object SmallModelResolver {
     private val LIGHT_TIERS = listOf("flash", "haiku", "mini", "lite", "small")
 
@@ -23,6 +26,28 @@ object SmallModelResolver {
             if (normalized.contains(token)) return index
         }
         return -1
+    }
+
+    fun resolveForTask(
+        settings: AppSettings,
+        sessionModel: String,
+        candidates: List<ModelOption>,
+        task: AuxiliaryTask? = null,
+        explicit: String = "",
+    ): SmallModelResolution {
+        val explicitKey = explicit.trim()
+        if (explicitKey.isNotEmpty()) return SmallModelResolution(explicitKey, SmallModelResolution.Source.EXPLICIT)
+        val taskKey = when (task) {
+            AuxiliaryTask.TITLE -> settings.auxiliaryModels.title
+            AuxiliaryTask.SUMMARY -> settings.auxiliaryModels.summary
+            AuxiliaryTask.REVIEW -> settings.auxiliaryModels.review
+            null -> ""
+        }.trim()
+        val candidateKeys = candidates.map { it.key }.toSet()
+        if (taskKey.isNotEmpty() && (candidates.isEmpty() || taskKey in candidateKeys)) {
+            return SmallModelResolution(taskKey, SmallModelResolution.Source.EXPLICIT)
+        }
+        return resolve(settings, sessionModel, candidates)
     }
 
     fun resolve(

@@ -101,6 +101,7 @@ class SubagentHost(
             model = input.parentModel,
             accessMode = accessMode,
             background = background,
+            modeId = input.parentModeId,
         )
         val job = hostScope.launch(start = CoroutineStart.LAZY) {
             executeRun(runId, agent, accessMode)

@@ -95,6 +95,9 @@ class AmdUsageService(
     @Volatile private var cache: AmdUsageSummary = loadCache()
     @Volatile private var refreshing: Boolean = false
     @Volatile private var lastError: String = ""
+    @Volatile private var rpmLimitProviderId: String = ""
+    @Volatile private var rpmLimitsByKey: Map<String, Int> = emptyMap()
+    @Volatile private var dailyExhaustedUntilByKey: Map<String, Long> = emptyMap()
 
     init {
         synchronized(lock) {
@@ -103,6 +106,39 @@ class AmdUsageService(
                 cache = cache.copy(keys = emptyList(), error = "上次刷新数据已过期，正在重新获取")
             }
         }
+        rebuildRpmLimits("", cache.keys)
+    }
+
+    /** 当前配置渠道下某把 Key 由上游 `/usage` 返回的 RPM 硬上限；不适用或未刷新时返回 null。 */
+    fun rpmLimitFor(providerId: String, keyId: String): Int? {
+        if (!matchesProvider(providerId)) return null
+        return rpmLimitsByKey[keyId]?.takeIf { it > 0 }
+    }
+
+    /** 每日额度已用尽时，返回重置时间戳（毫秒）；未用尽或不适用返回 0。 */
+    fun blockedUntilFor(providerId: String, keyId: String, now: Long = nowMillis()): Long {
+        if (!matchesProvider(providerId)) return 0L
+        val until = dailyExhaustedUntilByKey[keyId] ?: return 0L
+        return if (until > now) until else 0L
+    }
+
+    private fun matchesProvider(providerId: String): Boolean {
+        if (rpmLimitProviderId.isEmpty()) {
+            val configuredId = amdProvider(configProvider())?.id ?: return false
+            if (configuredId != providerId) return false
+            rpmLimitProviderId = configuredId
+        }
+        return providerId == rpmLimitProviderId
+    }
+
+    private fun rebuildRpmLimits(providerId: String, keys: List<AmdKeyUsage>) {
+        rpmLimitProviderId = providerId
+        rpmLimitsByKey = keys.asSequence()
+            .filter { it.ok && it.rpmLimit > 0 }
+            .associate { it.keyId to it.rpmLimit }
+        dailyExhaustedUntilByKey = keys.asSequence()
+            .filter { it.ok && it.dailyRemainingUsd <= 0.000001 && it.resetEpoch > 0 }
+            .associate { it.keyId to it.resetEpoch * 1000L }
     }
 
     private fun loadCache(): AmdUsageSummary = runCatching {
@@ -159,6 +195,7 @@ class AmdUsageService(
             if (provider == null) {
                 synchronized(lock) {
                     cache = AmdUsageSummary(enabled = false, providerName = "AMD Radeon", lastUpdatedAt = nowMillis())
+                    rebuildRpmLimits("", emptyList())
                     persistLocked()
                 }
                 return@withContext snapshot()
@@ -204,6 +241,7 @@ class AmdUsageService(
             )
             synchronized(lock) {
                 cache = summary
+                rebuildRpmLimits(provider.id, items)
                 persistLocked()
             }
             summary

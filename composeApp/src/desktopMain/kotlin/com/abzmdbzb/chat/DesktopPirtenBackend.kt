@@ -129,10 +129,10 @@ internal class DesktopPirtenBackend : PirtenBackend {
         return target
     }
 
-    private fun start(directory: File, home: File, token: String): Process {
+    private fun start(directory: File, home: File, token: String, model: String): Process {
         val exe = executable(directory) ?: error("未找到 Codex CLI，请重新打开 Pirten 编程入口")
         val config = listOf(
-            "model_provider=\"pirten\"", "model=\"${PirtenBackend.MODEL}\"",
+            "model_provider=\"pirten\"", "model=\"$model\"",
             "model_providers.pirten.name=\"Pirten\"",
             "model_providers.pirten.base_url=\"${PirtenBackend.URL}\"",
             "model_providers.pirten.wire_api=\"responses\"",
@@ -159,9 +159,11 @@ internal class DesktopPirtenBackend : PirtenBackend {
 
     override suspend fun run(
         localId: String, session: PirtenSession, key: String, text: String, readOnly: Boolean,
+        model: String, effort: String,
         persist: (PirtenSession) -> Unit, render: (String, String, UsageInfo?) -> Unit,
         approve: suspend (String, String) -> Boolean,
     ): Unit = coroutineScope {
+        val effectiveModel = model.ifBlank { session.model }.ifBlank { PirtenBackend.MODEL }
         val directory = File(session.directory).canonicalFile
         val handoffFile = File(directory, "HANDOFF.md")
         fun handoff(): String = if (!Files.isSymbolicLink(handoffFile.toPath()) && handoffFile.isFile &&
@@ -172,7 +174,7 @@ internal class DesktopPirtenBackend : PirtenBackend {
         var state = session
         check(state.calls < 95 && state.inputTokens < 230000) { "原线程已接近上游限制，未确认交接，已暂停" }
         val document = withContext(Dispatchers.IO) { prepareInstructions(directory, localId) }
-        val process = start(directory, document.parentFile, key)
+        val process = start(directory, document.parentFile, key, effectiveModel)
         val lines = Channel<String>(64)
         val reader = launch(Dispatchers.IO) {
             try {
@@ -260,7 +262,7 @@ internal class DesktopPirtenBackend : PirtenBackend {
             request(2, if (resume) "thread/resume" else "thread/start", buildJsonObject {
                 if (resume) put("threadId", state.threadId)
                 put("cwd", directory.path)
-                put("model", PirtenBackend.MODEL)
+                put("model", effectiveModel)
                 put("modelProvider", "pirten")
                 put("sandbox", if (readOnly) "read-only" else "workspace-write")
                 put("approvalPolicy", "untrusted")
@@ -279,14 +281,24 @@ internal class DesktopPirtenBackend : PirtenBackend {
             }
             val thread = opened.obj("thread").str("id")
             check(thread.isNotBlank() && (!resume || state.threadId == thread) &&
-                opened.str("model") == PirtenBackend.MODEL && opened.str("modelProvider") == "pirten" &&
+                opened.str("model") == effectiveModel && opened.str("modelProvider") == "pirten" &&
                 opened.str("approvalsReviewer") == "user" && opened.str("approvalPolicy") == "untrusted" &&
                 opened.obj("sandbox").str("type") == (if (readOnly) "readOnly" else "workspaceWrite") &&
                 File(opened.str("cwd")).canonicalFile == directory) { "Codex 返回的线程、目录、模型或审批策略不匹配，未发送消息" }
             state = state.copy(threadId = thread)
             persist(state)
             status = "提交当前任务"
-            request(3, "turn/start", buildJsonObject { put("threadId", thread); put("input", input(text)) })
+            request(3, "turn/start", buildJsonObject {
+                put("threadId", thread)
+                put("input", input(text))
+                put("model", effectiveModel)
+                val turnEffort = when (effort.trim().lowercase()) {
+                    "", "auto" -> ""
+                    "off" -> "none"
+                    else -> effort.trim().lowercase()
+                }
+                if (turnEffort.isNotEmpty()) put("effort", turnEffort)
+            })
             turnId = result(3).obj("turn").str("id")
             check(turnId.isNotBlank()) { "Codex 未返回任务标识" }
             if (continuing) {

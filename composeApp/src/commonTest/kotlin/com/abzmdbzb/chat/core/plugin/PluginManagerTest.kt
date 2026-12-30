@@ -17,6 +17,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class PluginManagerTest {
@@ -184,5 +186,21 @@ class PluginManagerTest {
         assertTrue(time.contains("当前时间戳"))
         assertTrue(registry.execute("calculator", buildJsonObject {}).isFailure)
         assertTrue(registry.execute("unknown", buildJsonObject {}).isFailure)
+    }
+
+    @Test
+    fun desktopHostPluginRegistersAndUnregistersService() {
+        val path = java.io.File(java.io.File(System.getProperty("java.io.tmpdir")), "abz-host-plugin-${System.nanoTime()}.json").absolutePath
+        val store = PluginRowStore(path)
+        val service = com.abzmdbzb.chat.core.plugin.DesktopHostService(
+            platform = "windows", appVersion = "1.8.1", windowTitle = { "YunRuan" },
+        )
+        val manager = PluginManager(emptyList(), store)
+        assertNull(manager.kernel.root.get(com.abzmdbzb.chat.core.plugin.DESKTOP_HOST_SERVICE))
+        manager.register(com.abzmdbzb.chat.core.plugin.desktopHostPlugin(service))
+        assertSame(service, manager.kernel.root.get(com.abzmdbzb.chat.core.plugin.DESKTOP_HOST_SERVICE))
+        manager.setEnabled("ui.desktop.host", false)
+        assertNull(manager.kernel.root.get(com.abzmdbzb.chat.core.plugin.DESKTOP_HOST_SERVICE))
+        deleteFile(path)
     }
 }

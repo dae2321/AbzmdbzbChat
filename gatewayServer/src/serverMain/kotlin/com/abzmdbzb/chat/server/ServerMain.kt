@@ -138,7 +138,7 @@ fun main(args: Array<String>) {
         exitProcess(if (health.ok) 0 else 1)
     }
     System.getProperties().putIfAbsent("jdk.httpserver.maxConnections", "96")
-    System.getProperties().putIfAbsent("sun.net.httpserver.maxReqTime", "30")
+    System.getProperties().putIfAbsent("sun.net.httpserver.maxReqTime", "180")
     System.getProperties().putIfAbsent("sun.net.httpserver.maxRspTime", "920")
     val mainWindowRef = AtomicReference<java.awt.Window?>(null)
     val uiGuard = if (!headless && !importing) {
